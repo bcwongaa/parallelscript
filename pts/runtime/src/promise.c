@@ -1138,3 +1138,33 @@ int32_t pts_promise_state(const pts_object *promise, pts_value *result) {
   *result = p->result;
   return p->state;
 }
+
+/* The fulfillment value, or null if promise is not a fulfilled promise. */
+pts_value pts_promise_if_fulfilled(pts_value promise) {
+  if (!pts_value_is_promise(promise)) {
+    return PTS_VALUE_NULL;
+  }
+  const pts_promise *p = (const pts_promise *)pts_value_as_object(promise);
+  if (p->state != FULFILLED) {
+    return PTS_VALUE_NULL;
+  }
+  return p->result;
+}
+
+/* A pending promise whose adoption job is already queued, and that job's thenable is a fulfilled promise: its value. Otherwise null. */
+pts_value pts_promise_if_adopting_fulfilled(pts_value promise) {
+  if (!pts_value_is_promise(promise) || queue == NULL) {
+    return PTS_VALUE_NULL;
+  }
+  pts_promise *want = (pts_promise *)pts_value_as_object(promise);
+  for (reaction *job = queue->first; job != NULL; job = job->next) {
+    if (job->follower != want || !pts_value_is_promise(job->thenable)) {
+      continue;
+    }
+    const pts_promise *inner = (const pts_promise *)pts_value_as_object(job->thenable);
+    if (inner->state == FULFILLED) {
+      return inner->result;
+    }
+  }
+  return PTS_VALUE_NULL;
+}

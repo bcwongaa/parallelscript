@@ -16,6 +16,9 @@ declare function pts_http_listen(port: number, hostname: string, everyLoop: bool
 declare function pts_http_respond(connection: number, status: number, statusText: string, headers: string[], body: string): void;
 declare function pts_http_port(server: number): number;
 declare function pts_http_stop(server: number, closeActive: boolean): void;
+declare function pts_http_request_abort_pending(connection: number): boolean;
+declare function pts_promise_if_fulfilled(promise: Promise<any>): any;
+declare function pts_promise_if_adopting_fulfilled(promise: Promise<any>): any;
 declare function pts_http_fetch(method: string, host: string, port: number, secure: boolean, target: string, headers: string[], body: string,
     hasBody: boolean, done: (ok: boolean, parts: string[], failure: unknown) => void): number;
 declare function pts_http_fetch_abort(request: number): void;
@@ -484,22 +487,67 @@ function receive(options: ServeOptions, server: Server, connection: number, meth
     const request = new Request(url, { method, body });
     addReceived(request.headers, fields);
     pts_publish(); // its headers, before the handler can hand the request to other threads
-    answer(options, server, connection, request);
+    let result: Response | Promise<Response>;
+    try {
+        result = options.fetch(request, server);
+    } catch (error) {
+        void failed(options, error).then((response) => deliver(connection, response));
+        return request;
+    }
+    // stop(true) during this handler, which already returned its response: queue that
+    // response now. One that yielded is aborted when the callback returns (D-231).
+    if (pts_http_request_abort_pending(connection)) {
+        const ready = responseAlreadyReturned(result);
+        if (ready !== null) {
+            deliver(connection, ready);
+            return request;
+        }
+    }
+    void settle(options, connection, result);
     return request;
 }
 
-async function answer(options: ServeOptions, server: Server, connection: number, request: Request): Promise<void> {
-    let response: Response;
-    try {
-        response = await options.fetch(request, server);
-    } catch (error) {
-        response = await failed(options, error);
+// A Response the handler returned in this turn, or null if it yielded and the answer is not known yet.
+function responseAlreadyReturned(result: Response | Promise<Response>): Response | null {
+    if (!(result instanceof Promise)) {
+        return result;
     }
+    const fulfilled = pts_promise_if_fulfilled(result);
+    if (fulfilled !== null) {
+        return fulfilled as Response;
+    }
+    const adopted = pts_promise_if_adopting_fulfilled(result);
+    if (adopted !== null) {
+        return adopted as Response;
+    }
+    return null;
+}
+
+function deliver(connection: number, response: Response): void {
+    const body = pts_promise_if_fulfilled(response.text());
+    if (body === null) {
+        void response.text().then((text) => writeResponse(connection, response, text));
+        return;
+    }
+    writeResponse(connection, response, body as string);
+}
+
+function writeResponse(connection: number, response: Response, body: string): void {
     const sent: string[] = [];
     response.headers.forEach((value, name) => {
         sent.push(name, value);
     });
-    pts_http_respond(connection, response.status, response.statusText, sent, await response.text());
+    pts_http_respond(connection, response.status, response.statusText, sent, body);
+}
+
+async function settle(options: ServeOptions, connection: number, result: Response | Promise<Response>): Promise<void> {
+    let response: Response;
+    try {
+        response = await result;
+    } catch (error) {
+        response = await failed(options, error);
+    }
+    deliver(connection, response);
 }
 
 // The response to a request whose handler threw: the error handler's, or a 500.

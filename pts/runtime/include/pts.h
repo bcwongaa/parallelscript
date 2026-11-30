@@ -2131,6 +2131,8 @@ void pts_http_respond(double id, double status, pts_string *status_text, pts_arr
 double pts_http_port(double id);
 /* Stops server id: no more connections; idle ones close, busy ones after their responses, or at once if close_active. */
 void pts_http_stop(double id, bool close_active);
+/* True when stop(true) ran during connection id's handler and that handler has not queued a response. */
+bool pts_http_request_abort_pending(double id);
 /*
  * fetch's request (D-160, D-162): method target HTTP/1.1 to host:port, over TLS if secure
  * (D-223), with the headers (names and values in turn) and, if has_body, the body with
@@ -2661,6 +2663,10 @@ pts_value pts_promise_pending(void);
 void pts_promise_settle(pts_value promise, bool fulfilled, pts_value result);
 /* For console.log: a promise's state (0 pending, 1 fulfilled, 2 rejected) and its value or reason. */
 int32_t pts_promise_state(const pts_object *promise, pts_value *result);
+/* The fulfillment value, or null if promise is not a fulfilled promise. A fulfilled null is not distinguished from pending. */
+pts_value pts_promise_if_fulfilled(pts_value promise);
+/* The value of a fulfilled promise this pending promise is already queued to adopt, or null. */
+pts_value pts_promise_if_adopting_fulfilled(pts_value promise);
 /*
  * Runs the thread's microtasks until none is left; then a promise rejected without a
  * handler ends the program as an uncaught exception does.

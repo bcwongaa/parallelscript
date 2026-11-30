@@ -1,0 +1,101 @@
+// H14b1 (D-231): stop() must finish a response already queued, then close.
+// GET /big answers 8 MiB and logs before that answer is the handler's return;
+// the runtime queues it before the loop waits and the log line is visible.
+// GET /stop and GET /stop-true stop from a second connection. /self-true and
+// /self-false call stop while the handler is still the pts:http callback, before
+// the request is stored on the connection. /follower and /after must not run.
+import { serve, type Server, type ServeOptions, type TLSOptions } from "pts:http";
+
+const body = "q".repeat(8 * 1024 * 1024);
+const windowBody = "q".repeat(2 * 1024 * 1024);
+const certFile = process.env.H14_TLS_CERT_FILE ?? "";
+const tls: TLSOptions | undefined = certFile === "" ? undefined : {
+  certFile,
+  keyFile: process.env.H14_TLS_KEY_FILE,
+};
+
+function pathOf(request: Request): string {
+  return request.url.slice(request.url.indexOf("/", request.url.indexOf("://") + 3));
+}
+
+function whenAborted(request: Request): Promise<void> {
+  return new Promise((resolve) => request.signal.addEventListener("abort", () => resolve()));
+}
+
+function answer(request: Request, current: Server): Response | Promise<Response> {
+  switch (pathOf(request)) {
+    case "/big":
+      console.log("answered /big");
+      return new Response(body);
+    case "/window":
+      console.log("answered /window");
+      return new Response(windowBody);
+    case "/follower":
+      console.log("dispatched /follower");
+      return new Response("follower");
+    case "/after":
+      console.log("dispatched /after");
+      return new Response("after");
+    case "/small":
+      console.log("small");
+      return new Response("ok");
+    case "/stop":
+      current.stop(false);
+      console.log("stopped false");
+      return new Response("bye");
+    case "/stop-true":
+      current.stop(true);
+      console.log("stopped true");
+      return new Response("bye-true");
+    case "/self-true":
+      current.stop(true);
+      return yielded(request, "self-true", "self-late");
+    case "/self-false":
+      current.stop(false);
+      return yielded(request, "self-false", "self-kept");
+    case "/hold":
+      console.log("holding");
+      return held(request, "hold");
+    case "/hold-b":
+      console.log("holding /b");
+      return held(request, "b");
+    case "/sync-true":
+      current.stop(true);
+      console.log("sync-true handler returned");
+      return new Response("sync-kept");
+    case "/adopt-true":
+      current.stop(true);
+      console.log("adopt-true handler returned");
+      return Promise.resolve(new Response("adopt-kept"));
+    default:
+      return new Response("no such page", { status: 404 });
+  }
+}
+
+function yielded(request: Request, name: string, late: string): Promise<Response> {
+  return Promise.resolve().then(() => {
+    console.log(request.signal.aborted ? `${name} aborted true` : `${name} aborted false`);
+    return new Response(late);
+  });
+}
+
+function held(request: Request, name: string): Promise<Response> {
+  return whenAborted(request).then(() => {
+    console.log(request.signal.aborted ? `${name} aborted true` : `${name} aborted false`);
+    return new Response(`${name}-late`);
+  });
+}
+
+// H14_SHAPE=sync is a non-async fetch: stop(true) then return Response, with no promise.
+const fetch: ServeOptions["fetch"] = process.env.H14_SHAPE === "sync"
+  ? (request, current) => answer(request, current)
+  : async (request, current) => answer(request, current);
+
+const server: Server = serve({
+  port: 0,
+  hostname: "127.0.0.1",
+  reusePort: process.env.H14_REUSE_PORT === "1",
+  tls,
+  fetch,
+});
+console.log("listening", server.port);

@@ -109,6 +109,9 @@ typedef struct connection {
   bool continued;   /* 100 Continue was sent for the request being read */
   bool secured;     /* an https connection's handshake is complete */
   bool closing;
+  bool close_when_drained; /* stop(): the queued answer is still being written (D-231) */
+  bool abort_unanswered;   /* stop(true) while the handler has not answered */
+  bool answered;           /* this request's response has been queued */
 } connection;
 
 /* The loop's connections by slot, and each slot's generation; free slots chain through `free_next`. */
@@ -273,6 +276,8 @@ static void on_alloc_sealed(uv_handle_t *handle, size_t suggested, uv_buf_t *buf
 static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf);
 static void process(connection *c);
 static void send_last(connection *c);
+static void disconnected(connection *c);
+static void abort_after_queued(connection *c);
 
 static size_t queued(connection *c) { return uv_stream_get_write_queue_size((uv_stream_t *)&c->tcp); }
 
@@ -287,12 +292,40 @@ static void next_header_deadline(connection *c) {
 /* Reads what the client sends: an https connection's bytes go to its session first. */
 static void start_reading(connection *c) { uv_read_start((uv_stream_t *)&c->tcp, c->tls != NULL ? on_alloc_sealed : on_alloc, on_read); }
 
+static void close_idle(connection *c);
+
+/* Drops bytes already in the kernel so close() is a FIN, not a reset that cuts the answer. */
+static void discard_plain_unread(connection *c) {
+  if (c->tls != NULL) {
+    return;
+  }
+  uv_read_stop((uv_stream_t *)&c->tcp);
+  uv_os_fd_t fd;
+  if (uv_fileno((uv_handle_t *)&c->tcp, &fd) != 0) {
+    return;
+  }
+  char buf[4096];
+  while (recv((int)fd, buf, sizeof buf, 0) > 0) {
+  }
+}
+
+/* The answer is queued. Write it, then close; do not dispatch anything that arrives meanwhile. */
+static void finish_after_queued(connection *c) {
+  c->close_when_drained = true;
+  c->keep_alive = false;
+  start_reading(c);
+}
+
 static void on_written(uv_write_t *req, int status) {
   write_request *w = (write_request *)req;
   connection *c = w->connection;
+  bool stopped = atomic_load(&c->listener->server->stopped);
   if (!c->closing && (status < 0 || w->close_after)) {
     close_connection(c);
-  } else if (!c->closing && c->draining && queued(c) <= MAX_QUEUED / 2) {
+  } else if (!c->closing && c->close_when_drained && queued(c) == 0) {
+    discard_plain_unread(c);
+    close_idle(c);
+  } else if (!c->closing && c->draining && queued(c) <= MAX_QUEUED / 2 && !c->close_when_drained && !stopped) {
     c->draining = false; /* the client is reading again: on with the requests it sent */
     start_reading(c);
     process(c);
@@ -740,6 +773,8 @@ int pts_http_dechunk(const char *body, const char *end, char **out, size_t *out_
 
 static void dispatch(connection *c, request *r, const char *body, size_t body_len) {
   c->busy = true;
+  c->answered = false;
+  c->abort_unanswered = false;
   c->keep_alive = r->keep_alive && !atomic_load(&c->listener->server->stopped);
   c->http10 = r->minor == 0;
   c->head = pts_http_equals_ignoring_case(r->method, r->method_len, "HEAD");
@@ -750,10 +785,23 @@ static void dispatch(connection *c, request *r, const char *body, size_t body_le
   if (_setjmp(handler.jump) != 0) {
     pts_report_uncaught(pts_caught(&handler));
   }
-  c->roots->request = ((pts_value(*)(pts_closure *, double, pts_string *, pts_string *, pts_array *, pts_string *))on_request->code)(
+  pts_value request = ((pts_value(*)(pts_closure *, double, pts_string *, pts_string *, pts_array *, pts_string *))on_request->code)(
       on_request, id_of(c), pts_string_from_utf8(r->method, r->method_len), pts_string_from_utf8_lossy(r->target, r->target_len), r->headers,
       pts_string_from_utf8_lossy(body, body_len));
   pts_try_leave(&handler);
+  /* A response queued during the callback must not be replaced by the request it already answered. */
+  if (!c->answered && !c->closing) {
+    c->roots->request = request;
+    if (c->abort_unanswered) {
+      /* stop(true): the handler yielded without answering. A previous answer still in the
+       * write queue is written first; closing now would drop it (D-231). */
+      if (queued(c) > 0) {
+        abort_after_queued(c);
+      } else {
+        disconnected(c);
+      }
+    }
+  }
   pts_run_microtasks();
 }
 
@@ -762,10 +810,7 @@ static void dispatch(connection *c, request *r, const char *body, size_t body_le
  * answer finds nothing) and calls the disconnect callback, which aborts the request's
  * signal. The microtasks it queues are the caller's to run.
  */
-static void disconnected(connection *c) {
-  pts_value request = c->roots->request;
-  c->roots->request = PTS_VALUE_ABSENT;
-  close_connection(c);
+static void notify_disconnect(connection *c, pts_value request) {
   pts_closure *on_disconnect = c->listener->server->on_disconnect;
   pts_handler handler;
   pts_try_enter(&handler);
@@ -774,6 +819,22 @@ static void disconnected(connection *c) {
   }
   ((void (*)(pts_closure *, pts_value))on_disconnect->code)(on_disconnect, request);
   pts_try_leave(&handler);
+}
+
+static void disconnected(connection *c) {
+  pts_value request = c->roots->request;
+  c->roots->request = PTS_VALUE_ABSENT;
+  close_connection(c);
+  notify_disconnect(c, request);
+}
+
+/* stop(true) while an earlier answer is still queued: abort this request, write that answer, then close. */
+static void abort_after_queued(connection *c) {
+  pts_value request = c->roots->request;
+  c->roots->request = PTS_VALUE_ABSENT;
+  c->busy = false; /* a late respond finds the request already over */
+  finish_after_queued(c);
+  notify_disconnect(c, request);
 }
 
 /* Takes count bytes from the front of the connection's buffer. */
@@ -788,7 +849,7 @@ static void process(connection *c) {
     return; /* an answer given inside this loop's own dispatch: the loop goes on */
   }
   c->processing = true;
-  while (!c->busy && !c->closing && !c->draining) {
+  while (!c->busy && !c->closing && !c->draining && !c->close_when_drained && !atomic_load(&c->listener->server->stopped)) {
     next_header_deadline(c);
     if (deadline_expired(c)) {
       break;
@@ -964,7 +1025,10 @@ static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
     lost(c);
     return;
   }
-  if (c->closing || deadline_expired(c)) {
+  if (c->closing || c->close_when_drained) {
+    return; /* a follower after stop is not another request */
+  }
+  if (deadline_expired(c)) {
     return;
   }
   pts_tls_status status = PTS_TLS_WANT;
@@ -1156,11 +1220,18 @@ static bool is_framing_header(const pts_string *name) {
          pts_http_equals_ignoring_case(name->bytes, name->byte_len, "connection");
 }
 
+/* True when stop(true) ran during this handler and it has not queued a response yet. */
+bool pts_http_request_abort_pending(double id) {
+  connection *c = connection_of(id);
+  return c != NULL && c->abort_unanswered && !c->answered && !c->closing;
+}
+
 void pts_http_respond(double id, double status, pts_string *status_text, pts_array *headers, pts_string *body) {
   connection *c = connection_of(id);
   if (c == NULL || !c->busy || c->closing) {
     return; /* closed meanwhile, or answered already */
   }
+  c->answered = true;
   int code = status >= 100 && status <= 999 ? (int)status : 500;
   bool bodiless = (code >= 100 && code < 200) || code == 204 || code == 304;
   bool keep_alive = c->keep_alive && !atomic_load(&c->listener->server->stopped);
@@ -1302,9 +1373,11 @@ static void start_listening(void *data) {
 }
 
 /*
- * On the listener's loop: stops accepting, closes the idle connections, and the busy ones
- * after their responses; with stop(true), those whose requests are still with the program
- * at once, aborting the requests' signals.
+ * On the listener's loop: stops accepting. A connection closes at once only when it has
+ * no request still with the program and nothing queued (HTTPS: close_notify). A queued
+ * answer is written, then that same close; a follower is not dispatched while it drains.
+ * stop(true) aborts a request the handler has not answered, and does not discard a
+ * response already queued.
  */
 static void stop_listening(void *data) {
   listener *l = data;
@@ -1316,9 +1389,20 @@ static void stop_listening(void *data) {
   for (connection *c = l->connections, *next; c != NULL; c = next) {
     next = c->next;
     if (!c->busy) {
-      close_idle(c);
+      if (queued(c) == 0) {
+        close_idle(c); /* nothing queued: an idle connection closes at once */
+      } else {
+        finish_after_queued(c);
+      }
     } else if (close_active && c->roots->request != PTS_VALUE_ABSENT) {
-      disconnected(c);
+      if (queued(c) > 0) {
+        abort_after_queued(c); /* the in-flight request is aborted; the queued answer is not */
+      } else {
+        disconnected(c);
+      }
+    } else if (close_active && !c->answered) {
+      c->abort_unanswered = true; /* the handler is on the stack and has not answered */
+      c->keep_alive = false;
     } else {
       c->keep_alive = false;
     }
