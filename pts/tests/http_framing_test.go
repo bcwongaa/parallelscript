@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -275,4 +276,177 @@ func TestHTTPFramingRejectsAmbiguityAndKeepsValidBoundaries(t *testing.T) {
 			assert.Equal(t, server.stderr.String(), "", "unexpected server diagnostics")
 		})
 	}
+}
+
+// chunkLineCase is one chunk-size, chunk-ext, trailer, or line-ending exchange.
+// status 200 expects the decoded body and the pipelined marker; any other status
+// expects that rejection alone, with the connection closed and neither request dispatched.
+type chunkLineCase struct {
+	name    string
+	headers string
+	body    string
+	status  int
+	decoded string
+}
+
+func chunkLineCases() []chunkLineCase {
+	const chunked = "Transfer-Encoding: chunked\r\n"
+	return []chunkLineCase{
+		// RFC 9112 chunk-size is 1*HEXDIG. These are not, and must be 400.
+		{name: "chunk-size-sign", headers: chunked, body: "+2\r\nab\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		{name: "chunk-size-negative-zero", headers: chunked, body: "-0\r\n\r\n", status: http.StatusBadRequest},
+		{name: "chunk-size-minus", headers: chunked, body: "-2\r\nxx\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		{name: "chunk-size-0x-prefix", headers: chunked, body: "0x2\r\nab\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		{name: "chunk-size-bare-0x", headers: chunked, body: "0x\r\n\r\n", status: http.StatusBadRequest},
+		{name: "chunk-size-leading-space", headers: chunked, body: " 2\r\nab\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		{name: "chunk-size-leading-vt", headers: chunked, body: "\v2\r\nab\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		{name: "chunk-size-trailing-space", headers: chunked, body: "2 \r\nab\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		{name: "chunk-size-empty-line", headers: chunked, body: "\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		// chunk-ext is *( BWS ";" BWS token [ BWS "=" BWS (token / quoted-string) ] ).
+		{name: "chunk-ext-junk", headers: chunked, body: "2 junk\r\nab\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		{name: "chunk-ext-empty-name", headers: chunked, body: "2;\r\nab\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		{name: "chunk-ext-unclosed-quote", headers: chunked, body: "2;ext=\"ab\r\nab\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		// trailer-section is *( field-line CRLF ). A field-line has no space before the colon.
+		{name: "trailer-not-a-field", headers: chunked, body: "2\r\nab\r\n0\r\nNotAField\r\n\r\n", status: http.StatusBadRequest},
+		{name: "trailer-space-before-colon", headers: chunked, body: "2\r\nab\r\n0\r\nFoo : bar\r\n\r\n", status: http.StatusBadRequest},
+		{name: "trailer-swallows-pipeline", headers: chunked, body: "2\r\nab\r\n0\r\n", status: http.StatusBadRequest},
+		// Controls the current grammar already accepts, including a pipelined leftover.
+		{name: "valid-chunked", headers: chunked, body: "2\r\nab\r\n0\r\n\r\n", status: http.StatusOK, decoded: "ab"},
+		{name: "valid-chunk-ext", headers: chunked, body: "2;ext=1\r\nab\r\n0\r\n\r\n", status: http.StatusOK, decoded: "ab"},
+		{name: "valid-chunk-ext-quoted", headers: chunked, body: "2;ext=\"a;b\"\r\nab\r\n0\r\n\r\n", status: http.StatusOK, decoded: "ab"},
+		{name: "valid-chunk-ext-bws", headers: chunked, body: "2 ; ext=1\r\nab\r\n0\r\n\r\n", status: http.StatusOK, decoded: "ab"},
+		{name: "valid-trailer", headers: chunked, body: "2\r\nab\r\n0\r\nX-Trace: 1\r\n\r\n", status: http.StatusOK, decoded: "ab"},
+		{name: "valid-leading-zero-size", headers: chunked, body: "0002\r\nab\r\n0\r\n\r\n", status: http.StatusOK, decoded: "ab"},
+		{name: "valid-uppercase-hex", headers: chunked, body: "A\r\nxxxxxxxxxx\r\n0\r\n\r\n", status: http.StatusOK, decoded: "xxxxxxxxxx"},
+		{name: "valid-lf-only-chunk-lines", headers: "Transfer-Encoding: chunked\n", body: "2\nab\n0\n\n", status: http.StatusOK, decoded: "ab"},
+		// A chunk-data terminator that is not LF is already a 400 and a close.
+		{name: "chunk-terminator-not-lf", headers: chunked, body: "2\r\nabX\r\n0\r\n\r\n", status: http.StatusBadRequest},
+		// A bare CR inside a header value is already a 400 and a close.
+		{name: "header-bare-cr", headers: "X-A: a\rb\r\nContent-Length: 0\r\n", body: "", status: http.StatusBadRequest},
+	}
+}
+
+func checkChunkLineFragments(t *testing.T, endpoint framingEndpoint) {
+	t.Helper()
+	t.Run("fragmented-valid-chunked", func(t *testing.T) {
+		checkFramingExchange(t, endpoint, http.StatusOK, "ab",
+			framingRequest("Transfer-Encoding: chunked\r\n", "2\r"),
+			"\nab\r\n0\r\n", "\r\n"+framingMarker)
+	})
+	t.Run("fragmented-chunk-size-sign", func(t *testing.T) {
+		checkFramingExchange(t, endpoint, http.StatusBadRequest, "",
+			framingRequest("Transfer-Encoding: chunked\r\n", "+"),
+			"2\r\nab\r\n0\r\n\r\n"+framingMarker)
+	})
+}
+
+// A bare CR in the request-target must be rejected or replaced with SP (RFC 9112 §2.2).
+// Keeping the CR and dispatching is neither.
+func checkBareCRRequestTarget(t *testing.T, endpoint framingEndpoint) {
+	t.Helper()
+	before := endpoint.count(t)
+	wire := "POST /probe\rX HTTP/1.1\r\nHost: loopback\r\nContent-Length: 0\r\n\r\n" + framingMarker
+	raw, readErr := framingExchange(t, endpoint, wire)
+	t.Logf("wire=%q response=%q read_error=%v", wire, raw, readErr)
+	responses := framingResponses(t, raw)
+	dispatched := endpoint.count(t) - before
+	rejected := readErr == nil && len(responses) == 1 && responses[0].Status == http.StatusBadRequest && responses[0].Connection == "close" && dispatched == 0
+	replaced := readErr == nil && dispatched == 2 && len(responses) == 2 &&
+		responses[0].Status == http.StatusOK && responses[0].Body == "/probe X:" && !strings.Contains(responses[0].Body, "\r") &&
+		responses[1].Status == http.StatusOK && responses[1].Body == "/marker:"
+	assert.Check(t, rejected || replaced, "bare CR in the request-target must be rejected or replaced with SP; responses=%#v dispatched=%d read_error=%v", responses, dispatched, readErr)
+}
+
+func TestHTTPChunkAndLineFraming(t *testing.T) {
+	exe := buildServer(t, "framing")
+	for _, secure := range []bool{false, true} {
+		protocol := "http"
+		if secure {
+			protocol = "https"
+		}
+		t.Run(protocol, func(t *testing.T) {
+			server, endpoint := startFramingEndpoint(t, exe, secure)
+			for _, tc := range chunkLineCases() {
+				t.Run(tc.name, func(t *testing.T) {
+					checkFramingExchange(t, endpoint, tc.status, tc.decoded, framingRequest(tc.headers, tc.body)+framingMarker)
+				})
+			}
+			checkChunkLineFragments(t, endpoint)
+			t.Run("request-target-bare-cr", func(t *testing.T) { checkBareCRRequestTarget(t, endpoint) })
+			_, body := requestWith(t, endpoint.client, "GET", endpoint.address+"/stop", "")
+			assert.Equal(t, body, "bye")
+			awaitExit(t, server)
+			assert.Equal(t, server.stderr.String(), "", "unexpected server diagnostics")
+		})
+	}
+	t.Run("fetch", func(t *testing.T) { checkFetchChunkFraming(t, buildServer(t, "chunk_line_fetch")) })
+}
+
+func checkFetchChunkFraming(t *testing.T, exe string) {
+	t.Helper()
+	valid := "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+	checkFetchChunk := func(t *testing.T, want string, parts ...string) {
+		t.Helper()
+		got := fetchChunkedResponse(t, exe, parts...)
+		assert.Equal(t, got, want)
+	}
+	t.Run("valid-chunked", func(t *testing.T) {
+		checkFetchChunk(t, "ok 200 \"ab\"\n", valid+"2\r\nab\r\n0\r\n\r\n")
+	})
+	t.Run("valid-chunk-ext", func(t *testing.T) {
+		checkFetchChunk(t, "ok 200 \"ab\"\n", valid+"2;ext=1\r\nab\r\n0\r\n\r\n")
+	})
+	t.Run("valid-trailer", func(t *testing.T) {
+		checkFetchChunk(t, "ok 200 \"ab\"\n", valid+"2\r\nab\r\n0\r\nX-Trace: 1\r\n\r\n")
+	})
+	t.Run("pipelined-leftover", func(t *testing.T) {
+		checkFetchChunk(t, "ok 200 \"ab\"\n", valid+"2\r\nab\r\n0\r\n\r\nGET /leftover HTTP/1.1\r\nHost: loopback\r\n\r\n")
+	})
+	t.Run("fragmented-valid", func(t *testing.T) {
+		checkFetchChunk(t, "ok 200 \"ab\"\n", valid+"2\r", "\nab\r\n0\r\n", "\r\n")
+	})
+	const protocolErr = "err TypeError: fetch failed | Response does not match the HTTP/1.1 protocol\n"
+	t.Run("chunk-size-sign", func(t *testing.T) {
+		checkFetchChunk(t, protocolErr, valid+"+2\r\nab\r\n0\r\n\r\n")
+	})
+	t.Run("chunk-ext-junk", func(t *testing.T) {
+		checkFetchChunk(t, protocolErr, valid+"2 junk\r\nab\r\n0\r\n\r\n")
+	})
+	t.Run("trailer-not-a-field", func(t *testing.T) {
+		checkFetchChunk(t, protocolErr, valid+"2\r\nab\r\n0\r\nNotAField\r\n\r\n")
+	})
+}
+
+func fetchChunkedResponse(t *testing.T, exe string, parts ...string) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NilError(t, err)
+	defer listener.Close()
+	accepted := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			accepted <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(framingDeadline))
+		buf := make([]byte, 4096)
+		_, _ = conn.Read(buf)
+		for i, part := range parts {
+			if _, err = io.WriteString(conn, part); err != nil {
+				accepted <- err
+				return
+			}
+			if i+1 < len(parts) {
+				time.Sleep(framingQuietWindow)
+			}
+		}
+		accepted <- nil
+	}()
+	out, err := exec.CommandContext(t.Context(), exe, "http://"+listener.Addr().String()+"/").CombinedOutput()
+	listener.Close()
+	assert.NilError(t, <-accepted)
+	assert.NilError(t, err, "%s", out)
+	return string(out)
 }

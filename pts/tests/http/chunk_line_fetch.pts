@@ -1,0 +1,11 @@
+// One loopback fetch. The URL is the first argument.
+// A decoded body prints "ok <status> <json body>".
+// A protocol failure prints "err <name>: <message> | <cause>".
+const url = process.argv[2];
+try {
+  const response = await fetch(url);
+  console.log("ok", response.status, JSON.stringify(await response.text()));
+} catch (e) {
+  const error = e as Error;
+  console.log("err", `${error.name}: ${error.message} | ${(error.cause as Error | undefined)?.message}`);
+}

@@ -436,6 +436,11 @@ bool pts_http_lists(const char *value, size_t len, const char *word) {
 /* Parses the request line and headers ending at head_end; false for a malformed one. */
 static bool parse_head(const char *bytes, const char *head_end, request *r) {
   const char *p = bytes, *line_end = memchr(p, '\n', (size_t)(head_end - p));
+  /* A bare CR is not SP and not part of the target (RFC 9112 §2.2). The CR of CRLF is the one immediately before LF. */
+  const char *line_limit = line_end - (line_end > p && line_end[-1] == '\r');
+  if (memchr(p, '\r', (size_t)(line_limit - p)) != NULL) {
+    return false;
+  }
   const char *space = memchr(p, ' ', (size_t)(line_end - p));
   if (space == NULL || space == p) {
     return false;
@@ -527,6 +532,124 @@ static bool parse_head(const char *bytes, const char *head_end, request *r) {
   return !(r->chunked && r->content_length >= 0); /* No ambiguous boundary, in either field order, even with Content-Length: 0. */
 }
 
+static int hex_digit(unsigned char ch) {
+  if (ch >= '0' && ch <= '9') {
+    return ch - '0';
+  }
+  if (ch >= 'a' && ch <= 'f') {
+    return ch - 'a' + 10;
+  }
+  if (ch >= 'A' && ch <= 'F') {
+    return ch - 'A' + 10;
+  }
+  return -1;
+}
+
+static bool is_bws(char ch) { return ch == ' ' || ch == '\t'; }
+
+static bool is_qdtext(unsigned char ch) {
+  return ch == '\t' || ch == ' ' || ch == 0x21 || (ch >= 0x23 && ch <= 0x5B) || (ch >= 0x5D && ch <= 0x7E) || ch >= 0x80;
+}
+
+static bool is_quoted_pair_char(unsigned char ch) {
+  return ch == '\t' || ch == ' ' || (ch >= 0x21 && ch <= 0x7E) || ch >= 0x80;
+}
+
+/* chunk-ext is *( BWS ";" BWS token [ BWS "=" BWS (token / quoted-string) ] ). Trailing BWS alone is not an extension. */
+static bool parse_chunk_ext(const char **p, const char *limit) {
+  const char *s = *p;
+  for (;;) {
+    const char *before_bws = s;
+    while (s < limit && is_bws(*s)) {
+      s++;
+    }
+    if (s == limit) {
+      if (s != before_bws) {
+        return false;
+      }
+      break;
+    }
+    if (*s != ';') {
+      return false;
+    }
+    s++;
+    while (s < limit && is_bws(*s)) {
+      s++;
+    }
+    const char *name = s;
+    while (s < limit && is_token_char(*s)) {
+      s++;
+    }
+    if (s == name) {
+      return false;
+    }
+    while (s < limit && is_bws(*s)) {
+      s++;
+    }
+    if (s < limit && *s == '=') {
+      s++;
+      while (s < limit && is_bws(*s)) {
+        s++;
+      }
+      if (s < limit && *s == '"') {
+        s++;
+        while (s < limit && *s != '"') {
+          unsigned char ch = (unsigned char)*s;
+          if (ch == '\\') {
+            s++;
+            if (s >= limit || !is_quoted_pair_char((unsigned char)*s)) {
+              return false;
+            }
+          } else if (!is_qdtext(ch)) {
+            return false;
+          }
+          s++;
+        }
+        if (s >= limit || *s != '"') {
+          return false;
+        }
+        s++;
+      } else {
+        const char *value = s;
+        while (s < limit && is_token_char(*s)) {
+          s++;
+        }
+        if (s == value) {
+          return false;
+        }
+      }
+    }
+  }
+  *p = s;
+  return true;
+}
+
+/* A trailer field-line: token ":" and a value with no bare CR. The server does not surface trailers. */
+static bool trailer_field_ok(const char *line, size_t len) {
+  const char *colon = memchr(line, ':', len);
+  if (colon == NULL || colon == line) {
+    return false;
+  }
+  for (size_t i = 0; i < (size_t)(colon - line); i++) {
+    if (!is_token_char(line[i])) {
+      return false;
+    }
+  }
+  const char *value = colon + 1;
+  size_t value_len = len - (size_t)(value - line);
+  if (memchr(value, '\0', value_len) != NULL || memchr(value, '\r', value_len) != NULL) {
+    return false;
+  }
+  for (size_t i = 0; i < value_len; i++) {
+    unsigned char ch = (unsigned char)value[i];
+    if (ch == ' ' || ch == '\t' || (ch >= 0x21 && ch <= 0x7E) || ch >= 0x80) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 int pts_http_dechunk(const char *body, const char *end, char **out, size_t *out_len, size_t *used) {
   const char *p = body;
   size_t len = 0, cap = 0;
@@ -537,28 +660,51 @@ int pts_http_dechunk(const char *body, const char *end, char **out, size_t *out_
       free(bytes);
       return (size_t)(end - p) > 1024 ? -1 : 0;
     }
-    char *size_end;
-    unsigned long long size = strtoull(p, &size_end, 16);
-    if (size_end == p) {
+    /* chunk-size is 1*HEXDIG, not strtoull: no sign, no 0x, no whitespace, and nothing past this line. */
+    const char *limit = line_end - (line_end > p && line_end[-1] == '\r');
+    const char *s = p;
+    unsigned long long size = 0;
+    int digits = 0;
+    while (s < limit) {
+      int digit = hex_digit((unsigned char)*s);
+      if (digit < 0) {
+        break;
+      }
+      digits++;
+      if (size <= MAX_BODY) {
+        size = size * 16 + (unsigned)digit;
+        if (size > MAX_BODY) {
+          size = MAX_BODY + 1;
+        }
+      }
+      s++;
+    }
+    if (digits == 0 || !parse_chunk_ext(&s, limit)) {
       free(bytes);
       return -1;
     }
-    if (size > MAX_BODY || len + size > MAX_BODY) {
+    if (size > MAX_BODY || len > (size_t)MAX_BODY || (size_t)size > (size_t)MAX_BODY - len) {
       free(bytes);
       return -2;
     }
     p = line_end + 1;
     if (size == 0) {
-      for (;;) { /* trailers, until the blank line */
+      for (;;) { /* trailers, each a field-line, until the blank line */
         const char *trailer_end = memchr(p, '\n', (size_t)(end - p));
         if (trailer_end == NULL) {
           free(bytes);
-          return 0;
+          return (size_t)(end - p) > 1024 ? -1 : 0;
         }
-        bool blank = trailer_end == p || (trailer_end == p + 1 && *p == '\r');
+        const char *trailer_limit = trailer_end - (trailer_end > p && trailer_end[-1] == '\r');
+        size_t trailer_len = (size_t)(trailer_limit - p);
+        const char *trailer = p;
         p = trailer_end + 1;
-        if (blank) {
+        if (trailer_len == 0) {
           break;
+        }
+        if (!trailer_field_ok(trailer, trailer_len)) {
+          free(bytes);
+          return -1;
         }
       }
       *out = bytes, *out_len = len, *used = (size_t)(p - body);
