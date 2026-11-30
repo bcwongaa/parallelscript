@@ -1,0 +1,50 @@
+{
+  "head": "e67fc3e3cfb9f1e8b0300a4495f4910d2761f0bf",
+  "build_exit": 0,
+  "suite_exit": 0,
+  "elapsed_seconds": 1056.532,
+  "events": {
+    "pass": 6632,
+    "skip": 406
+  },
+  "corpus": {
+    "pass": 264,
+    "skip": 36
+  },
+  "packages": {
+    "github.com/microsoft/typescript-go/pts/bench/binary_trees": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/fan_out": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/fib": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/fib_int": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/file_io": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/http_hello": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/http_json": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/json": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/mandelbrot": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/nbody": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/spectral_norm": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/startup": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/string_building": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/sum_reduce": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/word_count": "skip",
+    "github.com/microsoft/typescript-go/pts/bench/word_freq": "skip",
+    "github.com/microsoft/typescript-go/pts/cgen": "pass",
+    "github.com/microsoft/typescript-go/pts/diagnostic": "pass",
+    "github.com/microsoft/typescript-go/pts/check": "pass",
+    "github.com/microsoft/typescript-go/pts/ir": "skip",
+    "github.com/microsoft/typescript-go/pts/lib": "skip",
+    "github.com/microsoft/typescript-go/pts/frontend": "pass",
+    "github.com/microsoft/typescript-go/pts/numeric": "skip",
+    "github.com/microsoft/typescript-go/pts/lsp": "pass",
+    "github.com/microsoft/typescript-go/pts/toolchain": "pass",
+    "github.com/microsoft/typescript-go/cmd/pts": "pass",
+    "github.com/microsoft/typescript-go/pts/driver": "pass",
+    "github.com/microsoft/typescript-go/pts/lower": "pass",
+    "github.com/microsoft/typescript-go/pts/tests": "pass"
+  },
+  "failures": [],
+  "monitored_files": 2122,
+  "changed_files": [],
+  "suite_stderr_bytes": 0,
+  "build_stderr_bytes": 0
+}

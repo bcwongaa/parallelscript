@@ -1,0 +1,79 @@
+{
+  "date": "2026-10-27",
+  "repository": "bcwongaa/parallelscript",
+  "command": "gh run list --repo bcwongaa/parallelscript --limit 10 --json headSha,status,conclusion,databaseId",
+  "runs": [
+    {
+      "conclusion": "",
+      "databaseId": 40381207169,
+      "headSha": "b14fa3f46d93e992ecf2394c9ec00aa17ea2b761",
+      "status": "in_progress"
+    },
+    {
+      "conclusion": "skipped",
+      "databaseId": 40381207148,
+      "headSha": "b14fa3f46d93e992ecf2394c9ec00aa17ea2b761",
+      "status": "completed"
+    },
+    {
+      "conclusion": "skipped",
+      "databaseId": 40364867735,
+      "headSha": "426c91c95fd2f84f2b32ab695c3c06e26bc5e7d1",
+      "status": "completed"
+    },
+    {
+      "conclusion": "failure",
+      "databaseId": 40364867628,
+      "headSha": "426c91c95fd2f84f2b32ab695c3c06e26bc5e7d1",
+      "status": "completed"
+    },
+    {
+      "conclusion": "cancelled",
+      "databaseId": 40361029050,
+      "headSha": "2fa995062961cb34b6c70ac9a9ad93ffd0be67a8",
+      "status": "completed"
+    },
+    {
+      "conclusion": "skipped",
+      "databaseId": 40361028985,
+      "headSha": "2fa995062961cb34b6c70ac9a9ad93ffd0be67a8",
+      "status": "completed"
+    },
+    {
+      "conclusion": "skipped",
+      "databaseId": 40337811060,
+      "headSha": "4dba0fc57e451e90f891806e2e0a32a5353cafc1",
+      "status": "completed"
+    },
+    {
+      "conclusion": "failure",
+      "databaseId": 40337811057,
+      "headSha": "4dba0fc57e451e90f891806e2e0a32a5353cafc1",
+      "status": "completed"
+    },
+    {
+      "conclusion": "skipped",
+      "databaseId": 40328901037,
+      "headSha": "3087b1bda174f1a078d288de3eef7a45d9506f17",
+      "status": "completed"
+    },
+    {
+      "conclusion": "success",
+      "databaseId": 40328899585,
+      "headSha": "3087b1bda174f1a078d288de3eef7a45d9506f17",
+      "status": "completed"
+    }
+  ],
+  "interpretation": {
+    "40381207169": "In progress at startup; left for a later session, no wait/poll/recheck.",
+    "40364867628": "New CI-first priority. Completed run: macOS arm64 TestFetchHTTPSUnderSanitizers/fetch_tls_parallel exits 1 with uncaught fetch failed at PTS_THREADS=4 after the random-abort phase; Linux x86-64, Linux arm64, upstream CLI/LSP and VS Code jobs pass. Investigate before H14b3; no root/fix claim from the CI log alone.",
+    "40361029050": "Cancelled/superseded; not an exact-SHA success receipt.",
+    "40337811057": "Historical macOS deadline FIN/reset oracle failure already repaired by pushed test-only 2fa995062; see h14a-ci-closure.md.",
+    "40328899585": "Success for 3087b1bda; does not certify later SHAs."
+  },
+  "next_session_startup_2026-10-27": {
+    "command": "gh run list --limit 15 --json databaseId,status,conclusion,headSha,name,displayTitle,createdAt,url",
+    "40381207169": "completed success on b14fa3f46 (PTS). Single startup observation of the run the previous session left in progress. No further query.",
+    "40364867628": "still the failed macOS fetch_tls_parallel run under investigation; later success does not erase it"
+  }
+}

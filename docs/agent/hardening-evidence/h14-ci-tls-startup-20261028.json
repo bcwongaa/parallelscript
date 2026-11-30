@@ -1,0 +1,19 @@
+{
+  "date": "2026-10-28",
+  "repository": "bcwongaa/parallelscript",
+  "command": "gh run list --repo bcwongaa/parallelscript --limit 10 --json headSha,status,conclusion,databaseId",
+  "provenance": "Single startup query, transcribed from its actual output; no subsequent CI query or polling.",
+  "runs": [
+    {"conclusion":"success","databaseId":40476996028,"headSha":"b14fa3f46d93e992ecf2394c9ec00aa17ea2b761","status":"completed"},
+    {"conclusion":"success","databaseId":40381207169,"headSha":"b14fa3f46d93e992ecf2394c9ec00aa17ea2b761","status":"completed"},
+    {"conclusion":"skipped","databaseId":40381207148,"headSha":"b14fa3f46d93e992ecf2394c9ec00aa17ea2b761","status":"completed"},
+    {"conclusion":"skipped","databaseId":40364867735,"headSha":"426c91c95fd2f84f2b32ab695c3c06e26bc5e7d1","status":"completed"},
+    {"conclusion":"failure","databaseId":40364867628,"headSha":"426c91c95fd2f84f2b32ab695c3c06e26bc5e7d1","status":"completed"},
+    {"conclusion":"cancelled","databaseId":40361029050,"headSha":"2fa995062961cb34b6c70ac9a9ad93ffd0be67a8","status":"completed"},
+    {"conclusion":"skipped","databaseId":40361028985,"headSha":"2fa995062961cb34b6c70ac9a9ad93ffd0be67a8","status":"completed"},
+    {"conclusion":"skipped","databaseId":40337811060,"headSha":"4dba0fc57e451e90f891806e2e0a32a5353cafc1","status":"completed"},
+    {"conclusion":"failure","databaseId":40337811057,"headSha":"4dba0fc57e451e90f891806e2e0a32a5353cafc1","status":"completed"},
+    {"conclusion":"skipped","databaseId":40328901037,"headSha":"3087b1bda174f1a078d288de3eef7a45d9506f17","status":"completed"}
+  ],
+  "disposition": "Run 40337811057's FIN/reset oracle defect was fixed at 2fa995062. Run 40364867628's TLS batch failure gets the CI-first fixture-isolation repair and diagnostics in h14-ci-tls.md. Green b14fa3f46 runs do not establish that intermittent failure's cause. Provider-blocked tasks remain blocked. New repair CI: pending."
+}

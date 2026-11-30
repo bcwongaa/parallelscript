@@ -78,7 +78,13 @@ function pause(ms: number): Promise<void> {
 async function fetchAll(count: number, concurrency: number): Promise<number> {
   let right = 0;
   for (let done = 0; done < count; done += concurrency) {
-    const bodies = await Promise.all(Array.from({ length: concurrency }, (_, i) => fetch(url("localhost", `/n/${done + i}`)).then((r) => r.text())));
+    const bodies = await Promise.all(Array.from({ length: concurrency }, (_, i) => {
+      const target = url("localhost", `/n/${done + i}`);
+      return fetch(target).then((r) => r.text()).catch((error: Error) => {
+        console.error(`fetchAll count=${count} index=${done + i} url=${target}: ${failure(error)} | cause=${(error.cause as Error | undefined)?.message}`);
+        throw error;
+      });
+    }));
     right += bodies.filter((body, i) => body === `n ${done + i}`).length;
   }
   return right;

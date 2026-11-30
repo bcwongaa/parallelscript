@@ -1,0 +1,13 @@
+{
+  "date": "2026-11-30",
+  "repository": "bcwongaa/parallelscript",
+  "command": "gh run list --limit 15 and gh run list --workflow PTS --limit 30, once at session start",
+  "provenance": "Startup queries only. Run 46398041855 was in progress and was not watched. No later CI query.",
+  "runs": [
+    {"databaseId": 46398041855, "name": "PTS", "status": "in_progress", "conclusion": "", "headSha": "e67fc3e3cfb9f1e8b0300a4495f4910d2761f0bf", "createdAt": "2026-11-30T10:13:58Z"},
+    {"databaseId": 46398041791, "name": "Code Scanning - Action", "status": "completed", "conclusion": "skipped", "headSha": "e67fc3e3cfb9f1e8b0300a4495f4910d2761f0bf", "createdAt": "2026-11-30T10:13:58Z"},
+    {"databaseId": 40381207169, "name": "PTS", "status": "completed", "conclusion": "success", "headSha": "b14fa3f46d93e992ecf2394c9ec00aa17ea2b761", "createdAt": "2026-10-26T18:49:45Z"},
+    {"databaseId": 40364867628, "name": "PTS", "status": "completed", "conclusion": "failure", "headSha": "426c91c95fd2f84f2b32ab695c3c06e26bc5e7d1", "createdAt": "2026-10-26T17:02:30Z"}
+  ],
+  "disposition": "46398041855 left in progress. 40381207169 is the latest completed PTS success in the startup list. 40364867628 remains the macOS fetch_tls_parallel failure this fixture addresses. Nightly stress runs between those dates were cancelled and are not failures of a pushed repair."
+}

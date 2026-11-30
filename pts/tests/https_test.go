@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -268,22 +269,49 @@ func listen(t *testing.T, address string) net.Listener {
 	return listener
 }
 
-// listenIPv6Loopback listens on [::1] at a port it also holds on 127.0.0.1, trying other
-// ports while 127.0.0.1's is taken.
+// listenIPv6Loopback listens on [::1] at a port it holds on 127.0.0.1 first.
+// Even a temporary IPv6 listener must not intercept another lab's localhost clients.
 func listenIPv6Loopback(t *testing.T) net.Listener {
 	t.Helper()
+	return listenIPv6LoopbackWith(t, net.Listen)
+}
+
+func listenIPv6LoopbackWith(t *testing.T, bind func(string, string) (net.Listener, error)) net.Listener {
+	t.Helper()
+	listener, held, err := bindIPv6Loopback(bind)
+	assert.NilError(t, err)
+	t.Cleanup(func() { _ = listener.Close(); _ = held.Close() })
+	return listener
+}
+
+// bindIPv6Loopback reserves IPv4 before exposing IPv6, including failed candidates.
+// An IPv6-only server outside the lab may already own a candidate, so try another.
+func bindIPv6Loopback(bind func(string, string) (net.Listener, error)) (net.Listener, net.Listener, error) {
 	for range 100 {
-		listener, err := net.Listen("tcp", "[::1]:0")
-		assert.NilError(t, err)
-		held, err := net.Listen("tcp", "127.0.0.1:"+port(listener))
-		if err == nil {
-			t.Cleanup(func() { _ = listener.Close(); _ = held.Close() })
-			return listener
+		held, err := bind("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, nil, err
 		}
-		_ = listener.Close()
+		listener, err := bind("tcp", "[::1]:"+port(held))
+		if err == nil {
+			return listener, held, nil
+		}
+		_ = held.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, nil, err
+		}
 	}
-	t.Fatal("no port free on both loopbacks")
-	return nil
+	return nil, nil, errors.New("no port free on both loopbacks")
+}
+
+func canListenIPv6Loopback(bind func(string, string) (net.Listener, error)) bool {
+	listener, held, err := bindIPv6Loopback(bind)
+	if err != nil {
+		return false
+	}
+	_ = listener.Close()
+	_ = held.Close()
+	return true
 }
 
 // port is the port listener listens on.
@@ -538,8 +566,7 @@ func startTLSLab(t *testing.T) *tlsLab {
 	lab.name("localhost", "https://localhost:"+main)
 	lab.name("127.0.0.1", "https://127.0.0.1:"+main)
 	lab.name("localhost-as-http", "http://localhost:"+main)
-	if listener, err := net.Listen("tcp", "[::1]:0"); err == nil {
-		_ = listener.Close()
+	if canListenIPv6Loopback(net.Listen) {
 		lab.name("[::1]", "https://[::1]:"+lab.serveTLS(t, mux, "[::1]:0", good, nil, ""))
 	} else {
 		lab.absent = append(lab.absent, "by IPv6 address ")
