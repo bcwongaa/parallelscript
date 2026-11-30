@@ -24,6 +24,12 @@ CHAIN = [  # (model id, via CLIProxyAPI) in priority order
     ("gpt-6.1-sol", True),
     ("grok-4.7", True),
 ]
+# Owner override: PTS_HARDENING_MODELS="grok-4.7" (comma list) restricts the run to those models,
+# in CHAIN order. Owner directive 2026-11-30: "Continue the work on grok 4.7. use subagent."
+_ONLY = [m.strip() for m in os.environ.get("PTS_HARDENING_MODELS", "").split(",") if m.strip()]
+if _ONLY:
+    CHAIN = [c for c in CHAIN if c[0] in _ONLY]
+    assert CHAIN, f"PTS_HARDENING_MODELS={_ONLY} matches no known model"
 MODEL = CHAIN[0][0]
 VIA_PROXY = CHAIN[0][1]
 MAX_TURNS = 500
@@ -35,7 +41,8 @@ OPUS_WEEKLY_CAP = 0.70      # the driver never takes the weekly window past this
 OPUS_HEADSTART = 0.10       # allowance available at the start of a week
 OPUS_FIVE_HOUR_START = 0.70 # don't start an Opus session above this 5-hour utilization
 OPUS_HARD_STOP = OPUS_WEEKLY_CAP + 0.05  # stop a running session past this weekly utilization
-FALLBACK_SESSIONS_PER_DAY = 3  # gpt-6.1-sol / grok-4.7: no utilization signal, so cap sessions per day
+# gpt-6.1-sol / grok-4.7 give no utilization signal, so cap their sessions per day.
+FALLBACK_SESSIONS_PER_DAY = int(os.environ.get("PTS_PROXY_SESSIONS_PER_DAY", "3"))
 LIMIT_RE = re.compile(r"usage limit|rate.?limit|limit reached|hit your limit|quota|429|overloaded|"
                       r"insufficient|exhausted|credit balance|too many requests", re.I)
 ROOT = Path.home() / ".local/state/pts-hardening"
@@ -73,6 +80,14 @@ If the model's usage limit is hit, checkpoint and exit; the driver switches mode
 No asking the owner for routine decisions: act within the supplied plan and locked constraints.
 If a task is refused by the model provider, record it as blocked with the exact error, do not
 rephrase it to get around the refusal, and move to the next independent task.
+SUBAGENTS: the Agent tool's model field accepts only aliases; omit it or use "opus", which the
+driver maps to {model}. Never pass "fable" or any other alias (that selects a different model).
+OWNER DIRECTIVE 2026-11-30 (grok-only run): the owner moved all remaining work to grok-4.7. As with
+H01b when the owner switched models, gates refused by the gpt-6.1-sol provider (H09b5b review, H13b
+reproduction, H14b1 review, H14b2 review, H36 whole-port review) are ordinary tasks for grok-4.7:
+run each fresh with its original scope and unchanged wording, in plan order. If grok-4.7 also
+refuses, record it and leave it blocked. First check git status: uncommitted H14 TLS-fixture work
+from session 92 (its reviewer had not returned) must be reviewed and committed or archived before new work.
 """
 AGENT_PROMPTS = {
     "reproducer": ("Reproduce a current ParallelScript defect and design a failing regression",
@@ -273,7 +288,7 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
                 w = windows(d)
                 if w:
                     (ROOT / "usage.json").write_text(json.dumps({"model": model, "at": time.time(), **w}))
-                    if model == CHAIN[0][0] and w.get("seven_day", (0, 0))[0] >= OPUS_HARD_STOP:
+                    if not via_proxy(model) and w.get("seven_day", (0, 0))[0] >= OPUS_HARD_STOP:
                         over_budget = True
                         log(f"STOP: weekly utilization {w['seven_day'][0]:.0%} past the driver's hard cap "
                             f"{OPUS_HARD_STOP:.0%}; ending the session (work is committed slice by slice)")
@@ -348,12 +363,12 @@ def pick_model(cooldown: dict, notes: list | None = None) -> str | None:
     for model, _ in CHAIN:
         if cooldown.get(model, 0) > time.time():
             continue
-        if model != CHAIN[0][0] and fallback_sessions_today(model) >= FALLBACK_SESSIONS_PER_DAY:
+        if via_proxy(model) and fallback_sessions_today(model) >= FALLBACK_SESSIONS_PER_DAY:
             if notes is not None:
                 notes.append(f"{model}: {FALLBACK_SESSIONS_PER_DAY} sessions today already")
             continue
         ok, txt = probe(model)
-        if ok and model == CHAIN[0][0]:
+        if ok and not via_proxy(model):
             fine, why, retry = budget_ok(LAST_WINDOWS.get(model))
             if not fine:
                 cooldown[model] = retry
@@ -379,7 +394,7 @@ def main() -> None:
         cooldown: dict[str, float] = {}
         current = None
         none_notified = False
-        notify("Hardening driver started: claude-opus-5-5 -> gpt-6.1-sol -> grok-4.7, "
+        notify("Hardening driver started: " + " -> ".join(m for m, _ in CHAIN) + ", "
                f"xhigh, {MAX_TURNS} turns/session; budget: Opus paced to {OPUS_WEEKLY_CAP:.0%} of the week, "
                f"fallbacks {FALLBACK_SESSIONS_PER_DAY} sessions/day each")
         while not complete():

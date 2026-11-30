@@ -87,6 +87,17 @@ class HardeningDriverTests(unittest.TestCase):
         self.assertIn("Historical docs/agent/DONE", driver.PROMPT)
 
 
+class OverrideTests(unittest.TestCase):
+    def test_env_restricts_chain(self):
+        import os, subprocess, sys
+        code = ("import sys; sys.path.insert(0, %r); import hardening_driver as h; "
+                "print(h.MODEL, [m for m, _ in h.CHAIN], h.VIA_PROXY)") % str(HERE)
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             env={**os.environ, "PTS_HARDENING_MODELS": "grok-4.7"}).stdout.strip()
+        self.assertEqual(out, "grok-4.7 ['grok-4.7'] True")
+        self.assertIn("never pass \"fable\"", driver.PROMPT.lower())
+
+
 class BudgetTests(unittest.TestCase):
     def test_pacing_allows_more_as_the_week_passes(self):
         reset = 1_000_000_000.0
