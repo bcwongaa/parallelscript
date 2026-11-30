@@ -78,7 +78,7 @@ typedef struct server {
   atomic_bool close_active; /* stop(true): connections with requests in flight close too */
   int port;
   uint32_t listener_count;
-  uint32_t handshake_timeout, headers_timeout; /* absolute millisecond budgets; 0 disables (D-230) */
+  uint32_t handshake_timeout, headers_timeout, request_timeout; /* absolute millisecond budgets; 0 disables (D-230, D-231) */
   atomic_uint turn; /* on macOS, where the loops share a socket: the listener the next connection goes to (hand_off) */
   listener listeners[]; /* the calling loop's first */
 } server;
@@ -97,8 +97,9 @@ typedef struct connection {
   connection_roots *roots; /* uncollectable */
   pts_tls *tls;            /* an https connection's session; NULL for http */
   uv_timer_t *deadline;    /* separately closed/freed: the TCP close callback frees this connection */
-  uint64_t deadline_at;    /* monotonic nanoseconds; 0 while no deadline applies */
-  bool headers_pending;   /* false once headers are complete, including while buffering a body */
+  uint64_t deadline_at;         /* monotonic nanoseconds of the armed budget; 0 while none applies */
+  uint64_t request_deadline_at; /* whole-request origin; kept when complete headers drop their budget */
+  bool headers_pending;         /* false once headers are complete, including while buffering a body */
   uint32_t slot;
   bool busy;        /* a request is with the program, or its last response is being written */
   bool processing;  /* inside process(): an answer given meanwhile leaves the next request to its loop */
@@ -249,9 +250,10 @@ static void on_deadline(uv_timer_t *timer) {
   close_connection(c); /* no queued 408 or TLS alert: an unread answer must not defer expiry */
 }
 
-static void start_deadline(connection *c, uint32_t milliseconds) {
+/* Arms the absolute nanosecond deadline, or disarms when at is 0. Does not move request_deadline_at. */
+static void set_deadline(connection *c, uint64_t at) {
   stop_deadline(c);
-  if (milliseconds == 0) {
+  if (at == 0) {
     return;
   }
   if (c->deadline == NULL) {
@@ -259,9 +261,27 @@ static void start_deadline(connection *c, uint32_t milliseconds) {
     uv_timer_init(pts_uv_loop(), c->deadline);
     c->deadline->data = c;
   }
-  c->deadline_at = uv_hrtime() + (uint64_t)milliseconds * 1000000;
+  c->deadline_at = at;
+  uint64_t now = uv_hrtime();
+  uint64_t remaining = at > now ? (at - now + 999999) / 1000000 : 0;
   uv_update_time(pts_uv_loop()); /* a long callback must not arm against the loop's old time */
-  uv_timer_start(c->deadline, on_deadline, milliseconds, 0);
+  uv_timer_start(c->deadline, on_deadline, remaining, 0);
+}
+
+static void start_deadline(connection *c, uint32_t milliseconds) {
+  set_deadline(c, milliseconds == 0 ? 0 : uv_hrtime() + (uint64_t)milliseconds * 1000000);
+}
+
+/* One sample starts the header and request budgets; the timer arms whichever ends first. */
+static void start_request_deadlines(connection *c) {
+  server *s = c->listener->server;
+  uint64_t now = uv_hrtime();
+  c->request_deadline_at = s->request_timeout == 0 ? 0 : now + (uint64_t)s->request_timeout * 1000000;
+  uint64_t at = c->headers_pending && s->headers_timeout != 0 ? now + (uint64_t)s->headers_timeout * 1000000 : 0;
+  if (c->request_deadline_at != 0 && (at == 0 || c->request_deadline_at < at)) {
+    at = c->request_deadline_at;
+  }
+  set_deadline(c, at);
 }
 
 typedef struct write_request {
@@ -281,11 +301,11 @@ static void abort_after_queued(connection *c);
 
 static size_t queued(connection *c) { return uv_stream_get_write_queue_size((uv_stream_t *)&c->tcp); }
 
-/* Idle keepalive is not a header read; buffered followers wait for preceding output. */
-static void next_header_deadline(connection *c) {
-  if (!c->closing && !c->busy && c->headers_pending && c->in_len > 0 &&
+/* Idle keepalive is not a request read; buffered followers wait for preceding output. */
+static void next_request_deadline(connection *c) {
+  if (!c->closing && !c->busy && c->in_len > 0 &&
       (c->tls == NULL || c->secured) && c->deadline_at == 0 && queued(c) == 0) {
-    start_deadline(c, c->listener->server->headers_timeout);
+    start_request_deadlines(c); /* a follower may already be waiting for its body */
   }
 }
 
@@ -330,8 +350,12 @@ static void on_written(uv_write_t *req, int status) {
     start_reading(c);
     process(c);
     pts_run_microtasks();
+  } else if (!c->closing && !c->busy && !c->close_when_drained && c->in_len > 0 && queued(c) == 0 &&
+             !atomic_load(&c->listener->server->stopped)) {
+    process(c); /* a buffered body's 100 Continue waits until preceding final output drains */
+    pts_run_microtasks();
   }
-  next_header_deadline(c); /* also when the queue never reached MAX_QUEUED */
+  next_request_deadline(c); /* also when the queue never reached MAX_QUEUED */
   free(w->bytes);
   free(w);
 }
@@ -390,6 +414,14 @@ static void send_parts(connection *c, const char *head, size_t head_len, const c
 
 static void send_bytes(connection *c, const char *text, size_t len, bool close_after) { send_parts(c, text, len, NULL, 0, close_after); }
 
+/* 100 Continue is this request's own write: it must not go out after expiry, or ahead of a queued final response. */
+static void send_continue(connection *c) {
+  if (!c->continued && queued(c) == 0 && !deadline_expired(c)) {
+    c->continued = true;
+    send_bytes(c, "HTTP/1.1 100 Continue\r\n\r\n", 25, false);
+  }
+}
+
 /* "date: <now as HTTP-date>\r\n", formatted once a second per loop (RFC 9110 asks origin servers for a date). */
 static const char *date_line(void) {
   static _Thread_local char line[64];
@@ -406,6 +438,9 @@ static const char *date_line(void) {
 
 /* An error the server answers itself, closing the connection after it. */
 static void send_error(connection *c, int status, const char *reason) {
+  if (deadline_expired(c)) {
+    return; /* expiry closes with no response, ahead of a 400 or 431 */
+  }
   char text[192];
   int len = snprintf(text, sizeof text, "HTTP/1.1 %d %s\r\n%scontent-length: 0\r\nconnection: close\r\n\r\n", status, reason, date_line());
   stop_deadline(c);
@@ -850,7 +885,7 @@ static void process(connection *c) {
   }
   c->processing = true;
   while (!c->busy && !c->closing && !c->draining && !c->close_when_drained && !atomic_load(&c->listener->server->stopped)) {
-    next_header_deadline(c);
+    next_request_deadline(c);
     if (deadline_expired(c)) {
       break;
     }
@@ -866,14 +901,19 @@ static void process(connection *c) {
         break;
       }
     }
+    if (deadline_expired(c)) {
+      break; /* the scan must not send 431 or 100 Continue after the budget */
+    }
     if (head_end == NULL) {
       if (c->in_len > MAX_HEAD) {
         send_error(c, 431, "Request Header Fields Too Large");
       }
       break;
     }
-    c->headers_pending = false;
-    stop_deadline(c); /* the body, 100 Continue and the handler are not header reads */
+    if (c->headers_pending) {
+      c->headers_pending = false;
+      set_deadline(c, c->request_deadline_at); /* complete headers end only their own budget */
+    }
     request r = {0};
     if (!parse_head(c->in, head_end, &r)) {
       send_error(c, 400, "Bad Request");
@@ -889,9 +929,8 @@ static void process(connection *c) {
         break;
       }
       if (done == 0) {
-        if (r.expect_continue && !c->continued) {
-          c->continued = true;
-          send_bytes(c, "HTTP/1.1 100 Continue\r\n\r\n", 25, false);
+        if (r.expect_continue) {
+          send_continue(c);
         }
         break;
       }
@@ -902,9 +941,8 @@ static void process(connection *c) {
         break;
       }
       if ((int64_t)(end - head_end) < r.content_length) {
-        if (r.expect_continue && !c->continued) {
-          c->continued = true;
-          send_bytes(c, "HTTP/1.1 100 Continue\r\n\r\n", 25, false);
+        if (r.expect_continue) {
+          send_continue(c);
         }
         break;
       }
@@ -913,6 +951,12 @@ static void process(connection *c) {
       memcpy(body, head_end, body_len);
       used += body_len;
     }
+    if (deadline_expired(c)) {
+      free(body);
+      break; /* a fully buffered request still misses dispatch when its budget already ended */
+    }
+    stop_deadline(c); /* a fully received request is not timed, even if its handler waits */
+    c->request_deadline_at = 0;
     request copy = r; /* r's method and target point into the buffer: copied before consume moves its bytes */
     char *line = checked(malloc(r.method_len + r.target_len));
     memcpy(line, r.method, r.method_len);
@@ -974,7 +1018,7 @@ static pts_tls_status unseal(connection *c, const char *bytes, size_t len) {
     }
     c->secured = status == PTS_TLS_DONE;
     if (c->secured) {
-      start_deadline(c, c->listener->server->headers_timeout);
+      start_request_deadlines(c); /* the request clock starts with the header clock, after the handshake */
     }
   }
   reserve(c); /* process() reads the buffer, decrypted requests or not */
@@ -1149,7 +1193,11 @@ static void start_connection(listener *l, connection *c) {
     }
   }
   c->headers_pending = true;
-  start_deadline(c, c->tls != NULL ? l->server->handshake_timeout : l->server->headers_timeout);
+  if (c->tls != NULL) {
+    start_deadline(c, l->server->handshake_timeout); /* the request clock waits until the handshake completes */
+  } else {
+    start_request_deadlines(c);
+  }
   start_reading(c);
 }
 
@@ -1559,7 +1607,7 @@ static void make_identities(server *s, pts_array *tls) {
 }
 
 double pts_http_listen(double port, pts_string *hostname, bool every_loop, pts_array *tls, double handshake_timeout, double headers_timeout,
-                       pts_closure *on_request, pts_closure *on_disconnect) {
+                       double request_timeout, pts_closure *on_request, pts_closure *on_disconnect) {
   uv_once(&servers_once, init_servers);
   pts_uv_loop(); /* throws on a thread without a loop */
   struct sockaddr_storage address = address_of(hostname, port);
@@ -1570,6 +1618,7 @@ double pts_http_listen(double port, pts_string *hostname, bool every_loop, pts_a
   s->listener_count = count;
   s->handshake_timeout = (uint32_t)handshake_timeout;
   s->headers_timeout = (uint32_t)headers_timeout;
+  s->request_timeout = (uint32_t)request_timeout;
   for (uint32_t i = 0; i < count; i++) { /* this thread's loop first (where start_listening opens it below), then the loops after it */
     s->listeners[i].server = s;
     s->listeners[i].loop = (uint16_t)((pts_own_loop() + i) % (every_loop ? count : 1u << LOOP_BITS));

@@ -10,7 +10,7 @@
 import { AbortController, AbortSignal, type EventListener } from "pts:internal/abort";
 
 declare function pts_http_listen(port: number, hostname: string, everyLoop: boolean, tls: string[],
-    handshakeTimeout: number, headersTimeout: number,
+    handshakeTimeout: number, headersTimeout: number, requestTimeout: number,
     onRequest: (connection: number, method: string, target: string, headers: string[], body: string) => unknown,
     onDisconnect: (request: unknown) => void): number;
 declare function pts_http_respond(connection: number, status: number, statusText: string, headers: string[], body: string): void;
@@ -401,6 +401,8 @@ export interface ServeOptions {
     handshakeTimeout?: number;
     // Absolute request-header budget in milliseconds (default 60000; 0 disables).
     headersTimeout?: number;
+    // Absolute headers-and-body budget in milliseconds (default 300000; 0 disables).
+    requestTimeout?: number;
     // The response to each request.
     fetch: (request: Request, server: Server) => Response | Promise<Response>;
     // The response when fetch throws (default: the error on stderr and a 500 response).
@@ -421,6 +423,7 @@ export class Server {
         this.#id = pts_http_listen(options.port ?? 3000, this.hostname, options.reusePort ?? false, tlsParts(options.tls),
             deadlineOption(options.handshakeTimeout, 10000, "handshakeTimeout"),
             deadlineOption(options.headersTimeout, 60000, "headersTimeout"),
+            deadlineOption(options.requestTimeout, 300000, "requestTimeout"),
             (connection, method, target, headers, body) => receive(options, this, connection, method, target, headers, body),
             (request) => disconnect(request as Request)); // the runtime keeps what receive returned
         this.port = pts_http_port(this.#id);

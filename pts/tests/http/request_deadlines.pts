@@ -1,0 +1,119 @@
+// Structural options keep this fixture runnable on the exact pre-H14b2 base.
+// All HTTP bytes come from bounded local clients; no malformed framing is needed.
+import { serve, type Server, type ServeOptions, type TLSOptions } from "pts:http";
+import { AtomicInt } from "pts:sync";
+
+const calls = new AtomicInt(0);
+const holds = new AtomicInt(0);
+const aborted = new AtomicInt(0);
+const large = "r".repeat(4 * 1024 * 1024);
+const slowHandlerMilliseconds = 1200;
+
+function later(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function pathOf(request: Request): string {
+  return request.url.slice(request.url.indexOf("/", request.url.indexOf("://") + 3));
+}
+
+async function answer(request: Request, server: Server): Promise<Response> {
+  const path = pathOf(request);
+  if (path === "/count") {
+    return new Response(String(calls.load()));
+  }
+  if (path === "/held") {
+    return new Response(`${holds.load()}:${aborted.load()}`);
+  }
+  if (path === "/memory") {
+    return Response.json(process.memoryUsage());
+  }
+  if (path === "/stop") {
+    setTimeout(() => server.stop(true), 20);
+    return new Response("stopping");
+  }
+  calls.add(1);
+  if (path === "/slow") {
+    await later(slowHandlerMilliseconds);
+    return new Response(`slow:${request.signal.aborted}`);
+  }
+  if (path === "/until-abort") {
+    holds.add(1);
+    await new Promise<void>((resolve) => request.signal.addEventListener("abort", () => {
+      aborted.add(1);
+      resolve();
+    }));
+    return new Response("a late answer is discarded");
+  }
+  if (path === "/large") {
+    return new Response(large);
+  }
+  if (path === "/echo") {
+    return new Response(await request.text());
+  }
+  return new Response("ok");
+}
+
+function validateOption(label: string, value: number | undefined, port: number = 0): void {
+  const options: ServeOptions & { requestTimeout: number | undefined } = {
+    port,
+    hostname: "127.0.0.1",
+    reusePort: false,
+    handshakeTimeout: 0,
+    headersTimeout: 0,
+    requestTimeout: value,
+    fetch: () => new Response("unused"),
+  };
+  try {
+    const server = serve(options);
+    server.stop(true);
+    console.log(label, "accepted");
+  } catch (error) {
+    console.log(label, error instanceof RangeError, String(error).includes("requestTimeout"));
+  }
+}
+
+if (process.env.H14_REQUEST_VALIDATE === "1") {
+  validateOption("undefined", undefined);
+  validateOption("zero", 0);
+  validateOption("negative-zero", -0);
+  validateOption("one", 1);
+  validateOption("maximum", 2147483647);
+  validateOption("negative", -1);
+  validateOption("fraction", 1.5);
+  validateOption("nan", NaN);
+  validateOption("infinity", Infinity);
+  validateOption("negative-infinity", -Infinity);
+  validateOption("above-maximum", 2147483648);
+  validateOption("unsafe-integer", Number.MAX_SAFE_INTEGER);
+  validateOption("before-listening", -1, Number(process.env.H14_REQUEST_OCCUPIED_PORT));
+  const omitted: ServeOptions = {
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: () => new Response("unused"),
+  };
+  const server = serve(omitted);
+  server.stop(true);
+  console.log("omitted accepted");
+} else {
+  const certFile = process.env.H14_TLS_CERT_FILE ?? "";
+  const tls: TLSOptions | undefined = certFile === "" ? undefined : {
+    certFile,
+    keyFile: process.env.H14_TLS_KEY_FILE,
+  };
+  const requestTimeout = process.env.H14_REQUEST_TIMEOUT === "undefined"
+    ? undefined : Number(process.env.H14_REQUEST_TIMEOUT ?? "600");
+  const options: ServeOptions & { requestTimeout: number | undefined } = {
+    port: 0,
+    hostname: "127.0.0.1",
+    reusePort: true,
+    tls,
+    handshakeTimeout: Number(process.env.H14_HANDSHAKE_TIMEOUT ?? "6000"),
+    headersTimeout: Number(process.env.H14_HEADERS_TIMEOUT ?? "0"),
+    requestTimeout,
+    fetch: answer,
+    error: (error: unknown): Response => new Response(String(error), { status: 500 }),
+  };
+  const server = serve(options);
+  console.log("listening", server.port);
+}
