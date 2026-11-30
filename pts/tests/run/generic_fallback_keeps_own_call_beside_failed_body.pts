@@ -1,0 +1,73 @@
+// C176: Weird<Dog[]>.animals fails in the same statement as maker.make(5) (D-094: a Dog[]
+// returned as an Animal[]). The class body is lowered after the trial, so the report stands.
+// Only that instance is dropped. The program's own Weird<number>.animals keeps the by-name
+// call. use(w) still throws: the failing demand's own call keeps its erased copy (C248, H17).
+// no-diff: C248: use(w) throws Expected Box<Dog[]>, got Box<any>, where Node prints dogs 1
+class Box<T> {
+  constructor(public value: T) {}
+}
+class Animal {
+  name = "a";
+}
+class Dog extends Animal {
+  bark = 1;
+}
+interface Maker {
+  make<T>(x: T): Box<T>;
+}
+class ClassMaker implements Maker {
+  make<T>(x: T): Box<T> {
+    return new Box(x);
+  }
+}
+const maker: Maker = new ClassMaker();
+function show(b: Box<number>): number {
+  return b.value + 1;
+}
+class Weird<T> {
+  constructor(public value: T) {}
+  animals(): Animal[] {
+    const v = this.value;
+    return (console.log("made", show(maker.make(5))), (Array.isArray(v) ? v : []));
+  }
+}
+function use(f: <T>(x: T) => Box<T>): void {
+  const b: Box<Dog[]> = f([new Dog()]);
+  console.log("dogs", b.value.length);
+}
+function main(): void {
+  const named = <T>(x: T): Box<T> => new Box(x);
+  try {
+    const b: Box<number> = named(5);
+    console.log("named", b.value + 1);
+  } catch (e: any) {
+    console.log("named", e.name, e.message);
+  }
+  try {
+    console.log("own", new Weird(1).animals().length);
+  } catch (e: any) {
+    console.log("own", e.name, e.message);
+  }
+  const w = <T>(x: T): Box<T> => {
+    const h = new Weird(x);
+    return new Box(x);
+  };
+  const d: any = w;
+  try {
+    console.log("erased", d(1).value);
+  } catch (e: any) {
+    console.log("erased", e.name, e.message);
+  }
+  try {
+    use(w);
+  } catch (e: any) {
+    console.log("use", e.name, e.message);
+  }
+}
+main();
+// expect:
+// named 6
+// made 6
+// own 0
+// erased 1
+// use TypeError Expected Box<Dog[]>, got Box<any>

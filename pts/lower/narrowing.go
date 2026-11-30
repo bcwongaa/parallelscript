@@ -442,17 +442,31 @@ func (l *lowerer) blamingSite(node *ast.Node, kind siteKind) (restore func()) {
 
 // usedSite records that the statement being lowered uses what the demand of the call at
 // node (kind) made: the rest of the statement is the call site's code too (here), a result
-// that doesn't fit where it goes among it.
+// that doesn't fit where it goes among it. The cut is this instance's (siteOwner): the
+// same call node in another instance of the method is not that statement (C176).
 func (l *lowerer) usedSite(node *ast.Node, kind siteKind) {
-	if p := l.sitePairing(node, kind); !slices.Contains(l.statementSites, p) {
+	p := l.sitePairing(node, kind)
+	p.owner = siteOwner(l.subst)
+	l.containing.record(p, l.subst, nil) // the cut's own key, so its level cap is this occurrence's
+	if !slices.Contains(l.statementSites, p) {
 		l.statementSites = append(slices.Clip(l.statementSites), p)
 	}
 }
 
 // leavesOutSite reports whether the call at node is lowered as the first later fallback
-// that doesn't make its demand (kind) lowers it (Narrowing).
+// that doesn't make its demand (kind) lowers it (Narrowing). A cut with no owner was
+// recorded for every instance; a statement cut (usedSite) only for the instance that
+// reported it.
 func (l *lowerer) leavesOutSite(node *ast.Node, kind siteKind) bool {
-	return l.narrowing.leavesOut(l.sitePairing(node, kind))
+	p := l.sitePairing(node, kind)
+	if l.narrowing.leavesOut(p) {
+		return true
+	}
+	if owner := siteOwner(l.subst); owner != "" {
+		p.owner = owner
+		return l.narrowing.leavesOut(p)
+	}
+	return false
 }
 
 func (l *lowerer) sitePairing(node *ast.Node, kind siteKind) pairing {
@@ -467,6 +481,17 @@ func (l *lowerer) pairingOf(d *demand, value *genericFunc, level Specialization)
 	p := pairing{call: d.node, name: d.name, value: value.node, signature: l.demandIdentity(d), owner: substitutionIdentity(value.outer), level: min(d.level(), level)}
 	l.containing.record(p, d.subst, value.outer)
 	return p
+}
+
+// siteOwner is the instance whose statement a usedSite cut belongs to, or "" when the
+// statement is the program's own. Checker ids survive relowerings of one checked program,
+// so the next lowering of this instance matches and another instance of the same call does
+// not. An empty substitution still has an identity: it is not the program's own.
+func siteOwner(subst *substitution) string {
+	if subst == nil {
+		return ""
+	}
+	return substitutionIdentity(subst)
 }
 
 // substitutionIdentity is the checker's semantic bindings, not how the instance was
