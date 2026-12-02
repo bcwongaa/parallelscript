@@ -11,6 +11,7 @@ import { AbortController, AbortSignal, type EventListener } from "pts:internal/a
 
 declare function pts_http_listen(port: number, hostname: string, everyLoop: boolean, tls: string[],
     handshakeTimeout: number, headersTimeout: number, requestTimeout: number,
+    keepAliveTimeout: number, writeTimeout: number,
     onRequest: (connection: number, method: string, target: string, headers: string[], body: string) => unknown,
     onDisconnect: (request: unknown) => void): number;
 declare function pts_http_respond(connection: number, status: number, statusText: string, headers: string[], body: string): void;
@@ -403,6 +404,10 @@ export interface ServeOptions {
     headersTimeout?: number;
     // Absolute headers-and-body budget in milliseconds (default 300000; 0 disables).
     requestTimeout?: number;
+    // Idle budget after a keep-alive response has drained, until the next request byte (default 5000; 0 disables).
+    keepAliveTimeout?: number;
+    // Budget while a response is still queued because the client is not reading (default 0, disabled).
+    writeTimeout?: number;
     // The response to each request.
     fetch: (request: Request, server: Server) => Response | Promise<Response>;
     // The response when fetch throws (default: the error on stderr and a 500 response).
@@ -424,6 +429,8 @@ export class Server {
             deadlineOption(options.handshakeTimeout, 10000, "handshakeTimeout"),
             deadlineOption(options.headersTimeout, 60000, "headersTimeout"),
             deadlineOption(options.requestTimeout, 300000, "requestTimeout"),
+            deadlineOption(options.keepAliveTimeout, 5000, "keepAliveTimeout"),
+            deadlineOption(options.writeTimeout, 0, "writeTimeout"),
             (connection, method, target, headers, body) => receive(options, this, connection, method, target, headers, body),
             (request) => disconnect(request as Request)); // the runtime keeps what receive returned
         this.port = pts_http_port(this.#id);

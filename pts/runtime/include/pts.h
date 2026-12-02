@@ -2122,9 +2122,12 @@ pts_value pts_match_groups(const pts_array *array);
  * with Node's message (`listen EADDRINUSE: …`) if it can't listen, or serve's if the
  * certificate or key can't be read or taken. Handshake/header/request budgets are
  * validated milliseconds (0 disables), absolute and pre-dispatch only (D-230, D-231).
+ * keep_alive_timeout starts after a keep-alive response has drained; write_timeout while a
+ * response is still queued. stop() finishes a queued answer instead of cutting it.
  */
 double pts_http_listen(double port, pts_string *hostname, bool every_loop, pts_array *tls, double handshake_timeout, double headers_timeout,
-                       double request_timeout, struct pts_closure *on_request, struct pts_closure *on_disconnect);
+                       double request_timeout, double keep_alive_timeout, double write_timeout, struct pts_closure *on_request,
+                       struct pts_closure *on_disconnect);
 /* Answers request id (ignored if its connection has closed): headers are names and values in turn. */
 void pts_http_respond(double id, double status, pts_string *status_text, pts_array *headers, pts_string *body);
 /* The port server id listens on. */

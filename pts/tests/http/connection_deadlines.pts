@@ -1,0 +1,127 @@
+// H14b3 (D-231, D-236). keepAliveTimeout and writeTimeout.
+// Other budgets are explicit zeroes so only these two clocks can close a connection.
+// Undefined uses the library default (5000 ms idle, write disabled).
+import { serve, type Server, type ServeOptions, type TLSOptions } from "pts:http";
+
+const large = "w".repeat(8 * 1024 * 1024);
+const slowHandlerMilliseconds = 1200;
+
+type ConnectionServeOptions = ServeOptions & {
+  keepAliveTimeout: number | undefined;
+  writeTimeout: number | undefined;
+};
+
+function later(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function pathOf(request: Request): string {
+  return request.url.slice(request.url.indexOf("/", request.url.indexOf("://") + 3));
+}
+
+function timeoutFromEnv(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "undefined") {
+    return undefined;
+  }
+  return Number(raw);
+}
+
+async function answer(request: Request, server: Server): Promise<Response> {
+  const path = pathOf(request);
+  if (path === "/slow") {
+    await later(slowHandlerMilliseconds);
+    return new Response(`slow:${request.signal.aborted}`);
+  }
+  if (path === "/large") {
+    // Visible only once the loop waits, which is after this response is queued.
+    console.log("queued /large");
+    return new Response(large);
+  }
+  if (path === "/echo") {
+    return new Response(await request.text());
+  }
+  if (path === "/stop") {
+    server.stop(false);
+    console.log("stopped false");
+    return new Response("bye");
+  }
+  if (path === "/stop-true") {
+    // Answer first. stop(true) from inside this handler would abort it.
+    setTimeout(() => server.stop(true), 20);
+    return new Response("bye");
+  }
+  return new Response("ok");
+}
+
+function validate(name: string, label: string, value: number | undefined, port: number): void {
+  const options: ConnectionServeOptions = {
+    port,
+    hostname: "127.0.0.1",
+    reusePort: false,
+    handshakeTimeout: 0,
+    headersTimeout: 0,
+    requestTimeout: 0,
+    keepAliveTimeout: name === "keepAliveTimeout" ? value : 0,
+    writeTimeout: name === "writeTimeout" ? value : 0,
+    fetch: () => new Response("unused"),
+  };
+  try {
+    const server = serve(options);
+    server.stop(true);
+    console.log(name, label, "accepted");
+  } catch (error) {
+    console.log(name, label, error instanceof RangeError, String(error).includes(name));
+  }
+}
+
+if (process.env.H14_CONN_VALIDATE === "1") {
+  const occupied = Number(process.env.H14_CONN_OCCUPIED_PORT ?? "0");
+  for (const name of ["keepAliveTimeout", "writeTimeout"]) {
+    validate(name, "undefined", undefined, 0);
+    validate(name, "zero", 0, 0);
+    validate(name, "negative-zero", -0, 0);
+    validate(name, "one", 1, 0);
+    validate(name, "maximum", 2147483647, 0);
+    validate(name, "negative", -1, 0);
+    validate(name, "fraction", 1.5, 0);
+    validate(name, "nan", NaN, 0);
+    validate(name, "infinity", Infinity, 0);
+    validate(name, "negative-infinity", -Infinity, 0);
+    validate(name, "above-maximum", 2147483648, 0);
+    validate(name, "unsafe-integer", Number.MAX_SAFE_INTEGER, 0);
+    validate(name, "before-listening", -1, occupied);
+  }
+  const omitted: ServeOptions = {
+    port: 0,
+    hostname: "127.0.0.1",
+    handshakeTimeout: 0,
+    headersTimeout: 0,
+    requestTimeout: 0,
+    fetch: () => new Response("unused"),
+  };
+  const server = serve(omitted);
+  server.stop(true);
+  console.log("omitted accepted");
+} else {
+  const certFile = process.env.H14_TLS_CERT_FILE ?? "";
+  const tls: TLSOptions | undefined = certFile === "" ? undefined : {
+    certFile,
+    keyFile: process.env.H14_TLS_KEY_FILE,
+  };
+  const options: ConnectionServeOptions = {
+    port: 0,
+    hostname: "127.0.0.1",
+    reusePort: process.env.H14_REUSE_PORT === "1",
+    tls,
+    handshakeTimeout: 0,
+    headersTimeout: 0,
+    requestTimeout: 0,
+    keepAliveTimeout: timeoutFromEnv("H14_KEEPALIVE_TIMEOUT"),
+    writeTimeout: timeoutFromEnv("H14_WRITE_TIMEOUT"),
+    fetch: answer,
+    error: (error: unknown): Response => new Response(String(error), { status: 500 }),
+  };
+  const server = serve(options);
+  console.log("listening", server.port);
+}

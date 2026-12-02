@@ -25,6 +25,13 @@
  * share a key's state. A response that closes the connection, and stop()'s closing of an
  * idle one, end with close_notify.
  *
+ * One timer per connection. Handshake, header and request budgets share it until the request
+ * is fully received. writeTimeout (default off) uses it while a response is still queued.
+ * keepAliveTimeout (default 5s) uses it only after a keep-alive response has drained, until
+ * the next request's first byte. A follower is not parsed during writeTimeout, and reading
+ * pauses past the head limit until that budget ends. stop() disarms those two so a queued
+ * answer is still written.
+ *
  * libuv's handles, the bytes read and written and TLS's sessions and identities are
  * malloc'd: they hold no collected pointers. A server is uncollectable (never freed: a
  * program makes few), so the collector sees its callbacks; a connection's Request is in an
@@ -61,6 +68,15 @@ enum {
   MAX_QUEUED = 1024 * 1024, /* bytes of responses waiting to be written, past which a connection stops taking requests */
 };
 
+/* Which budget the connection's one timer represents. NONE while that timer is disarmed (D-236). */
+enum deadline_phase {
+  DEADLINE_NONE = 0,
+  DEADLINE_HANDSHAKE,
+  DEADLINE_REQUEST,
+  DEADLINE_WRITE,
+  DEADLINE_KEEPALIVE,
+};
+
 /* A server's socket on one loop, and the connections that loop accepted from it; only that loop touches it once it listens. */
 typedef struct listener {
   uv_tcp_t *tcp; /* NULL until the loop listens, and once it stops */
@@ -79,6 +95,8 @@ typedef struct server {
   int port;
   uint32_t listener_count;
   uint32_t handshake_timeout, headers_timeout, request_timeout; /* absolute millisecond budgets; 0 disables (D-230, D-231) */
+  uint32_t keep_alive_timeout; /* after a keep-alive response drains, until the next request byte; 0 disables (D-231) */
+  uint32_t write_timeout;      /* while a response is still queued; 0 leaves today's backpressure (D-231) */
   atomic_uint turn; /* on macOS, where the loops share a socket: the listener the next connection goes to (hand_off) */
   listener listeners[]; /* the calling loop's first */
 } server;
@@ -99,6 +117,8 @@ typedef struct connection {
   uv_timer_t *deadline;    /* separately closed/freed: the TCP close callback frees this connection */
   uint64_t deadline_at;         /* monotonic nanoseconds of the armed budget; 0 while none applies */
   uint64_t request_deadline_at; /* whole-request origin; kept when complete headers drop their budget */
+  enum deadline_phase deadline_phase;
+  bool arm_keepalive; /* a keep-alive response was queued; the idle clock starts once that write has drained */
   bool headers_pending;         /* false once headers are complete, including while buffering a body */
   uint32_t slot;
   bool busy;        /* a request is with the program, or its last response is being written */
@@ -228,10 +248,21 @@ static void close_connection(connection *c) {
   uv_close((uv_handle_t *)&c->tcp, on_closed);
 }
 
+static void close_idle(connection *c);
+
+/* Keepalive may send close_notify. A handshake, a request or an unread answer must not wait on the client. */
+static void expire_deadline(connection *c) {
+  if (c->deadline_phase == DEADLINE_KEEPALIVE) {
+    close_idle(c);
+  } else {
+    close_connection(c); /* no queued 408 or TLS alert: an unread answer must not defer expiry */
+  }
+}
+
 /* The budget is absolute: neither more bytes nor a late read callback can refresh it. */
 static bool deadline_expired(connection *c) {
   if (c->deadline_at != 0 && uv_hrtime() >= c->deadline_at) {
-    close_connection(c);
+    expire_deadline(c);
     return true;
   }
   return false;
@@ -239,6 +270,9 @@ static bool deadline_expired(connection *c) {
 
 static void on_deadline(uv_timer_t *timer) {
   connection *c = timer->data;
+  if (c == NULL || c->closing || c->deadline_at == 0) {
+    return; /* stop() disarms a write or idle clock without dropping a queued answer */
+  }
   uint64_t now = uv_hrtime();
   if (now < c->deadline_at) {
     /* libuv's millisecond clock can round down; preserve the absolute nanosecond budget. */
@@ -247,7 +281,7 @@ static void on_deadline(uv_timer_t *timer) {
     uv_timer_start(timer, on_deadline, remaining, 0);
     return;
   }
-  close_connection(c); /* no queued 408 or TLS alert: an unread answer must not defer expiry */
+  expire_deadline(c);
 }
 
 /* Arms the absolute nanosecond deadline, or disarms when at is 0. Does not move request_deadline_at. */
@@ -281,6 +315,7 @@ static void start_request_deadlines(connection *c) {
   if (c->request_deadline_at != 0 && (at == 0 || c->request_deadline_at < at)) {
     at = c->request_deadline_at;
   }
+  c->deadline_phase = at == 0 ? DEADLINE_NONE : DEADLINE_REQUEST;
   set_deadline(c, at);
 }
 
@@ -307,6 +342,36 @@ static void next_request_deadline(connection *c) {
       (c->tls == NULL || c->secured) && c->deadline_at == 0 && queued(c) == 0) {
     start_request_deadlines(c); /* a follower may already be waiting for its body */
   }
+}
+
+/* Absolute: a later queued byte does not move a write budget that is already running. */
+static void arm_write_timeout(connection *c) {
+  server *s = c->listener->server;
+  if (s->write_timeout == 0 || atomic_load(&s->stopped) || c->closing || c->deadline_phase == DEADLINE_WRITE || queued(c) == 0) {
+    return;
+  }
+  c->deadline_phase = DEADLINE_WRITE;
+  start_deadline(c, s->write_timeout);
+}
+
+/* After a drained keep-alive response, with nothing of the next request buffered. */
+static void start_keepalive_if_idle(connection *c) {
+  server *s = c->listener->server;
+  if (c->closing || c->close_when_drained || c->busy || c->deadline_phase != DEADLINE_NONE || c->in_len != 0 || queued(c) != 0 ||
+      atomic_load(&s->stopped) || s->keep_alive_timeout == 0 || (c->tls != NULL && !c->secured)) {
+    return;
+  }
+  c->deadline_phase = DEADLINE_KEEPALIVE;
+  start_deadline(c, s->keep_alive_timeout);
+}
+
+/* A handshake flight or 100 Continue is not a response: only arm_keepalive asks for this clock. */
+static void maybe_arm_keepalive(connection *c) {
+  if (!c->arm_keepalive || c->closing || queued(c) != 0 || c->deadline_phase == DEADLINE_WRITE) {
+    return;
+  }
+  c->arm_keepalive = false;
+  start_keepalive_if_idle(c);
 }
 
 /* Reads what the client sends: an https connection's bytes go to its session first. */
@@ -340,6 +405,11 @@ static void on_written(uv_write_t *req, int status) {
   write_request *w = (write_request *)req;
   connection *c = w->connection;
   bool stopped = atomic_load(&c->listener->server->stopped);
+  if (!c->closing && c->deadline_phase == DEADLINE_WRITE && status >= 0 && !w->close_after && queued(c) == 0) {
+    c->deadline_phase = DEADLINE_NONE;
+    stop_deadline(c); /* before process(), so a follower can arm its own request budget */
+    start_reading(c); /* writeTimeout may have paused reading at the head limit */
+  }
   if (!c->closing && (status < 0 || w->close_after)) {
     close_connection(c);
   } else if (!c->closing && c->close_when_drained && queued(c) == 0) {
@@ -356,6 +426,7 @@ static void on_written(uv_write_t *req, int status) {
     pts_run_microtasks();
   }
   next_request_deadline(c); /* also when the queue never reached MAX_QUEUED */
+  maybe_arm_keepalive(c);
   free(w->bytes);
   free(w);
 }
@@ -444,9 +515,12 @@ static void send_error(connection *c, int status, const char *reason) {
   char text[192];
   int len = snprintf(text, sizeof text, "HTTP/1.1 %d %s\r\n%scontent-length: 0\r\nconnection: close\r\n\r\n", status, reason, date_line());
   stop_deadline(c);
+  c->request_deadline_at = 0;
+  c->deadline_phase = DEADLINE_NONE;
   c->busy = true; /* nothing more is read from it */
   uv_read_stop((uv_stream_t *)&c->tcp);
   send_bytes(c, text, (size_t)len, true);
+  arm_write_timeout(c); /* an unread 400 must not hold the connection when writeTimeout is set */
 }
 
 /* ---------------------------------------------------------------- parsing */
@@ -885,6 +959,16 @@ static void process(connection *c) {
   }
   c->processing = true;
   while (!c->busy && !c->closing && !c->draining && !c->close_when_drained && !atomic_load(&c->listener->server->stopped)) {
+    if (c->deadline_phase == DEADLINE_KEEPALIVE && c->in_len > 0) {
+      if (deadline_expired(c)) {
+        break; /* a byte after the instant does not revive the connection */
+      }
+      c->deadline_phase = DEADLINE_NONE;
+      stop_deadline(c); /* the next request's first byte ends the idle wait */
+    }
+    if (c->deadline_phase == DEADLINE_WRITE) {
+      break; /* queued output keeps its write budget; a follower waits until that output drains */
+    }
     next_request_deadline(c);
     if (deadline_expired(c)) {
       break;
@@ -957,6 +1041,7 @@ static void process(connection *c) {
     }
     stop_deadline(c); /* a fully received request is not timed, even if its handler waits */
     c->request_deadline_at = 0;
+    c->deadline_phase = DEADLINE_NONE;
     request copy = r; /* r's method and target point into the buffer: copied before consume moves its bytes */
     char *line = checked(malloc(r.method_len + r.target_len));
     memcpy(line, r.method, r.method_len);
@@ -1081,8 +1166,8 @@ static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
   } else {
     c->in_len += (size_t)nread;
   }
-  if (c->busy && c->in_len > MAX_HEAD) {
-    uv_read_stop(stream); /* pipelined requests wait in the kernel until this one is answered */
+  if ((c->busy || c->deadline_phase == DEADLINE_WRITE) && c->in_len > MAX_HEAD) {
+    uv_read_stop(stream); /* a follower waits in the kernel while this request, or its write budget, is unfinished */
   }
   process(c);
   if (status != PTS_TLS_WANT && !c->closing) {
@@ -1194,6 +1279,7 @@ static void start_connection(listener *l, connection *c) {
   }
   c->headers_pending = true;
   if (c->tls != NULL) {
+    c->deadline_phase = l->server->handshake_timeout == 0 ? DEADLINE_NONE : DEADLINE_HANDSHAKE;
     start_deadline(c, l->server->handshake_timeout); /* the request clock waits until the handshake completes */
   } else {
     start_request_deadlines(c);
@@ -1322,6 +1408,10 @@ void pts_http_respond(double id, double status, pts_string *status_text, pts_arr
   bool with_body = !bodiless && !c->head;
   send_parts(c, t.bytes, t.len, with_body ? body->bytes : NULL, with_body ? body->byte_len : 0, !keep_alive);
   free(t.bytes);
+  if (keep_alive) {
+    c->arm_keepalive = true; /* the idle clock waits until this write drains, not while it is queued */
+  }
+  arm_write_timeout(c);
   c->roots->request = PTS_VALUE_ABSENT;
   if (!keep_alive) {
     uv_read_stop((uv_stream_t *)&c->tcp); /* busy until the response is out and the connection closes */
@@ -1436,6 +1526,11 @@ static void stop_listening(void *data) {
   bool close_active = atomic_load(&l->server->close_active);
   for (connection *c = l->connections, *next; c != NULL; c = next) {
     next = c->next;
+    if (c->deadline_phase == DEADLINE_WRITE || c->deadline_phase == DEADLINE_KEEPALIVE) {
+      c->deadline_phase = DEADLINE_NONE;
+      stop_deadline(c); /* stop() finishes a queued answer; writeTimeout must not cut it */
+    }
+    c->arm_keepalive = false;
     if (!c->busy) {
       if (queued(c) == 0) {
         close_idle(c); /* nothing queued: an idle connection closes at once */
@@ -1607,7 +1702,7 @@ static void make_identities(server *s, pts_array *tls) {
 }
 
 double pts_http_listen(double port, pts_string *hostname, bool every_loop, pts_array *tls, double handshake_timeout, double headers_timeout,
-                       double request_timeout, pts_closure *on_request, pts_closure *on_disconnect) {
+                       double request_timeout, double keep_alive_timeout, double write_timeout, pts_closure *on_request, pts_closure *on_disconnect) {
   uv_once(&servers_once, init_servers);
   pts_uv_loop(); /* throws on a thread without a loop */
   struct sockaddr_storage address = address_of(hostname, port);
@@ -1619,6 +1714,8 @@ double pts_http_listen(double port, pts_string *hostname, bool every_loop, pts_a
   s->handshake_timeout = (uint32_t)handshake_timeout;
   s->headers_timeout = (uint32_t)headers_timeout;
   s->request_timeout = (uint32_t)request_timeout;
+  s->keep_alive_timeout = (uint32_t)keep_alive_timeout;
+  s->write_timeout = (uint32_t)write_timeout;
   for (uint32_t i = 0; i < count; i++) { /* this thread's loop first (where start_listening opens it below), then the loops after it */
     s->listeners[i].server = s;
     s->listeners[i].loop = (uint16_t)((pts_own_loop() + i) % (every_loop ? count : 1u << LOOP_BITS));
