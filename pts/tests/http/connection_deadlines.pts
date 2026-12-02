@@ -4,6 +4,7 @@
 import { serve, type Server, type ServeOptions, type TLSOptions } from "pts:http";
 
 const large = "w".repeat(8 * 1024 * 1024);
+const medium = "m".repeat(256 * 1024);
 const slowHandlerMilliseconds = 1200;
 
 type ConnectionServeOptions = ServeOptions & {
@@ -37,6 +38,14 @@ async function answer(request: Request, server: Server): Promise<Response> {
     // Visible only once the loop waits, which is after this response is queued.
     console.log("queued /large");
     return new Response(large);
+  }
+  if (path === "/medium") {
+    console.log("queued /medium");
+    return new Response(medium);
+  }
+  if (path === "/follower") {
+    console.log("dispatched /follower");
+    return new Response("ok");
   }
   if (path === "/echo") {
     return new Response(await request.text());

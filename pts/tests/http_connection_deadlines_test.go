@@ -7,6 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -33,6 +36,15 @@ const (
 	// across stop() cuts the body.
 	connectionStopWriteBudget = 1500 * time.Millisecond
 	connectionStopUnreadAfter = 2 * time.Second
+	// A body the socket buffer can accept whole. The 8 MiB tests never see this:
+	// their libuv queue stays non-zero, so they pass while this body is unacked.
+	connectionKernelBody          = 256 * 1024
+	connectionKernelWriteBudget   = 800 * time.Millisecond
+	connectionUnackedWriteBudget  = 5 * time.Second
+	connectionUnackedKeepAlive    = 400 * time.Millisecond
+	connectionUnackedHold         = 1200 * time.Millisecond
+	connectionFollowerWriteBudget = 1500 * time.Millisecond
+	connectionFollowerFirstLook   = 900 * time.Millisecond
 	// linux/tcp_states.h TCP_ESTABLISHED. unix has no constant for the TCP_INFO state.
 	tcpEstablished = 1
 )
@@ -519,5 +531,138 @@ func TestHTTPServerStopFinishesQueuedBodyUnderWriteTimeout(t *testing.T) {
 			t.Fatal("server did not exit after stop(false)")
 		}
 		assert.Equal(t, endpoint.server.stderr.String(), "")
+	})
+}
+
+// serverPeerSnapshot is the server's TCP row for this client's port (ss dport),
+// not the client's TCP_INFO. A FIN sitting behind unread data leaves the client
+// ESTABLISHED, so the client's state cannot see a write timeout.
+func serverPeerSnapshot(t *testing.T, client net.Conn) (state string, sendQ int, raw string) {
+	t.Helper()
+	_, port, err := net.SplitHostPort(client.LocalAddr().String())
+	assert.NilError(t, err)
+	out, err := exec.Command("ss", "-tin", "dport", "=", ":"+port).CombinedOutput()
+	assert.NilError(t, err)
+	raw = string(out)
+	for _, row := range strings.Split(raw, "\n") {
+		fields := strings.Fields(row)
+		if len(fields) < 3 || fields[0] == "State" {
+			continue
+		}
+		q, conv := strconv.Atoi(fields[2])
+		if conv != nil {
+			continue
+		}
+		return fields[0], q, raw
+	}
+	return "", 0, raw
+}
+
+func collectServerLines(lines <-chan string, d time.Duration) []string {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	var got []string
+	for {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				return got
+			}
+			got = append(got, line)
+		case <-timer.C:
+			return got
+		}
+	}
+}
+
+func hasLine(lines []string, want string) bool {
+	for _, line := range lines {
+		if line == want {
+			return true
+		}
+	}
+	return false
+}
+
+func watchServerLines(server *httpServer) <-chan string {
+	lines := make(chan string, 16)
+	go func() {
+		for server.lines.Scan() {
+			lines <- server.lines.Text()
+		}
+		close(lines)
+	}()
+	return lines
+}
+
+// TestHTTPServerWriteTimeoutClosesUnreadKernelBufferedResponse is the hole in
+// TestHTTPServerWriteTimeoutClosesUnreadResponse: a body that fits in the socket
+// buffer leaves libuv's queue at once. writeTimeout must still close the server
+// socket while the client has not read it.
+func TestHTTPServerWriteTimeoutClosesUnreadKernelBufferedResponse(t *testing.T) {
+	t.Parallel()
+	exe := buildShared(t, "connection_deadlines")
+	connectionMatrix(t, func(t *testing.T, secure bool, threads int) {
+		endpoint := startConnectionEndpoint(t, exe, secure, threads, connectionDeadlinePolicy{
+			write: connectionKernelWriteBudget,
+		})
+		defer endpoint.stop(t)
+		link := endpoint.open(t, true)
+		link.send(t, connectionRequest("/medium"))
+		waitConnection(t, connectionObservation)
+		state, sendQ, raw := serverPeerSnapshot(t, link.tcp)
+		t.Logf("kernel-buffered %d bytes, writeTimeout %s: state=%s sendq=%d\n%s", connectionKernelBody, connectionKernelWriteBudget, state, sendQ, raw)
+		assert.Check(t, state != "ESTAB", "writeTimeout left an unacked response established: state=%s sendq=%d", state, sendQ)
+	})
+}
+
+// TestHTTPServerKeepAliveTimeoutWaitsUntilKernelTakesResponse: keepAliveTimeout
+// must not start while the kernel still holds the response. writeTimeout is long
+// enough that only the idle clock could close the socket during the hold.
+func TestHTTPServerKeepAliveTimeoutWaitsUntilKernelTakesResponse(t *testing.T) {
+	t.Parallel()
+	exe := buildShared(t, "connection_deadlines")
+	connectionMatrix(t, func(t *testing.T, secure bool, threads int) {
+		endpoint := startConnectionEndpoint(t, exe, secure, threads, connectionDeadlinePolicy{
+			keepAlive: connectionUnackedKeepAlive,
+			write:     connectionUnackedWriteBudget,
+		})
+		defer endpoint.stop(t)
+		link := endpoint.open(t, true)
+		sent := time.Now()
+		link.send(t, connectionRequest("/medium"))
+		waitConnection(t, 150*time.Millisecond)
+		earlyState, earlyQ, earlyRaw := serverPeerSnapshot(t, link.tcp)
+		t.Logf("before idle budget: state=%s sendq=%d\n%s", earlyState, earlyQ, earlyRaw)
+		assert.Check(t, earlyQ > 64*1024, "the kernel did not hold the response; an idle close would be ambiguous: state=%s sendq=%d", earlyState, earlyQ)
+		remain := connectionUnackedHold - time.Since(sent)
+		if remain > 0 {
+			waitConnection(t, remain)
+		}
+		state, sendQ, raw := serverPeerSnapshot(t, link.tcp)
+		t.Logf("after %s with keepAlive %s and writeTimeout %s: state=%s sendq=%d\n%s", time.Since(sent), connectionUnackedKeepAlive, connectionUnackedWriteBudget, state, sendQ, raw)
+		assert.Check(t, state == "ESTAB", "keepAliveTimeout closed a response the kernel still held: state=%s sendq=%d", state, sendQ)
+	})
+}
+
+// TestHTTPServerWriteTimeoutDoesNotDispatchUnackedFollower: a pipelined request
+// behind a response the kernel has not acknowledged must not run. The client
+// never reads, so the follower must still be undispatched after the write budget.
+func TestHTTPServerWriteTimeoutDoesNotDispatchUnackedFollower(t *testing.T) {
+	t.Parallel()
+	exe := buildShared(t, "connection_deadlines")
+	connectionMatrix(t, func(t *testing.T, secure bool, threads int) {
+		endpoint := startConnectionEndpoint(t, exe, secure, threads, connectionDeadlinePolicy{
+			write: connectionFollowerWriteBudget,
+		})
+		defer endpoint.stop(t)
+		lines := watchServerLines(endpoint.server)
+		link := endpoint.open(t, true)
+		link.send(t, connectionRequest("/medium")+connectionRequest("/follower"))
+		got := collectServerLines(lines, connectionFollowerFirstLook)
+		got = append(got, collectServerLines(lines, connectionObservation-connectionFollowerFirstLook)...)
+		t.Logf("follower while unacked: %q", got)
+		assert.Check(t, hasLine(got, "queued /medium"), "the medium response was not queued: %q", got)
+		assert.Check(t, !hasLine(got, "dispatched /follower"), "a pipelined follower ran while the response was still unacked: %q", got)
 	})
 }

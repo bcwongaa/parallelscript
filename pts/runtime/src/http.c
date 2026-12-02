@@ -26,11 +26,13 @@
  * idle one, end with close_notify.
  *
  * One timer per connection. Handshake, header and request budgets share it until the request
- * is fully received. writeTimeout (default off) uses it while a response is still queued.
- * keepAliveTimeout (default 5s) uses it only after a keep-alive response has drained, until
- * the next request's first byte. A follower is not parsed during writeTimeout, and reading
- * pauses past the head limit until that budget ends. stop() disarms those two so a queued
- * answer is still written.
+ * is fully received. writeTimeout (default off) uses it while the kernel still holds the
+ * response: libuv's queue emptying is not enough, because the peer may not have acknowledged
+ * those bytes. The same timer polls that count without moving the absolute budget.
+ * keepAliveTimeout (default 5s) uses it only after those bytes are gone, until the next
+ * request's first byte. A follower is not parsed during writeTimeout, and reading pauses
+ * past the head limit until that budget ends. stop() disarms those two so a queued answer
+ * is still written. writeTimeout 0 does not poll and keeps today's backpressure.
  *
  * libuv's handles, the bytes read and written and TLS's sessions and identities are
  * malloc'd: they hold no collected pointers. A server is uncollectable (never freed: a
@@ -51,6 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -66,6 +69,7 @@ enum {
   BACKLOG = 511,
   MAX_SERVERS = 1024,
   MAX_QUEUED = 1024 * 1024, /* bytes of responses waiting to be written, past which a connection stops taking requests */
+  WRITE_DRAIN_POLL_MS = 20, /* how often to look again while the kernel still holds a response */
 };
 
 /* Which budget the connection's one timer represents. NONE while that timer is disarmed (D-236). */
@@ -259,6 +263,11 @@ static void expire_deadline(connection *c) {
   }
 }
 
+static bool response_taken(connection *c);
+static void wake_write_poll(connection *c);
+static void release_write_budget(connection *c);
+static void start_reading(connection *c);
+
 /* The budget is absolute: neither more bytes nor a late read callback can refresh it. */
 static bool deadline_expired(connection *c) {
   if (c->deadline_at != 0 && uv_hrtime() >= c->deadline_at) {
@@ -273,8 +282,16 @@ static void on_deadline(uv_timer_t *timer) {
   if (c == NULL || c->closing || c->deadline_at == 0) {
     return; /* stop() disarms a write or idle clock without dropping a queued answer */
   }
+  if (c->deadline_phase == DEADLINE_WRITE && response_taken(c)) {
+    release_write_budget(c); /* the peer has the bytes; the idle clock may start */
+    return;
+  }
   uint64_t now = uv_hrtime();
   if (now < c->deadline_at) {
+    if (c->deadline_phase == DEADLINE_WRITE) {
+      wake_write_poll(c); /* still unacknowledged: look again without moving the budget */
+      return;
+    }
     /* libuv's millisecond clock can round down; preserve the absolute nanosecond budget. */
     uint64_t remaining = (c->deadline_at - now + 999999) / 1000000;
     uv_update_time(pts_uv_loop());
@@ -336,6 +353,42 @@ static void abort_after_queued(connection *c);
 
 static size_t queued(connection *c) { return uv_stream_get_write_queue_size((uv_stream_t *)&c->tcp); }
 
+/* The phase fixture substitutes a count. -1 reads the socket. Nothing else writes it. */
+static long pts_http_unacked_stand_in = -1;
+
+/* Bytes the peer has not acknowledged. Linux TIOCOUTQ (SIOCOUTQ) is write_seq - snd_una,
+   unsent plus unacked. A failure falls back to the libuv queue alone. */
+static size_t kernel_unacked(connection *c) {
+  if (pts_http_unacked_stand_in >= 0) {
+    return (size_t)pts_http_unacked_stand_in;
+  }
+  uv_os_fd_t fd;
+  if (uv_fileno((uv_handle_t *)&c->tcp, &fd) != 0) {
+    return 0;
+  }
+  int pending = 0;
+  if (ioctl((int)fd, TIOCOUTQ, &pending) != 0 || pending < 0) {
+    return 0;
+  }
+  return (size_t)pending;
+}
+
+static bool response_taken(connection *c) { return queued(c) == 0 && kernel_unacked(c) == 0; }
+
+/* The absolute budget stays in deadline_at. The timer only wakes sooner. */
+static void wake_write_poll(connection *c) {
+  if (c->deadline == NULL || c->deadline_at == 0 || c->closing) {
+    return;
+  }
+  uint64_t now = uv_hrtime();
+  uint64_t remaining = c->deadline_at > now ? c->deadline_at - now : 0;
+  uint64_t poll = (uint64_t)WRITE_DRAIN_POLL_MS * 1000000ull;
+  uint64_t wake = remaining < poll ? remaining : poll;
+  uint64_t ms = (wake + 999999) / 1000000;
+  uv_update_time(pts_uv_loop());
+  uv_timer_start(c->deadline, on_deadline, ms, 0);
+}
+
 /* Idle keepalive is not a request read; buffered followers wait for preceding output. */
 static void next_request_deadline(connection *c) {
   if (!c->closing && !c->busy && c->in_len > 0 &&
@@ -347,11 +400,17 @@ static void next_request_deadline(connection *c) {
 /* Absolute: a later queued byte does not move a write budget that is already running. */
 static void arm_write_timeout(connection *c) {
   server *s = c->listener->server;
-  if (s->write_timeout == 0 || atomic_load(&s->stopped) || c->closing || c->deadline_phase == DEADLINE_WRITE || queued(c) == 0) {
+  if (s->write_timeout == 0 || atomic_load(&s->stopped) || c->closing || c->deadline_phase == DEADLINE_WRITE) {
     return;
+  }
+  if (queued(c) == 0 && kernel_unacked(c) == 0) {
+    return; /* nothing left in libuv or in the kernel */
   }
   c->deadline_phase = DEADLINE_WRITE;
   start_deadline(c, s->write_timeout);
+  if (queued(c) == 0) {
+    wake_write_poll(c); /* the kernel already copied the bytes; poll until they are acknowledged */
+  }
 }
 
 /* After a drained keep-alive response, with nothing of the next request buffered. */
@@ -372,6 +431,19 @@ static void maybe_arm_keepalive(connection *c) {
   }
   c->arm_keepalive = false;
   start_keepalive_if_idle(c);
+}
+
+/* The client has the bytes. The write clock stops; a follower and keepalive may start. */
+static void release_write_budget(connection *c) {
+  c->deadline_phase = DEADLINE_NONE;
+  stop_deadline(c);
+  start_reading(c);
+  if (!c->closing && !c->busy && !c->close_when_drained && c->in_len > 0 && !atomic_load(&c->listener->server->stopped)) {
+    process(c);
+    pts_run_microtasks();
+  }
+  next_request_deadline(c);
+  maybe_arm_keepalive(c);
 }
 
 /* Reads what the client sends: an https connection's bytes go to its session first. */
@@ -406,9 +478,13 @@ static void on_written(uv_write_t *req, int status) {
   connection *c = w->connection;
   bool stopped = atomic_load(&c->listener->server->stopped);
   if (!c->closing && c->deadline_phase == DEADLINE_WRITE && status >= 0 && !w->close_after && queued(c) == 0) {
-    c->deadline_phase = DEADLINE_NONE;
-    stop_deadline(c); /* before process(), so a follower can arm its own request budget */
-    start_reading(c); /* writeTimeout may have paused reading at the head limit */
+    if (kernel_unacked(c) == 0) {
+      c->deadline_phase = DEADLINE_NONE;
+      stop_deadline(c); /* before process(), so a follower can arm its own request budget */
+      start_reading(c); /* writeTimeout may have paused reading at the head limit */
+    } else {
+      wake_write_poll(c); /* libuv copied the buffer; the peer has not acknowledged it */
+    }
   }
   if (!c->closing && (status < 0 || w->close_after)) {
     close_connection(c);

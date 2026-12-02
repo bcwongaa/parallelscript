@@ -132,13 +132,24 @@ int main(int argc, char **argv) {
     s.keep_alive_timeout = 500;
     c = bare_connection(&l);
     queued_bytes = 1000;
+    pts_http_unacked_stand_in = 1000; /* libuv can copy the buffer before the peer acknowledges it */
     arm_write_timeout(c);
+    uint64_t at = c->deadline_at;
     require(c->deadline_phase == DEADLINE_WRITE, "write budget missing before the drain");
     queued_bytes = 0;
     c->arm_keepalive = true;
     finish_write(c, 0);
-    require(c->deadline_phase == DEADLINE_KEEPALIVE && !c->closing, "a drained write kept writeTimeout or closed");
-    require(c->deadline_at == now + UINT64_C(500000000), "keepalive did not start when the write drained");
+    require(c->deadline_phase == DEADLINE_WRITE && c->deadline_at == at && !c->closing,
+            "kernel-held bytes released writeTimeout");
+    uv_timer_stop(c->deadline);
+    on_deadline(c->deadline);
+    require(c->deadline_phase == DEADLINE_WRITE && c->deadline_at == at && !c->closing,
+            "an early poll closed or moved a held write");
+    pts_http_unacked_stand_in = 0;
+    uv_timer_stop(c->deadline);
+    on_deadline(c->deadline);
+    require(c->deadline_phase == DEADLINE_KEEPALIVE && !c->closing, "acknowledged bytes did not start keepalive");
+    require(c->deadline_at == now + UINT64_C(500000000), "keepalive did not start when the write was taken");
   } else if (strcmp(argv[1], "write-zero") == 0) {
     s.write_timeout = 0;
     s.keep_alive_timeout = 0;
