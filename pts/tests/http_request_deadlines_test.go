@@ -486,7 +486,7 @@ func TestHTTPServerRequestDeadlineExpiryReleasesResources(t *testing.T) {
 			defer endpoint.stop(t)
 			assert.Equal(t, endpoint.get(t, "/ok"), "ok")
 			pid := endpoint.server.cmd.Process.Pid
-			baselineFiles := openFiles(t, pid)
+			baselineFiles := classifyFiles(t, pid)
 			baselineRSS := residentMB(t, pid)
 			before := endpoint.count(t)
 			for batch := 0; batch < 2; batch++ {
@@ -505,11 +505,11 @@ func TestHTTPServerRequestDeadlineExpiryReleasesResources(t *testing.T) {
 					assert.Check(t, len(got.bytes) == 0, "an expired body produced a response: %q", got.bytes)
 					_ = conn.Close()
 				}
-				awaitResourceFiles(t, pid, baselineFiles)
+				awaitConnectionFiles(t, pid, baselineFiles, 4) // one libuv spare per loop; this server has four
 				assert.Equal(t, endpoint.count(t), before)
 			}
 			growth := residentMB(t, pid) - baselineRSS
-			t.Logf("request expiry resources: TLS=%v files_before=%d files_after=%d rss_growth_mb=%.3f", secure, baselineFiles, openFiles(t, pid), growth)
+			t.Logf("request expiry resources: TLS=%v files_before=%s files_after=%s rss_growth_mb=%.3f", secure, baselineFiles, classifyFiles(t, pid), growth)
 			assert.Check(t, growth < 16, "32 expired requests retained too much memory: %.3f MiB", growth)
 		})
 	}

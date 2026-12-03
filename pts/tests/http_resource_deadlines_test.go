@@ -517,21 +517,25 @@ func TestHTTPServerDeadlineTimersLeaveDisconnectSignalsWorking(t *testing.T) {
 	}
 }
 
-func awaitResourceFiles(t *testing.T, pid int, baseline int) {
+// awaitConnectionFiles waits until pid's connection sockets, and every
+// descriptor that is not libuv's per-loop spare, are back to baseline.
+// nullAllowance is how many new spares a burst may reveal (one per loop).
+func awaitConnectionFiles(t *testing.T, pid int, baseline fileKinds, nullAllowance int) {
 	t.Helper()
 	deadline := time.NewTimer(resourceObservation)
 	defer deadline.Stop()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
+	var last fileKinds
 	for {
-		files := openFiles(t, pid)
-		if files <= baseline {
+		last = classifyFiles(t, pid)
+		if filesSettled(baseline, last, nullAllowance) {
 			return
 		}
 		select {
 		case <-ticker.C:
 		case <-deadline.C:
-			t.Fatalf("open files did not return to baseline: before=%d after=%d", baseline, files)
+			t.Fatalf("descriptors did not return to baseline: before %s after %s (spare allowance +%d)", baseline, last, nullAllowance)
 		}
 	}
 }
@@ -564,7 +568,7 @@ func TestHTTPServerExpiredConnectionsReleaseResources(t *testing.T) {
 			defer endpoint.stop(t)
 			assert.Equal(t, endpoint.get(t, "/ok"), "ok")
 			pid := endpoint.server.cmd.Process.Pid
-			baselineFiles := openFiles(t, pid)
+			baselineFiles := classifyFiles(t, pid)
 			baselineRSS := residentMB(t, pid)
 			for batch := 0; batch < 4; batch++ {
 				connections := make([]net.Conn, 0, 16)
@@ -581,11 +585,11 @@ func TestHTTPServerExpiredConnectionsReleaseResources(t *testing.T) {
 					assert.Check(t, resourceConnectionClosed(got.err), "batch=%d a connection stayed open past its deadline: %v", batch, got.err)
 					_ = conn.Close()
 				}
-				awaitResourceFiles(t, pid, baselineFiles)
+				awaitConnectionFiles(t, pid, baselineFiles, 4) // one libuv spare per loop; this server has four
 				assert.Equal(t, endpoint.get(t, "/ok"), "ok")
 			}
 			growth := residentMB(t, pid) - baselineRSS
-			t.Logf("expired connections: TLS=%v files_before=%d files_after=%d rss_growth_mb=%.3f", secure, baselineFiles, openFiles(t, pid), growth)
+			t.Logf("expired connections: TLS=%v files_before=%s files_after=%s rss_growth_mb=%.3f", secure, baselineFiles, classifyFiles(t, pid), growth)
 			assert.Check(t, growth < 16, "64 expired connections retained too much resident memory: %.3f MiB", growth)
 		})
 	}

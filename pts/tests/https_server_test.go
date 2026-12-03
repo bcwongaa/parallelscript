@@ -900,14 +900,14 @@ func TestHTTPSServerLifecycle(t *testing.T) {
 				env = append(env, "ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0")
 			}
 			server, ports := startServer(t, program, env...)
-			checkHTTPSLifecycle(t, server, "127.0.0.1:"+ports[0], "127.0.0.1:"+ports[1], config, run.sanitized)
+			checkHTTPSLifecycle(t, server, "127.0.0.1:"+ports[0], "127.0.0.1:"+ports[1], config, run.sanitized, run.threads)
 		})
 	}
 }
 
 // checkHTTPSLifecycle talks to lifecycle_tls.pts running, whose servers are at main and
 // second, as TestHTTPSServerLifecycle describes, with config's TLS client.
-func checkHTTPSLifecycle(t *testing.T, server *httpServer, main string, second string, config *tls.Config, sanitized bool) {
+func checkHTTPSLifecycle(t *testing.T, server *httpServer, main string, second string, config *tls.Config, sanitized bool, threads int) {
 	pid := server.cmd.Process.Pid
 	expectLine := func(want string) {
 		t.Helper()
@@ -916,8 +916,8 @@ func checkHTTPSLifecycle(t *testing.T, server *httpServer, main string, second s
 		assert.Assert(t, server.lines.Scan(), "no line %q; stderr:\n%s", want, server.stderr)
 		assert.Equal(t, server.lines.Text(), want)
 	}
-	files := openFiles(t, pid)
-	sameFiles := func() bool { return openFiles(t, pid) == files }
+	files := classifyFiles(t, pid)
+	sameFiles := func() bool { return filesSettled(files, classifyFiles(t, pid), threads) }
 
 	for _, client := range []struct {
 		leaves string

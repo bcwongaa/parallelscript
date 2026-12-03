@@ -479,6 +479,102 @@ func openFiles(t *testing.T, pid int) int {
 	return len(entries)
 }
 
+// fileKinds splits a process's descriptors into connection sockets, the spare
+// libuv keeps, and everything else. uv__stream_init opens one /dev/null (or
+// "/") per loop the first time that loop creates a stream and holds it until
+// the loop closes. reusePort posts that init to the other loops and does not
+// wait, so the spare can appear after the first request, during a burst, and
+// stay. It is not a connection. A raw count then reads as one leaked descriptor
+// (CI run 47074492322, TestHTTPServerExpiredConnectionsReleaseResources).
+type fileKinds struct {
+	sockets int
+	nulls   int
+	rest    int
+}
+
+func (k fileKinds) String() string {
+	return fmt.Sprintf("sockets=%d nulls=%d other=%d", k.sockets, k.nulls, k.rest)
+}
+
+func classifyFiles(t *testing.T, pid int) fileKinds {
+	t.Helper()
+	if runtime.GOOS == "darwin" {
+		return classifyFilesDarwin(t, pid)
+	}
+	dir := fmt.Sprintf("/proc/%d/fd", pid)
+	entries, err := os.ReadDir(dir)
+	assert.NilError(t, err)
+	var kinds fileKinds
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join(dir, entry.Name()))
+		if err != nil { // closed between the listing and the read
+			continue
+		}
+		switch {
+		case target == "/dev/null" || target == "/":
+			kinds.nulls++
+		case strings.HasPrefix(target, "socket:"):
+			kinds.sockets++
+		default:
+			kinds.rest++
+		}
+	}
+	return kinds
+}
+
+func classifyFilesDarwin(t *testing.T, pid int) fileKinds {
+	t.Helper()
+	out, err := exec.CommandContext(t.Context(), "lsof", "-n", "-P", "-F", "tn", "-p", strconv.Itoa(pid)).Output()
+	assert.NilError(t, err)
+	var kinds fileKinds
+	var typ string
+	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		switch line[0] {
+		case 't':
+			typ = line[1:]
+		case 'n':
+			name := line[1:]
+			switch {
+			case name == "/dev/null" || name == "/":
+				kinds.nulls++
+			case typ == "IPv4" || typ == "IPv6" || typ == "unix":
+				kinds.sockets++
+			default:
+				kinds.rest++
+			}
+			typ = ""
+		}
+	}
+	return kinds
+}
+
+// filesSettled reports whether now is back to baseline apart from libuv's
+// per-loop spare. nullAllowance is one new spare per loop. A connection
+// socket, or any other new descriptor, is not spared.
+func filesSettled(baseline, now fileKinds, nullAllowance int) bool {
+	return now.sockets <= baseline.sockets && now.rest <= baseline.rest && now.nulls <= baseline.nulls+nullAllowance
+}
+
+func TestFileSpareIsNotAConnectionLeak(t *testing.T) {
+	t.Parallel()
+	baseline := fileKinds{sockets: 2, nulls: 1, rest: 10}
+	if !filesSettled(baseline, fileKinds{sockets: 2, nulls: 5, rest: 10}, 4) {
+		t.Fatal("one spare per loop must not read as a leaked connection")
+	}
+	if filesSettled(baseline, fileKinds{sockets: 3, nulls: 1, rest: 10}, 4) {
+		t.Fatal("a new socket is a leak")
+	}
+	if filesSettled(baseline, fileKinds{sockets: 2, nulls: 6, rest: 10}, 4) {
+		t.Fatal("more spares than loops is a leak")
+	}
+	if filesSettled(baseline, fileKinds{sockets: 2, nulls: 1, rest: 11}, 4) {
+		t.Fatal("any other new descriptor is a leak")
+	}
+}
+
 // residentMB is how much memory process pid has resident, in MB.
 func residentMB(t *testing.T, pid int) float64 {
 	t.Helper()
@@ -589,8 +685,8 @@ func TestHTTPServerLifecycle(t *testing.T) {
 				assert.Assert(t, server.lines.Scan(), "no line %q; stderr:\n%s", want, server.stderr)
 				assert.Equal(t, server.lines.Text(), want)
 			}
-			files := openFiles(t, pid)
-			sameFiles := func() bool { return openFiles(t, pid) == files }
+			files := classifyFiles(t, pid)
+			sameFiles := func() bool { return filesSettled(files, classifyFiles(t, pid), run.threads) }
 
 			held := dialRaw(t, main)
 			held.send(t, "GET /hold HTTP/1.1\r\nHost: a\r\n\r\n")
