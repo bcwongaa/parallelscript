@@ -6,7 +6,7 @@ Each session reads CLAUDE.md -> PROGRESS.md -> docs/MASTER_PLAN.md and does the 
 
 Model policy (owner instruction):
   1. claude-opus-5-5, effort xhigh, via the native Claude login        (preferred)
-  2. gpt-6.1-sol, via the local CLIProxyAPI (Anthropic-compatible)       (fallback 1)
+  2. gpt-6.2-sol, via the local CLIProxyAPI (Anthropic-compatible)       (fallback 1)
   3. grok-4.7,   via the local CLIProxyAPI                               (fallback 2)
   Usage-limit hits put a model on cooldown; the driver returns to Opus as soon as its
   cooldown passes (checked before every session). Fallback sessions are told to do one
@@ -39,10 +39,10 @@ PROXY = "http://127.0.0.1:8317"
 
 MODELS = [  # (id, via_proxy, session_timeout_s)
     ("claude-opus-5-5", False, 5 * 3600),
-    ("gpt-6.1-sol", True, 3 * 3600),
+    ("gpt-6.2-sol", True, 3 * 3600),
     ("grok-4.7", True, 3 * 3600),
 ]
-DEFAULT_COOLDOWN = {"claude-opus-5-5": 45 * 60, "gpt-6.1-sol": 30 * 60, "grok-4.7": 30 * 60}
+DEFAULT_COOLDOWN = {"claude-opus-5-5": 45 * 60, "gpt-6.2-sol": 30 * 60, "grok-4.7": 30 * 60}
 LIMIT_RE = re.compile(r"usage limit|rate.?limit|limit reached|hit your limit|quota|429|overloaded|"
                       r"insufficient|exhausted|credit balance|too many requests", re.I)
 MAX_IDLE_SESSIONS = 3  # consecutive sessions with no new commit -> alert + long sleep

@@ -2,7 +2,7 @@
 """Sequential post-M7 hardening sessions; durable systemd driver.
 
 Owner directive 2026-10-18: primary claude-opus-5-5 (native login), falling back to
-gpt-6.1-sol and then grok-4.7 (CLIProxyAPI) when the primary is limited or down; return
+gpt-6.2-sol and then grok-4.7 (CLIProxyAPI) when the primary is limited or down; return
 to Opus as soon as it is available again. 500 turns per session, xhigh effort.
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from driver import REPO, session_env
 
 CHAIN = [  # (model id, via CLIProxyAPI) in priority order
     ("claude-opus-5-5", False),
-    ("gpt-6.1-sol", True),
+    ("gpt-6.2-sol", True),
     ("grok-4.7", True),
 ]
 # Owner override: PTS_HARDENING_MODELS="grok-4.7" (comma list) restricts the run to those models,
@@ -41,7 +41,7 @@ OPUS_WEEKLY_CAP = 0.70      # the driver never takes the weekly window past this
 OPUS_HEADSTART = 0.10       # allowance available at the start of a week
 OPUS_FIVE_HOUR_START = 0.70 # don't start an Opus session above this 5-hour utilization
 OPUS_HARD_STOP = OPUS_WEEKLY_CAP + 0.05  # stop a running session past this weekly utilization
-# gpt-6.1-sol / grok-4.7 give no utilization signal, so cap their sessions per day.
+# gpt-6.2-sol / grok-4.7 give no utilization signal, so cap their sessions per day.
 FALLBACK_SESSIONS_PER_DAY = int(os.environ.get("PTS_PROXY_SESSIONS_PER_DAY", "3"))
 LIMIT_RE = re.compile(r"usage limit|rate.?limit|limit reached|hit your limit|quota|429|overloaded|"
                       r"insufficient|exhausted|credit balance|too many requests", re.I)
@@ -50,7 +50,7 @@ PLAN = REPO / "docs/agent/HARDENING_PLAN.md"
 DONE = REPO / "docs/agent/HARDENING_DONE"
 PROMPT = """CURRENT OWNER TASK: continue the post-M7 hardening phase, not the old M0-M7 build.
 You are running as {model} at xhigh effort. Owner directive 2026-10-18: claude-opus-5-5 is the
-primary model; gpt-6.1-sol and then grok-4.7 are approved fallbacks when it is limited. Subagents
+primary model; gpt-6.2-sol and then grok-4.7 are approved fallbacks when it is limited. Subagents
 use the same model as you ({model}); specify it explicitly for any additional Agent call.
 Read docs/agent/HARDENING_PLAN.md FIRST; it overrides the historical phase/stop rule in CLAUDE.md.
 Then read PROGRESS.md, decisions and the relevant spec/review evidence. Historical docs/agent/DONE

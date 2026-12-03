@@ -25,7 +25,7 @@ class HardeningDriverTests(unittest.TestCase):
         self.assertTrue(all(a["model"] == "claude-opus-5-5" for a in agents.values()))
 
     def test_fallback_chain_and_per_model_session(self):
-        self.assertEqual([m for m, _ in driver.CHAIN], ["claude-opus-5-5", "gpt-6.1-sol", "grok-4.7"])
+        self.assertEqual([m for m, _ in driver.CHAIN], ["claude-opus-5-5", "gpt-6.2-sol", "grok-4.7"])
         for model, proxy in driver.CHAIN:
             args = driver.cmd(model)
             self.assertEqual(args[args.index("--model") + 1], model)
