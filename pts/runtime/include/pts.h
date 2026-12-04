@@ -2124,9 +2124,11 @@ pts_value pts_match_groups(const pts_array *array);
  * validated milliseconds (0 disables), absolute and pre-dispatch only (D-230, D-231).
  * keep_alive_timeout starts after a keep-alive response has drained; write_timeout while a
  * response is still queued. stop() finishes a queued answer instead of cutting it.
+ * max_connections is how many connections may be open at once across every loop; 0 is no cap
+ * (D-237). A connection past it is accepted and closed before a handshake or a request.
  */
 double pts_http_listen(double port, pts_string *hostname, bool every_loop, pts_array *tls, double handshake_timeout, double headers_timeout,
-                       double request_timeout, double keep_alive_timeout, double write_timeout, struct pts_closure *on_request,
+                       double request_timeout, double keep_alive_timeout, double write_timeout, double max_connections, struct pts_closure *on_request,
                        struct pts_closure *on_disconnect);
 /* Answers request id (ignored if its connection has closed): headers are names and values in turn. */
 void pts_http_respond(double id, double status, pts_string *status_text, pts_array *headers, pts_string *body);

@@ -1,0 +1,113 @@
+// H14c1 (D-237). maxConnections is how many connections this server may hold at
+// once, on every loop together. Omission and 0 are no cap. Anything else is a
+// RangeError before listen. Timeouts are 0 so only the cap, or the client, closes
+// a connection. A Linux result here is not a fix for the native-macOS burst (C367).
+import { serve, type Server, type ServeOptions, type TLSOptions } from "pts:http";
+
+type CapOptions = ServeOptions & { maxConnections: number | undefined };
+
+function pathOf(request: Request): string {
+  return request.url.slice(request.url.indexOf("/", request.url.indexOf("://") + 3));
+}
+
+function validate(label: string, value: number | undefined, port: number): void {
+  const options: CapOptions = {
+    port,
+    hostname: "127.0.0.1",
+    reusePort: false,
+    handshakeTimeout: 0,
+    headersTimeout: 0,
+    requestTimeout: 0,
+    keepAliveTimeout: 0,
+    writeTimeout: 0,
+    maxConnections: value,
+    fetch: () => new Response("unused"),
+  };
+  try {
+    const server = serve(options);
+    server.stop(true);
+    console.log("maxConnections", label, "accepted");
+  } catch (error) {
+    const text = String(error);
+    console.log("maxConnections", label, error instanceof RangeError, text.includes("maxConnections"), text.includes("milliseconds"));
+  }
+}
+
+if (process.env.H14_CAP_VALIDATE === "1") {
+  const occupied = Number(process.env.H14_CAP_OCCUPIED_PORT ?? "0");
+  validate("undefined", undefined, 0);
+  validate("zero", 0, 0);
+  validate("negative-zero", -0, 0);
+  validate("one", 1, 0);
+  validate("maximum", 2147483647, 0);
+  validate("negative", -1, 0);
+  validate("fraction", 1.5, 0);
+  validate("nan", NaN, 0);
+  validate("infinity", Infinity, 0);
+  validate("negative-infinity", -Infinity, 0);
+  validate("above-maximum", 2147483648, 0);
+  validate("unsafe-integer", Number.MAX_SAFE_INTEGER, 0);
+  validate("before-listening", -1, occupied);
+  try {
+    const server = serve({
+      port: occupied,
+      hostname: "127.0.0.1",
+      handshakeTimeout: 0,
+      headersTimeout: 0,
+      requestTimeout: 0,
+      keepAliveTimeout: 0,
+      writeTimeout: 0,
+      maxConnections: 1,
+      fetch: () => new Response("unused"),
+    });
+    server.stop(true);
+    console.log("occupied accepted");
+  } catch (error) {
+    const text = String(error);
+    console.log("occupied", error instanceof RangeError, text.includes("EADDRINUSE"), text.includes("maxConnections"));
+  }
+  const omitted: ServeOptions = {
+    port: 0,
+    hostname: "127.0.0.1",
+    handshakeTimeout: 0,
+    headersTimeout: 0,
+    requestTimeout: 0,
+    keepAliveTimeout: 0,
+    writeTimeout: 0,
+    fetch: () => new Response("unused"),
+  };
+  const server = serve(omitted);
+  server.stop(true);
+  console.log("omitted accepted");
+} else {
+  const certFile = process.env.H14_TLS_CERT_FILE ?? "";
+  const tls: TLSOptions | undefined = certFile === "" ? undefined : {
+    certFile,
+    keyFile: process.env.H14_TLS_KEY_FILE,
+  };
+  const raw = process.env.H14_MAX_CONNECTIONS;
+  const options: CapOptions = {
+    port: 0,
+    hostname: "127.0.0.1",
+    reusePort: process.env.H14_REUSE_PORT === "1",
+    tls,
+    handshakeTimeout: 0,
+    headersTimeout: 0,
+    requestTimeout: 0,
+    keepAliveTimeout: 0,
+    writeTimeout: 0,
+    maxConnections: raw === undefined ? undefined : Number(raw),
+    fetch: (request: Request, server: Server): Response => {
+      const path = pathOf(request);
+      console.log("fetch", path);
+      if (path === "/stop-true") {
+        // Answer first. stop(true) from inside this handler would abort it.
+        setTimeout(() => server.stop(true), 20);
+        return new Response("bye");
+      }
+      return new Response("ok");
+    },
+  };
+  const server = serve(options);
+  console.log("listening", server.port);
+}

@@ -34,6 +34,10 @@
  * past the head limit until that budget ends. stop() disarms those two so a queued answer
  * is still written. writeTimeout 0 does not poll and keeps today's backpressure.
  *
+ * maxConnections (default 0, no cap) is how many connections this server has accepted and
+ * not yet closed, on every loop together (D-237). One past the cap is accepted, so the
+ * listen queue drains, and closed before a handshake, a parse or a fetch.
+ *
  * libuv's handles, the bytes read and written and TLS's sessions and identities are
  * malloc'd: they hold no collected pointers. A server is uncollectable (never freed: a
  * program makes few), so the collector sees its callbacks; a connection's Request is in an
@@ -101,6 +105,8 @@ typedef struct server {
   uint32_t handshake_timeout, headers_timeout, request_timeout; /* absolute millisecond budgets; 0 disables (D-230, D-231) */
   uint32_t keep_alive_timeout; /* after a keep-alive response drains, until the next request byte; 0 disables (D-231) */
   uint32_t write_timeout;      /* while a response is still queued; 0 leaves today's backpressure (D-231) */
+  uint32_t max_connections;    /* accepted and not yet closed, across loops; 0 means no cap (D-237) */
+  atomic_uint open_connections;
   atomic_uint turn; /* on macOS, where the loops share a socket: the listener the next connection goes to (hand_off) */
   listener listeners[]; /* the calling loop's first */
 } server;
@@ -134,6 +140,7 @@ typedef struct connection {
   bool continued;   /* 100 Continue was sent for the request being read */
   bool secured;     /* an https connection's handshake is complete */
   bool closing;
+  bool counted;            /* this connection holds one place in the server's cap */
   bool close_when_drained; /* stop(): the queued answer is still being written (D-231) */
   bool abort_unanswered;   /* stop(true) while the handler has not answered */
   bool answered;           /* this request's response has been queued */
@@ -210,8 +217,18 @@ static connection *connection_of(double id) {
 
 /* ---------------------------------------------------------------- connections */
 
+/* Gives back the place keep_under_cap took. The close callback runs on the connection's own loop. */
+static void release_connection(connection *c) {
+  if (!c->counted) {
+    return;
+  }
+  c->counted = false;
+  atomic_fetch_sub_explicit(&c->listener->server->open_connections, 1, memory_order_acq_rel);
+}
+
 static void on_closed(uv_handle_t *handle) {
   connection *c = (connection *)handle;
+  release_connection(c); /* the descriptor is closed; the place is free (D-237) */
   GC_FREE(c->roots);
   if (c->tls != NULL) {
     pts_tls_free(c->tls);
@@ -1334,11 +1351,36 @@ static void hand_off(listener *l, uv_stream_t *stream) {
 }
 #endif
 
+/*
+ * Takes one place under the server's cap, if it has one. 0 is no cap and is not counted.
+ * The compare-exchange is what makes the count one total across loops, not one per loop.
+ */
+static bool keep_under_cap(server *s, connection *c) {
+  uint32_t cap = s->max_connections;
+  if (cap == 0) {
+    return true;
+  }
+  uint32_t n = atomic_load_explicit(&s->open_connections, memory_order_acquire);
+  for (;;) {
+    if (n >= cap) {
+      return false;
+    }
+    if (atomic_compare_exchange_weak_explicit(&s->open_connections, &n, n + 1, memory_order_acq_rel, memory_order_acquire)) {
+      c->counted = true;
+      return true;
+    }
+  }
+}
+
 /* A connection the listener's loop now has: it reads requests from it, through TLS for an https server. */
 static void start_connection(listener *l, connection *c) {
+  c->listener = l;
+  if (!keep_under_cap(l->server, c)) {
+    uv_close((uv_handle_t *)&c->tcp, on_closed); /* accepted, then closed: no handshake, parse or fetch */
+    return;
+  }
   uv_tcp_nodelay(&c->tcp, 1);
   c->roots = checked(GC_MALLOC_UNCOLLECTABLE(sizeof *c->roots));
-  c->listener = l;
   add_to_table(c);
   c->next = l->connections;
   if (l->connections != NULL) {
@@ -1778,7 +1820,8 @@ static void make_identities(server *s, pts_array *tls) {
 }
 
 double pts_http_listen(double port, pts_string *hostname, bool every_loop, pts_array *tls, double handshake_timeout, double headers_timeout,
-                       double request_timeout, double keep_alive_timeout, double write_timeout, pts_closure *on_request, pts_closure *on_disconnect) {
+                       double request_timeout, double keep_alive_timeout, double write_timeout, double max_connections, pts_closure *on_request,
+                       pts_closure *on_disconnect) {
   uv_once(&servers_once, init_servers);
   pts_uv_loop(); /* throws on a thread without a loop */
   struct sockaddr_storage address = address_of(hostname, port);
@@ -1792,6 +1835,8 @@ double pts_http_listen(double port, pts_string *hostname, bool every_loop, pts_a
   s->request_timeout = (uint32_t)request_timeout;
   s->keep_alive_timeout = (uint32_t)keep_alive_timeout;
   s->write_timeout = (uint32_t)write_timeout;
+  s->max_connections = (uint32_t)max_connections;
+  atomic_init(&s->open_connections, 0);
   for (uint32_t i = 0; i < count; i++) { /* this thread's loop first (where start_listening opens it below), then the loops after it */
     s->listeners[i].server = s;
     s->listeners[i].loop = (uint16_t)((pts_own_loop() + i) % (every_loop ? count : 1u << LOOP_BITS));
