@@ -7,7 +7,7 @@
 // https (tls.c, D-223), and fetch, Request, Response and Headers are globals. An
 // AbortSignal (D-162) aborts a fetch.
 
-import { AbortController, AbortSignal, type EventListener } from "pts:internal/abort";
+import { AbortController, AbortSignal, DOMException, type EventListener } from "pts:internal/abort";
 
 declare function pts_http_listen(port: number, hostname: string, everyLoop: boolean, tls: string[],
     handshakeTimeout: number, headersTimeout: number, requestTimeout: number,
@@ -18,6 +18,7 @@ declare function pts_http_respond(connection: number, status: number, statusText
 declare function pts_http_port(server: number): number;
 declare function pts_http_stop(server: number, closeActive: boolean): void;
 declare function pts_http_request_abort_pending(connection: number): boolean;
+declare function pts_http_body_failed(connection: number): boolean;
 declare function pts_promise_if_fulfilled(promise: Promise<any>): any;
 declare function pts_promise_if_adopting_fulfilled(promise: Promise<any>): any;
 declare function pts_http_fetch(method: string, host: string, port: number, secure: boolean, target: string, headers: string[], body: string,
@@ -218,6 +219,13 @@ let bodyOf: (request: Request) => string | null;
 let signalOf: (request: Request) => AbortSignal | null;
 // Aborts the signal of a request the server received, whose client has gone (D-163).
 let disconnect: (request: Request) => void;
+// The client ended this request before its body arrived (D-238). text() and json() reject.
+let failBody: (request: Request) => void;
+
+// What text() and json() reject with when the client ended the request before the body arrived.
+function connectionClosed(): DOMException {
+    return new DOMException("The connection was closed.", "AbortError");
+}
 // Guards a request's own signal, made when first read, against the server's disconnect, which
 // may run on another thread than the read (C116). One lock for every request, rather than one
 // each, keeps the server's requests from allocating; it is held for a few stores.
@@ -234,6 +242,7 @@ export class Request {
     #signal: AbortSignal | null;
     #controller: AbortController | null = null; // of the signal made when first read
     #gone = false; // a server's request whose client has left
+    #bodyFailed = false; // the client ended the request before the body arrived (D-238)
 
     constructor(input: string | Request, init?: RequestInit) {
         const from = typeof input === "string" ? null : input;
@@ -274,10 +283,16 @@ export class Request {
     }
 
     text(): Promise<string> {
+        if (this.#bodyFailed) {
+            return Promise.reject(connectionClosed());
+        }
         return Promise.resolve(this.#body ?? "");
     }
 
     async json(): Promise<any> {
+        if (this.#bodyFailed) {
+            throw connectionClosed();
+        }
         return JSON.parse(this.#body ?? "");
     }
 
@@ -290,6 +305,9 @@ export class Request {
             const controller = request.#controller;
             pts_sync_unlock(OWN_SIGNAL_LOCK);
             controller?.abort();
+        };
+        failBody = (request) => {
+            request.#bodyFailed = true;
         };
     }
 }
@@ -503,7 +521,11 @@ function receive(options: ServeOptions, server: Server, connection: number, meth
         }
     }
     const url = target.startsWith("/") ? `${server.protocol}://${host}${target}` : target;
-    const request = new Request(url, { method, body });
+    const bodyFailed = pts_http_body_failed(connection);
+    const request = new Request(url, { method, body: bodyFailed ? null : body });
+    if (bodyFailed) {
+        failBody(request); // the bytes the client did send are not a body that succeeded
+    }
     addReceived(request.headers, fields);
     pts_publish(); // its headers, before the handler can hand the request to other threads
     let result: Response | Promise<Response>;
@@ -512,6 +534,15 @@ function receive(options: ServeOptions, server: Server, connection: number, meth
     } catch (error) {
         void failed(options, error).then((response) => deliver(connection, response));
         return request;
+    }
+    // The client already finished sending. A Response this turn is written now, before the
+    // connection closes; one that waits, including the 500 from a rejected body, is not (D-238).
+    if (bodyFailed) {
+        const ready = responseAlreadyReturned(result);
+        if (ready !== null) {
+            deliver(connection, ready);
+            return request;
+        }
     }
     // stop(true) during this handler, which already returned its response: queue that
     // response now. One that yielded is aborted when the callback returns (D-231).

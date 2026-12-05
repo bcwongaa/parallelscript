@@ -191,8 +191,9 @@ func TestHTTPServer(t *testing.T) {
 		log = append(log, server.lines.Text())
 	}
 	awaitExit(t, server)
+	// The Expect: 100-continue request is closed without its body, so fetch runs for it too (D-238).
 	assert.DeepEqual(t, log, []string{"GET /hello", "POST /echo", "POST /json?x=1", "GET /status", "HEAD /hello", "GET /dated", "GET /later", "GET /missing", "GET /throw",
-		"GET /hello", "POST /echo", "GET /hello", "GET /hello", "POST /echo", "GET /stop"})
+		"GET /hello", "POST /echo", "GET /hello", "GET /hello", "POST /echo", "POST /echo", "GET /stop"})
 	assert.Assert(t, strings.Contains(server.stderr.String(), "TypeError: unhandled"), server.stderr)
 }
 

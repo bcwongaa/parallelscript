@@ -49,7 +49,16 @@ async function answer(request: Request, server: Server): Promise<Response> {
     return new Response(large);
   }
   if (path === "/echo") {
-    return new Response(await request.text());
+    try {
+      return new Response(await request.text());
+    } catch (error) {
+      // A client that closes before the body arrives rejects text(). That is the client
+      // leaving, not a handler bug, and the process must not treat it as unhandled.
+      if (!(error instanceof DOMException) || error.name !== "AbortError") {
+        throw error;
+      }
+      return new Response("body failed", { status: 500 });
+    }
   }
   return new Response("ok");
 }

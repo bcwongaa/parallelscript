@@ -17,7 +17,18 @@ const server = serve({
       return new Response("bye");
     }
     dispatched++;
-    return new Response(path + ":" + await request.text());
+    let body: string;
+    try {
+      body = await request.text();
+    } catch (error) {
+      // A client that ends the connection before the body arrives rejects text().
+      // That is the client leaving, not a handler bug, and it must not reach stderr (D-238).
+      if (!(error instanceof DOMException) || error.name !== "AbortError") {
+        throw error;
+      }
+      return new Response("body failed", { status: 500 });
+    }
+    return new Response(path + ":" + body);
   },
 });
 console.log("listening", server.port);

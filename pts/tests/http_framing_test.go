@@ -245,7 +245,19 @@ func checkFramingContinue(t *testing.T, endpoint framingEndpoint) {
 		assert.Equal(t, response.StatusCode, http.StatusContinue)
 		assert.NilError(t, response.Body.Close())
 		assert.NilError(t, conn.Close())
-		assert.Equal(t, endpoint.count(t), before, "an incomplete body must not reach the handler")
+		// A client FIN after a complete head, with the body still short of Content-Length, used
+		// to be ignored. It now dispatches once, with a failed body, and does not allocate the
+		// 64 MiB the header named (D-238). The count is not visible until the server reads the FIN.
+		deadline := time.Now().Add(framingDeadline)
+		got := before
+		for got == before {
+			if time.Now().After(deadline) {
+				t.Fatal("a client FIN at the exact body limit did not dispatch")
+			}
+			time.Sleep(20 * time.Millisecond)
+			got = endpoint.count(t)
+		}
+		assert.Equal(t, got, before+1, "a client FIN at the exact body limit dispatches once and does not buffer the body")
 	})
 }
 

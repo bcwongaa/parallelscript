@@ -144,6 +144,7 @@ typedef struct connection {
   bool close_when_drained; /* stop(): the queued answer is still being written (D-231) */
   bool abort_unanswered;   /* stop(true) while the handler has not answered */
   bool answered;           /* this request's response has been queued */
+  bool body_failed;        /* this dispatch is a request whose body the client cut off (D-238) */
 } connection;
 
 /* The loop's connections by slot, and each slot's generation; free slots chain through `free_next`. */
@@ -973,7 +974,7 @@ int pts_http_dechunk(const char *body, const char *end, char **out, size_t *out_
 
 /* ---------------------------------------------------------------- requests */
 
-static void dispatch(connection *c, request *r, const char *body, size_t body_len) {
+static void dispatch(connection *c, request *r, const char *body, size_t body_len, bool run_microtasks) {
   c->busy = true;
   c->answered = false;
   c->abort_unanswered = false;
@@ -1004,7 +1005,9 @@ static void dispatch(connection *c, request *r, const char *body, size_t body_le
       }
     }
   }
-  pts_run_microtasks();
+  if (run_microtasks) {
+    pts_run_microtasks(); /* a truncated body's answer is the caller's: running here would write the 500 text() rejects with */
+  }
 }
 
 /*
@@ -1141,7 +1144,7 @@ static void process(connection *c) {
     memcpy(line + r.method_len, r.target, r.target_len);
     copy.method = line, copy.target = line + r.method_len;
     consume(c, used);
-    dispatch(c, &copy, body, body_len);
+    dispatch(c, &copy, body, body_len, true);
     free(line);
     free(body);
   }
@@ -1170,14 +1173,95 @@ static void on_alloc_sealed(uv_handle_t *handle, size_t suggested, uv_buf_t *buf
   *buf = uv_buf_init(sealed, READ_SIZE);
 }
 
+/*
+ * True when headers are complete and the body is not: a chunked body that still needs
+ * bytes, or a Content-Length the buffer has not reached and that is not already a 413.
+ * An unfinished head, a body that is already complete and a malformed head are not.
+ * parse_head's strings point into the buffer.
+ */
+static bool truncated_body(connection *c, request *r) {
+  size_t blank = 0;
+  while (blank < c->in_len && (c->in[blank] == '\r' || c->in[blank] == '\n')) {
+    blank++;
+  }
+  const char *start = c->in + blank, *end = c->in + c->in_len, *head_end = NULL;
+  for (const char *p = start; p < end; p++) {
+    if (*p == '\n' && ((p > start && p[-1] == '\n') || (p > start + 1 && p[-1] == '\r' && p[-2] == '\n'))) {
+      head_end = p + 1;
+      break;
+    }
+  }
+  if (head_end == NULL || !parse_head(start, head_end, r)) {
+    return false;
+  }
+  if (r->chunked) {
+    char *body = NULL;
+    size_t body_len = 0, used = 0;
+    int done = pts_http_dechunk(head_end, end, &body, &body_len, &used);
+    free(body); /* complete or not, the program does not see a partial body */
+    return done == 0;
+  }
+  return r->content_length > 0 && r->content_length <= MAX_BODY && (int64_t)(end - head_end) < r->content_length;
+}
+
+/*
+ * The client ended the connection (EOF, reset or close_notify — all one read error) before a
+ * body finished. One fetch, with an empty body that text() and json() reject; a Response
+ * returned in that turn is written, and a later one is dropped (D-238). Not Node's extra 400.
+ * A request the program already has is left for lost() to abort (D-163).
+ */
+static void offer_truncated(connection *c) {
+  if (c->busy || c->closing || c->draining || c->close_when_drained || atomic_load(&c->listener->server->stopped) || deadline_expired(c)) {
+    return;
+  }
+  process(c); /* a complete request already buffered, or the 400/413 for a bad one */
+  if (c->busy || c->closing || c->draining || c->close_when_drained || c->roots->request != PTS_VALUE_ABSENT ||
+      atomic_load(&c->listener->server->stopped)) {
+    return;
+  }
+  request r = {0};
+  if (!truncated_body(c, &r)) {
+    return;
+  }
+  stop_deadline(c); /* the body will not arrive, and the timer must not dispatch this request again */
+  c->request_deadline_at = 0;
+  c->deadline_phase = DEADLINE_NONE;
+  char *line = checked(malloc(r.method_len + r.target_len));
+  memcpy(line, r.method, r.method_len);
+  memcpy(line + r.method_len, r.target, r.target_len);
+  r.method = line, r.target = line + r.method_len;
+  r.keep_alive = false; /* the client has finished sending; the answer is the connection's last */
+  consume(c, c->in_len);
+  c->body_failed = true;
+  dispatch(c, &r, "", 0, false);
+  c->body_failed = false;
+  free(line);
+}
+
 /* The client closed the connection or it failed: closed, and a request the program has is aborted. */
 static void lost(connection *c) {
-  if (c->roots->request != PTS_VALUE_ABSENT) {
-    disconnected(c);
-    pts_run_microtasks();
-  } else {
-    close_connection(c);
+  if (c->closing) {
+    return;
   }
+  if (c->roots->request == PTS_VALUE_ABSENT && !c->busy && !c->close_when_drained) {
+    offer_truncated(c);
+  }
+  if (c->closing) {
+    pts_run_microtasks(); /* the handler's rejection, after the close so its 500 is not written */
+    return;
+  }
+  if (c->roots->request != PTS_VALUE_ABSENT) {
+    disconnected(c); /* aborts the signal; a late respond finds the connection gone */
+    pts_run_microtasks();
+    return;
+  }
+  if (queued(c) > 0) {
+    c->close_when_drained = true; /* uv_close now would cancel the answer this turn already queued */
+    c->keep_alive = false;
+    pts_run_microtasks();
+    return;
+  }
+  close_connection(c);
 }
 
 /*
@@ -1234,7 +1318,16 @@ static void send_last(connection *c) {
  * connection closes and a request the program has is aborted.
  */
 static void end_sealed(connection *c, bool notified) {
-  if (notified) {
+  /* A response for a body the client cut off has to be sealed before close_notify: mbedTLS
+   * writes no application data after it (D-238). The answer's own close_after sends that alert. */
+  if (!c->closing && c->roots->request == PTS_VALUE_ABSENT && !c->busy && !c->close_when_drained) {
+    offer_truncated(c);
+  }
+  if (c->closing) {
+    pts_run_microtasks();
+    return;
+  }
+  if (notified && queued(c) == 0) {
     pts_tls_close(c->tls);
   }
   send_last(c);
@@ -1476,6 +1569,12 @@ static bool is_framing_header(const pts_string *name) {
 bool pts_http_request_abort_pending(double id) {
   connection *c = connection_of(id);
   return c != NULL && c->abort_unanswered && !c->answered && !c->closing;
+}
+
+/* True while connection id's handler is the one offer_truncated dispatched (D-238). */
+bool pts_http_body_failed(double id) {
+  connection *c = connection_of(id);
+  return c != NULL && c->body_failed;
 }
 
 void pts_http_respond(double id, double status, pts_string *status_text, pts_array *headers, pts_string *body) {

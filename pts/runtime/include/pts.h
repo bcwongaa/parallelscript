@@ -2138,6 +2138,8 @@ double pts_http_port(double id);
 void pts_http_stop(double id, bool close_active);
 /* True when stop(true) ran during connection id's handler and that handler has not queued a response. */
 bool pts_http_request_abort_pending(double id);
+/* True while connection id's request was dispatched because the client ended it before the body finished (D-238). */
+bool pts_http_body_failed(double id);
 /*
  * fetch's request (D-160, D-162): method target HTTP/1.1 to host:port, over TLS if secure
  * (D-223), with the headers (names and values in turn) and, if has_body, the body with

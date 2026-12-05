@@ -471,7 +471,10 @@ func TestHTTPServerRequestDeadlineDisconnectCleanup(t *testing.T) {
 			assert.NilError(t, conn.Close())
 		}
 		waitRequestDeadlinePhase(t, requestDeadlinePhasePause)
-		assert.Equal(t, endpoint.count(t), before, "closed incomplete bodies must not dispatch later")
+		// A client FIN after a complete header is the client ending the body, so fetch runs
+		// once, as it does on Node and Bun. The old assertion required no dispatch at all.
+		// The pause is longer than the request budget: a timer must not dispatch these again.
+		assert.Equal(t, endpoint.count(t), before+12, "a closed incomplete body dispatched once, and not again when its timer fired")
 		assert.Equal(t, endpoint.get(t, "/held"), "3:3")
 		assert.Equal(t, endpoint.get(t, "/ok"), "ok", "disconnecting timed bodies leaves the listener usable")
 	})

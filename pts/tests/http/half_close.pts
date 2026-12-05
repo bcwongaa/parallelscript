@@ -1,0 +1,62 @@
+// Half-close cases (H15). Timeouts are off so a deadline cannot close the connection first.
+import { serve, type Server, type TLSOptions } from "pts:http";
+
+const certFile = process.env.H14_TLS_CERT_FILE ?? "";
+const tls: TLSOptions | undefined = certFile === "" ? undefined : {
+  certFile,
+  keyFile: process.env.H14_TLS_KEY_FILE,
+};
+
+function later(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function pathOf(request: Request): string {
+  const slash = request.url.indexOf("/", request.url.indexOf("://") + 3);
+  return slash < 0 ? request.url : request.url.slice(slash);
+}
+
+const server: Server = serve({
+  port: 0,
+  hostname: "127.0.0.1",
+  reusePort: process.env.H14_REUSE_PORT === "1",
+  tls,
+  handshakeTimeout: 0,
+  headersTimeout: 0,
+  requestTimeout: 0,
+  keepAliveTimeout: 0,
+  writeTimeout: 0,
+  async fetch(request, listening) {
+    const path = pathOf(request);
+    console.log(`entered ${path} ${request.signal.aborted}`);
+    if (path === "/stop") {
+      // Answer first. stop(true) from inside this handler would abort it.
+      setTimeout(() => listening.stop(true), 20);
+      return new Response("bye");
+    }
+    if (path === "/slow") {
+      await later(300);
+      console.log(`after ${path} ${request.signal.aborted}`);
+      return new Response("late");
+    }
+    if (path === "/read") {
+      try {
+        const body = await request.text();
+        console.log(`body ${body.length} ${request.signal.aborted}`);
+        return new Response(body);
+      } catch (error) {
+        const name = error instanceof Error ? error.name : "unknown";
+        console.log(`body-error ${name} ${request.signal.aborted}`);
+        return new Response("from-error", { status: 500 });
+      }
+    }
+    if (path === "/big") {
+      return new Response("x".repeat(256 * 1024));
+    }
+    if (path === "/hello") {
+      return new Response("hello");
+    }
+    return new Response("other");
+  },
+});
+console.log("listening", server.port);
