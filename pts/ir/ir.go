@@ -1316,9 +1316,15 @@ var (
 	// ValueKeyArray is Object.keys of any value as a string[]; ObjectAssign is
 	// Object.assign(target, ...sources) with the sources as an any[]; ValueSameValue is
 	// Object.is (D-086).
-	ValueKeyArray  = &Builtin{Name: "Object.keys", Params: []Type{Value}, Result: StringArray}
-	ObjectAssign   = &Builtin{Name: "Object.assign", Params: []Type{Value, ValueArray}, Result: Void}
-	ValueSameValue = &Builtin{Name: "Object.is", Params: []Type{Value, Value}, Result: Bool}
+	ValueKeyArray = &Builtin{Name: "Object.keys", Params: []Type{Value}, Result: StringArray}
+	ObjectAssign  = &Builtin{Name: "Object.assign", Params: []Type{Value, ValueArray}, Result: Void}
+	// HeadersFromObject copies an object's own string properties into the record it is
+	// given, in the object's property order, calling getters. A present undefined is the
+	// header "undefined"; an absent optional is skipped (H16). The arguments are the
+	// record and the object. Callers build the call by hand, so cgen emits each argument
+	// as its own C type: pts_map * and pts_value.
+	HeadersFromObject = &Builtin{Name: "headers from object", Params: []Type{Value, Value}, Result: Void}
+	ValueSameValue    = &Builtin{Name: "Object.is", Params: []Type{Value, Value}, Result: Bool}
 	// The iteration protocol (D-109): IteratorOpen is an iterator over an iterable (its
 	// second argument the iterable's source text, for TypeError); IteratorResume resumes
 	// one as next(v), throw(v) or return(v) do (its I32 argument a ResumeMode) and reports

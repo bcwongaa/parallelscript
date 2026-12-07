@@ -1693,6 +1693,7 @@ var builtinFunctions = map[*ir.Builtin]string{
 	ir.FunctionLength:              "pts_value_function_length",
 	ir.ValueKeyArray:               "pts_value_key_array",
 	ir.ObjectAssign:                "pts_object_assign",
+	ir.HeadersFromObject:           "pts_headers_from_object",
 	ir.ValueSameValue:              "pts_value_same_value",
 	ir.ValueFreeze:                 "pts_value_freeze",
 	ir.IteratorOpen:                "pts_iterator_open",

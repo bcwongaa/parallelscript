@@ -446,17 +446,23 @@ func isSpreadAssignment(node *ast.Node) bool { return node.Kind == ast.KindSprea
 // turns the object into a record (H16).
 func (l *lowerer) propertyInitializer(property *ast.Node, shape *ir.Class, accessors bool) ir.Expr {
 	init := property.Initializer()
-	if !accessors || l.recordContext(init) == nil {
+	if !accessors {
 		return l.expression(init)
 	}
-	field := l.writtenField(shape, property)
-	if field == nil || isRecordType(field.Type) {
-		return l.expression(init)
+	return l.expressionAsWritten(init, l.writtenField(shape, property))
+}
+
+// expressionAsWritten lowers node. When field is not a record but the context would
+// make node one (HeadersInit around `{ ...o, headers: { "x-n": "1" } }`), the field's
+// own object is what convert expects (H16).
+func (l *lowerer) expressionAsWritten(node *ast.Node, field *ir.Field) ir.Expr {
+	if field == nil || isRecordType(field.Type) || l.recordContext(node) == nil {
+		return l.expression(node)
 	}
 	saved := l.literalAsWritten
 	l.literalAsWritten = true
 	defer func() { l.literalAsWritten = saved }()
-	return l.expression(init)
+	return l.expression(node)
 }
 
 // writtenField is the data field a property assignment writes, or nil when its name
@@ -560,7 +566,7 @@ func (l *lowerer) spreadObjectLiteral(properties []*ast.Node, shape *ir.Class, n
 			}
 			part.field = shape.Field(name)
 			if property.Kind == ast.KindPropertyAssignment {
-				part.value = l.expression(property.Initializer())
+				part.value = l.expressionAsWritten(property.Initializer(), part.field)
 			} else {
 				part.value = l.shorthandValue(property)
 			}
@@ -1045,6 +1051,15 @@ func (l *lowerer) valueProperty(node *ast.Node, object ir.Expr) ir.Expr {
 // (classCast), or an interface whose members the object provides with the same types
 // (provides), so that every access through the interface finds a member it can use as is.
 func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr {
+	// RequestInit is a copy even when the value already provides it (H16). An exact getter
+	// (`get body(): string | null | undefined`) provides the field, so the interface cast
+	// would keep the getter and the constructor would read it in its own order; a getter
+	// plus another field is the same cast, and then the relaxed check names an objectN.
+	if iface, isInterface := target.(*ir.Interface); isInterface {
+		if adapted, ok := l.adaptRequestInit(value, iface, node); ok {
+			return adapted
+		}
+	}
 	if class, ok := target.(*ir.Class); ok {
 		if class.Result {
 			return asResult(value, class)
@@ -1481,36 +1496,26 @@ func (l *lowerer) unionHeadersValue(value ir.Expr, objs []ir.Type, record *ir.Ma
 	return &ir.Bind{Local: local, Value: value, In: result}, true
 }
 
-// copyUnionStringFields copies the string fields named by any of objs into a new record
-// of type mt. object is a union of objs (and maybe undefined, which the caller has
-// already excluded). A field one object has and another lacks is read as optional: left
-// out when absent, and the header value "undefined" when the property was set to that.
+// copyUnionStringFields copies whichever string fields the value actually has into a new
+// record of type mt. object is a union of objs (and maybe undefined, which the caller has
+// already excluded). The object's own order is the header order, including a present
+// undefined stored as the header "undefined" and an absent optional left out (H16).
 func (l *lowerer) copyUnionStringFields(object ir.Expr, objs []ir.Type, mt *ir.MapType, node *ast.Node) ir.Expr {
-	var names []string
-	seen := map[string]bool{}
 	for _, obj := range objs {
-		fields, ok := stringFieldObject(obj)
-		if !ok {
+		if _, ok := stringFieldObject(obj); !ok {
 			l.notSupportedYet(node, fmt.Sprintf("copying a %s into a %s is", obj, mt))
 			return nil
 		}
-		for _, field := range fields {
-			if !seen[field.Name] {
-				seen[field.Name] = true
-				names = append(names, field.Name)
-			}
-		}
 	}
+	return l.headersFromObject(object, mt)
+}
+
+// headersFromObject is a new record of type mt filled from object's own string
+// properties, in the object's order. Getters run there (H16).
+func (l *lowerer) headersFromObject(object ir.Expr, mt *ir.MapType) ir.Expr {
 	record := l.newLocal("record", mt)
-	var steps ir.Expr = &ir.LocalRef{Local: record}
-	fieldType := l.withUndefined(ir.String)
-	for _, name := range names {
-		field := &ir.Field{Name: name, Type: fieldType, Optional: true, Mixed: true}
-		iface := l.internInterface([]*ir.Field{field}, nil)
-		read := &ir.FieldRef{X: &ir.FromUnion{X: object, To: iface}, Field: iface.Fields[0], Raw: true}
-		steps = &ir.Sequence{X: steps, Y: l.headerValueStep(record, mt, name, read)}
-	}
-	filled := &ir.Bind{Local: record, Value: &ir.NewMap{Map: mt}, In: steps}
+	fill := &ir.CallBuiltin{Builtin: ir.HeadersFromObject, Args: []ir.Expr{&ir.LocalRef{Local: record}, box(object)}}
+	filled := &ir.Bind{Local: record, Value: &ir.NewMap{Map: mt}, In: &ir.Sequence{X: fill, Y: &ir.LocalRef{Local: record}}}
 	return &ir.Published{X: filled}
 }
 

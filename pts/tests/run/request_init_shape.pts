@@ -1,6 +1,6 @@
 // RequestInit's copy matches Node's Request where a variable, a class, or a fresh
 // literal's getters are not already RequestInit's own types (H16).
-import { Request } from "pts:http";
+import { Request, Response, type HeadersInit, type RequestRedirect } from "pts:http";
 
 const url = "http://example.com/notes";
 
@@ -92,6 +92,56 @@ console.log("literal", takes({
     get headers() { return this.method; },
 }));
 
+// Getters whose results are RequestInit's own field types still run in Node's order.
+// An exact match used to keep the getters on the object, so the constructor read them
+// in its own order and the body was whatever a later call returned.
+let e = 0;
+const exactReads: string[] = [];
+const reqExact = new Request(url, {
+    get method(): string | undefined { e += 1; exactReads.push("method" + e); return "POST"; },
+    get body(): string | null | undefined { e += 1; exactReads.push("body" + e); return "b" + e; },
+    get headers(): HeadersInit | undefined { e += 1; exactReads.push("headers" + e); return { "x-n": String(e) }; },
+    get redirect(): RequestRedirect | undefined { e += 1; exactReads.push("redirect" + e); return "manual" as "manual"; },
+    get signal(): AbortSignal | null | undefined { e += 1; exactReads.push("signal" + e); return null; },
+});
+console.log("exact", reqExact.method, JSON.stringify(await reqExact.text()), reqExact.headers.get("x-n"), reqExact.redirect, reqExact.signal.aborted, exactReads.join(" "));
+
+let c = 0;
+const cReads: string[] = [];
+class ExactOpts {
+    get method(): string | undefined { cReads.push("method" + ++c); return "POST"; }
+    get body(): string | null | undefined { cReads.push("body" + ++c); return "b" + c; }
+    get headers(): HeadersInit | undefined { cReads.push("headers" + ++c); return { "x-n": String(c) }; }
+}
+const reqClassExact = new Request(url, new ExactOpts());
+console.log("class-exact", reqClassExact.method, JSON.stringify(await reqClassExact.text()), reqClassExact.headers.get("x-n"), cReads.join(" "));
+
+// A header object's own order, not its fields' name order. Case-variants of one name
+// combine in that order, and getters run in that order.
+const varHeaders = { "x-a": "2", "X-A": "1" };
+const reqVarCase = new Request(url, { method: "POST", headers: varHeaders });
+console.log("var-case", JSON.stringify(reqVarCase.headers.get("x-a")));
+let hn = 0;
+const impureH = {
+    get z() { hn += 1; return "z" + hn; },
+    get a() { hn += 1; return "a" + hn; },
+};
+const reqImpureH = new Request(url, { method: "POST", headers: impureH });
+console.log("impure-h", reqImpureH.headers.get("z"), reqImpureH.headers.get("a"));
+const resHeaders = { "x-a": "1", "X-A": "2" };
+const resCase = new Response(null, { status: 204, headers: resHeaders });
+console.log("res-case", resCase.status, JSON.stringify(resCase.headers.get("x-a")));
+
+// A getter and an extra field is still a RequestInit. The extra field stays on the source.
+const extraGet = { get method() { return "POST"; }, note: "kept" };
+const reqExtraGet = new Request(url, extraGet);
+console.log("extra-get", reqExtraGet.method, extraGet.note, reqExtraGet.headers.get("note"));
+
+// A spread of data, then a headers object, is a RequestInit.
+const plain = { method: "POST", body: "kept", note: "no" };
+const reqSpread = new Request(url, { ...plain, headers: { "x-n": "1" } });
+console.log("spread-data", reqSpread.method, await reqSpread.text(), reqSpread.headers.get("x-n"), reqSpread.headers.get("note"));
+
 // expect:
 // interdep POST "b1" 2 manual false body1 headers2 method3 redirect4 signal5
 // var-interdep POST "b1" 2 body1 headers2 method3
@@ -105,3 +155,10 @@ console.log("literal", takes({
 // union-var PUT null 2
 // two-gets 3 PUT PUT
 // literal PUT
+// exact POST "b1" 2 manual false body1 headers2 method3 redirect4 signal5
+// class-exact POST "b1" 2 body1 headers2 method3
+// var-case "2, 1"
+// impure-h z1 a2
+// res-case 204 "1, 2"
+// extra-get POST kept null
+// spread-data POST kept 1 null

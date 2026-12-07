@@ -385,6 +385,82 @@ pts_map *pts_record_set(pts_map *record, const void *key, const void *value) {
   return pts_map_set(record, key, value);
 }
 
+/* header_set stores text under name. A NULL string is not a header. */
+static void header_set(pts_map *record, const char *name, pts_string *text) {
+  if (text == NULL) {
+    return;
+  }
+  pts_string *key = pts_string_from_cstr(name);
+  pts_record_set(record, &key, &text);
+}
+
+/* A dynamic property: nothing when the object left it out, the header "undefined" when
+ * the property was set to undefined, and a string as itself (H16). */
+static void header_set_value(pts_map *record, const char *name, pts_value value) {
+  if (value == PTS_VALUE_ABSENT) {
+    return;
+  }
+  if (value == PTS_VALUE_UNDEFINED) {
+    header_set(record, name, pts_string_from_cstr("undefined"));
+    return;
+  }
+  if (pts_value_is_string(value)) {
+    header_set(record, name, (pts_string *)pts_value_as_object(value));
+  }
+}
+
+static const pts_method *header_getter(const pts_type *type, const char *name) {
+  for (uint32_t i = 0; i < type->method_count; i++) {
+    const pts_method *method = &type->methods[i];
+    if (method->kind == PTS_GETTER && strcmp(method->name, name) == 0) {
+      return method;
+    }
+  }
+  return NULL;
+}
+
+/* The object's own string properties, in its descriptor's order (the order it was
+ * written), not the sorted names of its static type. A getter runs once, here. */
+pts_map *pts_headers_from_object(pts_map *record, pts_value object) {
+  if (!pts_value_is_object(object)) {
+    return record;
+  }
+  pts_object *obj = pts_value_as_object(object);
+  const pts_type *type = pts_unfrozen(obj->type);
+  if (type->kind != PTS_KIND_OBJECT || type->fields == NULL) {
+    return record;
+  }
+  for (uint32_t i = 0; i < type->field_count; i++) {
+    const pts_field *field = &type->fields[i];
+    if (pts_name_is_symbol(field->name)) {
+      continue;
+    }
+    switch (field->kind) {
+    case PTS_FIELD_STRING: {
+      pts_string *text = *(pts_string *const *)((const char *)obj + field->offset);
+      header_set(record, field->name, text);
+      break;
+    }
+    case PTS_FIELD_VALUE: {
+      pts_value value = __atomic_load_n((const pts_value *)((const char *)obj + field->offset), __ATOMIC_RELAXED);
+      header_set_value(record, field->name, value);
+      break;
+    }
+    case PTS_FIELD_GETTER:
+    case PTS_FIELD_GETTER_SETTER: {
+      const pts_method *method = header_getter(type, field->name);
+      if (method != NULL) {
+        header_set_value(record, field->name, pts_call_getter(method->function, method->result, obj));
+      }
+      break;
+    }
+    default:
+      break;
+    }
+  }
+  return record;
+}
+
 bool pts_record_delete(pts_map *record, const void *key) {
   if (__builtin_expect(record->type->frozen, 0) && pts_map_has(record, key)) {
     pts_throw_undeletable((const pts_object *)record, key_text(*(pts_string *const *)key));
