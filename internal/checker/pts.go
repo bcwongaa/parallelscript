@@ -363,48 +363,49 @@ func (c *Checker) ptsHeritageTypes(target *Type, mapper *TypeMapper, viaExtends 
 	return all
 }
 
-// ptsSiblingPropertyType is the type of a property the object literal itself provides,
-// when `this.prop` is being checked while that literal's call is still resolving.
+// ptsSiblingPropertyType is the symbol and type of a property the object literal itself
+// provides, when `this.prop` is being checked while that literal's call is still resolving.
 // The resolving marker types `this` as any, and that any is then cached as the type of
 // whatever the getter returns (H16). The parameter's declared type is not used: an
 // optional property there types a value the literal does provide as including undefined.
-// nil leaves the access as any, which is the old behaviour.
-func (c *Checker) ptsSiblingPropertyType(thisExpr *ast.Node, name *ast.Node) *Type {
+// The caller narrows the type with the same control-flow analysis a resolved access uses.
+// nil, nil leaves the access as any, which is the old behaviour.
+func (c *Checker) ptsSiblingPropertyType(thisExpr *ast.Node, name *ast.Node) (*ast.Symbol, *Type) {
 	if c.ptsResolvingArgument || thisExpr == nil || thisExpr.Kind != ast.KindThisKeyword || name == nil || !ast.IsIdentifier(name) {
-		return nil
+		return nil, nil
 	}
 	file := ast.GetSourceFileOfNode(thisExpr)
 	if file == nil || !tspath.FileExtensionIs(file.FileName(), tspath.ExtensionPts) {
-		return nil
+		return nil, nil
 	}
 	container := ast.GetThisContainer(thisExpr, false /*includeArrowFunctions*/, false /*includeClassComputedPropertyName*/)
 	if container == nil || !ast.IsFunctionLike(container) {
-		return nil
+		return nil, nil
 	}
 	literal := getContainingObjectLiteral(container)
 	if literal == nil || literal.Symbol() == nil || literal.Symbol().Members == nil {
-		return nil
+		return nil, nil
 	}
 	if !c.ptsLiteralCallIsResolving(literal) {
-		return nil
+		return nil, nil
 	}
 	member := literal.Symbol().Members[name.Text()]
 	if member == nil || member.ValueDeclaration == nil {
-		return nil
+		return nil, nil
 	}
 	switch member.ValueDeclaration.Kind {
 	case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment:
 	default:
 		// An accessor or method may be the getter being resolved. Don't re-enter it.
-		return nil
+		return nil, nil
 	}
 	c.ptsResolvingArgument = true
 	defer func() { c.ptsResolvingArgument = false }()
 	t := c.getTypeOfSymbol(member)
 	if t == nil || IsTypeAny(t) || c.isErrorType(t) {
-		return nil
+		return nil, nil
 	}
-	return c.getWidenedType(t)
+	return member, c.getWidenedType(t)
 }
 
 // ptsLiteralCallIsResolving reports whether literal is an argument of a single

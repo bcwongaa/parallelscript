@@ -150,6 +150,34 @@ const initThis = {
 const reqInitThis = new Request(url, initThis);
 console.log(reqInitThis.method, reqInitThis.headers.get("x-from"));
 
+// A guard narrows the sibling. `method` is `string | undefined` as written; inside the
+// guard it is a string, so the header object is a record of strings. The other branch
+// returns undefined, which HeadersInit's optional type allows. An empty object is not a
+// HeadersInit (tsgo rejects it the same way), so it is not the case this locks.
+const cond = true;
+const reqNarrow = new Request(url, {
+    method: cond ? "PUT" : undefined,
+    get headers() {
+        if (this.method !== undefined) {
+            return { "x-from": this.method };
+        }
+        return undefined;
+    },
+});
+console.log(reqNarrow.method, reqNarrow.headers.get("x-from"));
+function takesNarrow(o: { method: string | undefined, get headers(): { "x-from": string } | undefined }): string {
+    return o.headers === undefined ? "" : o.headers["x-from"];
+}
+console.log(takesNarrow({
+    method: cond ? "PUT" : undefined,
+    get headers() {
+        if (this.method !== undefined) {
+            return { "x-from": this.method };
+        }
+        return undefined;
+    },
+}));
+
 // no-diff: imports pts:http. Node's Request also sets content-type text/plain;charset=UTF-8 when the body is a string and no header was given; this Request leaves that to fetch, so the none-headers line is "null n". Node reads a fresh literal's getters as body, then headers, then method; the copy reads them in RequestInit's order (method, headers, body).
 // expect:
 // POST {"a":1} application/json
@@ -178,3 +206,5 @@ console.log(reqInitThis.method, reqInitThis.headers.get("x-from"));
 // PUT PUT
 // PUT PUT
 // PUT PUT
+// PUT PUT
+// PUT

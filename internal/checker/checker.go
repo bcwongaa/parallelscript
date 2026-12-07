@@ -11293,9 +11293,10 @@ func (c *Checker) checkPropertyAccessExpressionOrQualifiedName(node *ast.Node, l
 			}
 			// PTS: `this` is any only because the call is still resolving. A sibling property
 			// the literal itself provides has a real type; caching any here makes a getter's
-			// return type any (H16).
-			if sibling := c.ptsSiblingPropertyType(left, right); sibling != nil {
-				return sibling
+			// return type any (H16). Narrow it the same way a resolved access is narrowed.
+			if symbol, sibling := c.ptsSiblingPropertyType(left, right); sibling != nil {
+				c.symbolNodeLinks.Get(node).resolvedSymbol = symbol
+				return c.getFlowTypeOfAccessExpression(node, symbol, sibling, right, checkMode)
 			}
 			return apparentType
 		}
