@@ -2363,6 +2363,10 @@ void pts_error_init(pts_error *error, pts_string *message, bool message_given, p
 pts_error *pts_error_new(const pts_type *type, pts_string *message);
 /* Whether object is an Error: an instance of Error or of a class derived from it. */
 bool pts_is_error(const pts_object *object);
+/* Whether object's name is still the one its class was born with, not one a program assigned (H16). */
+bool pts_error_name_is_default(const pts_object *object);
+/* name, unless it is that born-with string, in which case a copy. A store of Error's name uses this. */
+pts_string *pts_error_copy_name(pts_string *name);
 /* Error.prototype.toString: "name: message", or whichever of them isn't empty. */
 pts_string *pts_error_to_string(pts_error *error);
 /* The stack property: the name and message, then the frames where the error was made, formatted when first read. */

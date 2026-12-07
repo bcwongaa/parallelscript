@@ -435,6 +435,10 @@ pts_map *pts_headers_from_object(pts_map *record, pts_value object) {
     if (pts_name_is_symbol(field->name)) {
       continue;
     }
+    /* Error's name is the prototype's until a program assigns it. message and cause are own (H16). */
+    if (field->offset == offsetof(pts_error, name) && pts_error_name_is_default(obj)) {
+      continue;
+    }
     switch (field->kind) {
     case PTS_FIELD_STRING: {
       pts_string *text = *(pts_string *const *)((const char *)obj + field->offset);

@@ -861,6 +861,12 @@ func isOptionalThroughInterface(t ir.Type, field *ir.Field) bool {
 // (fieldRef), or to a property through an interface that a setter may provide (D-036),
 // or through an interface, to an optional property (D-066).
 func (e *emitter) fieldStore(object string, t ir.Type, field *ir.Field, value string) string {
+	// Error's born-with name is one immortal string. A store of it, including through
+	// an interface that only knows the property as `name`, must keep a copy, or the
+	// header walk still sees the prototype's name (H16). Any other string is returned as it is.
+	if field.Name == "name" && field.Type == ir.String {
+		value = "pts_error_copy_name(" + value + ")"
+	}
 	if isResultReceiver(t) {
 		return e.resultStore(object, t, field, value)
 	}

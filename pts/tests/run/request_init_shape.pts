@@ -142,6 +142,63 @@ const plain = { method: "POST", body: "kept", note: "no" };
 const reqSpread = new Request(url, { ...plain, headers: { "x-n": "1" } });
 console.log("spread-data", reqSpread.method, await reqSpread.text(), reqSpread.headers.get("x-n"), reqSpread.headers.get("note"));
 
+// An Error's name is on the prototype until a program assigns it, so it is not a header.
+// message and an own cause are. A later assignment, including another error's name, is.
+class Bag extends Error {
+    z = "1";
+}
+const err = new Bag("boom");
+err.stack = "fine";
+const asErr: { message: string; z: string } = err;
+const reqErr = new Request(url, { method: "POST", headers: asErr });
+console.log("err-name", JSON.stringify(reqErr.headers.get("name")), JSON.stringify(reqErr.headers.get("message")), JSON.stringify(reqErr.headers.get("z")), JSON.stringify(reqErr.headers.get("cause")));
+class Caused extends Error {
+    z = "1";
+    constructor() {
+        super("boom", { cause: "because" });
+    }
+}
+const caused = new Caused();
+caused.stack = "fine";
+const asCaused: { message: string; z: string } = caused;
+const reqCaused = new Request(url, { method: "POST", headers: asCaused });
+console.log("err-cause", JSON.stringify(reqCaused.headers.get("cause")), JSON.stringify(reqCaused.headers.get("name")));
+const named = new Bag("boom");
+named.name = "Custom";
+named.stack = "fine";
+const asNamed: { message: string; z: string } = named;
+const reqNamed = new Request(url, { method: "POST", headers: asNamed });
+console.log("err-own", JSON.stringify(reqNamed.headers.get("name")));
+class NamedBag extends Error {
+    name = "Bag";
+    z = "1";
+}
+const fieldNamed = new NamedBag("boom");
+fieldNamed.stack = "fine";
+const asField: { message: string; z: string } = fieldNamed;
+const reqField = new Request(url, { method: "POST", headers: asField });
+console.log("err-field", JSON.stringify(reqField.headers.get("name")));
+const literalNamed = new Bag("boom");
+literalNamed.name = "Error";
+literalNamed.stack = "fine";
+const asLiteral: { message: string; z: string } = literalNamed;
+const reqLiteral = new Request(url, { method: "POST", headers: asLiteral });
+console.log("err-literal", JSON.stringify(reqLiteral.headers.get("name")));
+const aliasSrc = new Bag("boom");
+const alias = new Bag("boom");
+alias.name = aliasSrc.name;
+alias.stack = "fine";
+const asAlias: { message: string; z: string } = alias;
+const reqAlias = new Request(url, { method: "POST", headers: asAlias });
+console.log("err-alias", JSON.stringify(reqAlias.headers.get("name")));
+function setErrName(e: { name: string }, n: string) { e.name = n; }
+const viaIface = new Bag("boom");
+setErrName(viaIface, aliasSrc.name);
+viaIface.stack = "fine";
+const asIface: { message: string; z: string } = viaIface;
+const reqIface = new Request(url, { method: "POST", headers: asIface });
+console.log("err-iface", JSON.stringify(reqIface.headers.get("name")));
+
 // expect:
 // interdep POST "b1" 2 manual false body1 headers2 method3 redirect4 signal5
 // var-interdep POST "b1" 2 body1 headers2 method3
@@ -162,3 +219,10 @@ console.log("spread-data", reqSpread.method, await reqSpread.text(), reqSpread.h
 // res-case 204 "1, 2"
 // extra-get POST kept null
 // spread-data POST kept 1 null
+// err-name null "boom" "1" null
+// err-cause "because" null
+// err-own "Custom"
+// err-field "Bag"
+// err-literal "Error"
+// err-alias "Error"
+// err-iface "Error"

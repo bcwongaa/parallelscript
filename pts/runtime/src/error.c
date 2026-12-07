@@ -314,8 +314,70 @@ static pts_string *format_stack(pts_error *error) {
   return stack;
 }
 
+/* The name an error is born with: one immortal string per native class, so a later
+ * assignment (even of the same letters) is a different string (H16). */
+PTS_STATIC_STRING(error_name_error, PTS_STRING_ASCII, 5, 5, "Error");
+PTS_STATIC_STRING(error_name_type, PTS_STRING_ASCII, 9, 9, "TypeError");
+PTS_STATIC_STRING(error_name_range, PTS_STRING_ASCII, 10, 10, "RangeError");
+PTS_STATIC_STRING(error_name_reference, PTS_STRING_ASCII, 14, 14, "ReferenceError");
+PTS_STATIC_STRING(error_name_syntax, PTS_STRING_ASCII, 11, 11, "SyntaxError");
+PTS_STATIC_STRING(error_name_eval, PTS_STRING_ASCII, 9, 9, "EvalError");
+PTS_STATIC_STRING(error_name_uri, PTS_STRING_ASCII, 8, 8, "URIError");
+PTS_STATIC_STRING(error_name_aggregate, PTS_STRING_ASCII, 14, 14, "AggregateError");
+
+static pts_string *const default_error_names[] = {
+    error_name_error, error_name_type, error_name_range, error_name_reference, error_name_syntax, error_name_eval, error_name_uri, error_name_aggregate,
+};
+
+/* The name native (an entry of native_errors, or a class derived from one) starts with. */
+static pts_string *default_error_name(const pts_type *type) {
+  const pts_type *native = native_error_of(type);
+  if (native == &pts_type_builtin_TypeError) {
+    return error_name_type;
+  }
+  if (native == &pts_type_builtin_RangeError) {
+    return error_name_range;
+  }
+  if (native == &pts_type_builtin_ReferenceError) {
+    return error_name_reference;
+  }
+  if (native == &pts_type_builtin_SyntaxError) {
+    return error_name_syntax;
+  }
+  if (native == &pts_type_builtin_EvalError) {
+    return error_name_eval;
+  }
+  if (native == &pts_type_builtin_URIError) {
+    return error_name_uri;
+  }
+  if (native == &pts_type_builtin_AggregateError) {
+    return error_name_aggregate;
+  }
+  return error_name_error; /* Error, a class derived from it, and SystemError, whose class name is "Error" */
+}
+
+static bool is_default_error_name(const pts_string *name) {
+  for (size_t i = 0; i < sizeof default_error_names / sizeof default_error_names[0]; i++) {
+    if (name == default_error_names[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool pts_error_name_is_default(const pts_object *object) {
+  return pts_is_error(object) && ((const pts_error *)object)->name == default_error_name(object->type);
+}
+
+pts_string *pts_error_copy_name(pts_string *name) {
+  if (is_default_error_name(name)) {
+    return pts_string_from_cstr(name->bytes); /* an assignment of the prototype's name is its own property */
+  }
+  return name;
+}
+
 void pts_error_init(pts_error *error, pts_string *message, bool message_given, pts_object *options, bool options_given) {
-  error->name = pts_string_from_cstr(native_error_of(error->pts_header)->name);
+  error->name = default_error_name(error->pts_header);
   error->message = message_given ? message : empty;
   error->cause = PTS_VALUE_ABSENT;
   error->pts_private_stack = PTS_VALUE_ABSENT;
