@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -14,6 +15,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
@@ -228,11 +231,12 @@ func (t *Toolchain) absolute(paths []string) []string {
 }
 
 func (t *Toolchain) compilerVersion(ctx context.Context) (string, error) {
-	out, err := exec.CommandContext(ctx, t.CC, "--version").Output()
+	var out bytes.Buffer
+	err := execTool(ctx, t.CC, []string{"--version"}, &out, io.Discard)
 	if err != nil {
 		return "", fmt.Errorf("cannot run the C compiler %q (install clang or set PTS_CC): %w", t.CC, err)
 	}
-	return string(out), nil
+	return out.String(), nil
 }
 
 // ensureArchive returns the path of lib<name>.a for this library and flags, building it if the cache lacks it.
@@ -372,13 +376,49 @@ func (e *CommandError) Error() string {
 
 func (e *CommandError) Unwrap() error { return e.Err }
 
+// execToolAttempts is how many times a just-written executable is tried.
+// ETXTBSY clears once the fork still holding the write descriptor reaches
+// its own exec (https://go.dev/issue/22315). Immediate retries can all
+// finish before that fork is scheduled, so each miss waits execToolRetryGap.
+// A binary that stays busy still returns ETXTBSY.
+const execToolAttempts = 16
+
+// execToolRetryGap is long enough for that fork to be scheduled. A
+// millisecond cut a two-CPU streak of 14 misses to 4.
+const execToolRetryGap = time.Millisecond
+
+// execTool runs name. Writing an executable and running it at once can fail
+// with ETXTBSY while a fork still holds the descriptor that wrote it
+// (https://go.dev/issue/22315). That descriptor is CLOEXEC, so a later try
+// succeeds once the fork reaches its own exec. A command that starts and
+// then fails is not retried.
+func execTool(ctx context.Context, name string, args []string, stdout, stderr io.Writer) error {
+	var err error
+	for attempt := range execToolAttempts {
+		if attempt > 0 {
+			timer := time.NewTimer(execToolRetryGap)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		cmd := exec.CommandContext(ctx, name, args...)
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+		err = cmd.Run()
+		if !errors.Is(err, syscall.ETXTBSY) {
+			return err
+		}
+	}
+	return err
+}
+
 // run executes a command; on failure the error is a *CommandError.
 func (t *Toolchain) run(ctx context.Context, name string, args ...string) error {
-	cmd := exec.CommandContext(ctx, name, args...)
 	var output bytes.Buffer
-	cmd.Stdout = &output
-	cmd.Stderr = &output
-	if err := cmd.Run(); err != nil {
+	if err := execTool(ctx, name, args, &output, &output); err != nil {
 		return &CommandError{Command: append([]string{name}, args...), Err: err, Output: output.String()}
 	}
 	return nil
