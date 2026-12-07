@@ -1,13 +1,16 @@
 package checker
 
-// PTS: ParallelScript's numeric types (docs/FORK.md, D-048). This file is new; the other
-// edits are the calls in getDeclaredTypeOfTypeAlias, checkPrefixUnaryExpression,
-// getUnaryResultType and checkBinaryLikeExpression.
+// PTS: ParallelScript's numeric types (docs/FORK.md, D-048) and the type of a sibling
+// property read through `this` while an object literal's call is still resolving (H16).
+// This file is new; the other edits are the calls in getDeclaredTypeOfTypeAlias,
+// checkPrefixUnaryExpression, getUnaryResultType, checkBinaryLikeExpression and
+// checkPropertyAccessExpressionOrQualifiedName.
 
 import (
 	"slices"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/tspath"
 	"github.com/microsoft/typescript-go/pts/lib"
 	"github.com/microsoft/typescript-go/pts/numeric"
 )
@@ -358,4 +361,111 @@ func (c *Checker) ptsHeritageTypes(target *Type, mapper *TypeMapper, viaExtends 
 		all = append(all, c.ptsHeritageTypes(ancestor, inner, base.viaExtends, seen)...)
 	}
 	return all
+}
+
+// ptsSiblingPropertyType is the type of a property the object literal itself provides,
+// when `this.prop` is being checked while that literal's call is still resolving.
+// The resolving marker types `this` as any, and that any is then cached as the type of
+// whatever the getter returns (H16). The parameter's declared type is not used: an
+// optional property there types a value the literal does provide as including undefined.
+// nil leaves the access as any, which is the old behaviour.
+func (c *Checker) ptsSiblingPropertyType(thisExpr *ast.Node, name *ast.Node) *Type {
+	if c.ptsResolvingArgument || thisExpr == nil || thisExpr.Kind != ast.KindThisKeyword || name == nil || !ast.IsIdentifier(name) {
+		return nil
+	}
+	file := ast.GetSourceFileOfNode(thisExpr)
+	if file == nil || !tspath.FileExtensionIs(file.FileName(), tspath.ExtensionPts) {
+		return nil
+	}
+	container := ast.GetThisContainer(thisExpr, false /*includeArrowFunctions*/, false /*includeClassComputedPropertyName*/)
+	if container == nil || !ast.IsFunctionLike(container) {
+		return nil
+	}
+	literal := getContainingObjectLiteral(container)
+	if literal == nil || literal.Symbol() == nil || literal.Symbol().Members == nil {
+		return nil
+	}
+	if !c.ptsLiteralCallIsResolving(literal) {
+		return nil
+	}
+	member := literal.Symbol().Members[name.Text()]
+	if member == nil || member.ValueDeclaration == nil {
+		return nil
+	}
+	switch member.ValueDeclaration.Kind {
+	case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment:
+	default:
+		// An accessor or method may be the getter being resolved. Don't re-enter it.
+		return nil
+	}
+	c.ptsResolvingArgument = true
+	defer func() { c.ptsResolvingArgument = false }()
+	t := c.getTypeOfSymbol(member)
+	if t == nil || IsTypeAny(t) || c.isErrorType(t) {
+		return nil
+	}
+	return c.getWidenedType(t)
+}
+
+// ptsLiteralCallIsResolving reports whether literal is an argument of a single
+// non-generic call whose signature is still the resolving marker, and whose parameter
+// type is already known and is not any. The callee is an identifier whose type is
+// already cached; resolving a property access here would re-enter the check.
+func (c *Checker) ptsLiteralCallIsResolving(literal *ast.Node) bool {
+	node := literal
+	for node.Parent != nil && (ast.IsParenthesizedExpression(node.Parent) ||
+		node.Parent.Kind == ast.KindAsExpression || node.Parent.Kind == ast.KindTypeAssertionExpression ||
+		node.Parent.Kind == ast.KindSatisfiesExpression || node.Parent.Kind == ast.KindNonNullExpression) {
+		node = node.Parent
+	}
+	call := node.Parent
+	if call == nil || (call.Kind != ast.KindCallExpression && call.Kind != ast.KindNewExpression) {
+		return false
+	}
+	if c.signatureLinks.Get(call).resolvedSignature != c.resolvingSignature {
+		return false
+	}
+	expr := call.Expression()
+	if expr == nil {
+		return false
+	}
+	for ast.IsParenthesizedExpression(expr) {
+		expr = expr.Expression()
+	}
+	if !ast.IsIdentifier(expr) {
+		return false
+	}
+	symbol := c.getResolvedSymbol(expr)
+	if symbol == nil || symbol == c.unknownSymbol {
+		return false
+	}
+	cached := c.valueSymbolLinks.Get(symbol).resolvedType
+	if cached == nil || IsTypeAny(cached) {
+		return false
+	}
+	c.ptsResolvingArgument = true
+	defer func() { c.ptsResolvingArgument = false }()
+	kind := SignatureKindCall
+	if call.Kind == ast.KindNewExpression {
+		kind = SignatureKindConstruct
+	}
+	sigs := c.getSignaturesOfType(cached, kind)
+	if call.Kind == ast.KindNewExpression && len(sigs) == 0 {
+		sigs = c.getSignaturesOfType(cached, SignatureKindCall)
+	}
+	if len(sigs) != 1 || len(sigs[0].typeParameters) != 0 {
+		return false
+	}
+	index := -1
+	for i, arg := range call.Arguments() {
+		if arg == node || ast.SkipParentheses(arg) == literal {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return false
+	}
+	declared := c.tryGetTypeAtPosition(sigs[0], index)
+	return declared != nil && !IsTypeAny(declared)
 }

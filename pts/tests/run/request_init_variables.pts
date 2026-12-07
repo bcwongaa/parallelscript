@@ -131,6 +131,25 @@ const initGetters = {
 const reqVarGetters = new Request(url, initGetters);
 console.log(reqVarGetters.method, await reqVarGetters.text(), reqVarGetters.headers.get("x-get"), JSON.stringify(varReads));
 
+// A getter on the fresh literal reads another field through `this`. The copy calls it
+// with the literal as `this`, so the header is that field's value.
+const reqThis = new Request(url, {
+    method: "PUT",
+    get headers() { return { "x-from": this.method }; },
+});
+console.log(reqThis.method, reqThis.headers.get("x-from"));
+const reqThisFirst = new Request(url, {
+    get headers() { return { "x-from": this.method }; },
+    method: "PUT",
+});
+console.log(reqThisFirst.method, reqThisFirst.headers.get("x-from"));
+const initThis = {
+    method: "PUT",
+    get headers() { return { "x-from": this.method }; },
+};
+const reqInitThis = new Request(url, initThis);
+console.log(reqInitThis.method, reqInitThis.headers.get("x-from"));
+
 // no-diff: imports pts:http. Node's Request also sets content-type text/plain;charset=UTF-8 when the body is a string and no header was given; this Request leaves that to fetch, so the none-headers line is "null n". Node reads a fresh literal's getters as body, then headers, then method; the copy reads them in RequestInit's order (method, headers, body).
 // expect:
 // POST {"a":1} application/json
@@ -156,3 +175,6 @@ console.log(reqVarGetters.method, await reqVarGetters.text(), reqVarGetters.head
 // POST kept g "method headers body "
 // POST kept g "method "
 // POST from-var v "method "
+// PUT PUT
+// PUT PUT
+// PUT PUT

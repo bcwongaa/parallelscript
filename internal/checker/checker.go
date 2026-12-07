@@ -609,6 +609,7 @@ type Checker struct {
 	strictBuiltinIteratorReturn                 bool
 	noImplicitAny                               bool
 	noImplicitThis                              bool
+	ptsResolvingArgument                        bool // PTS: re-entry guard for ptsSiblingPropertyType (H16)
 	useUnknownInCatchVariables                  bool
 	exactOptionalPropertyTypes                  bool
 	canCollectSymbolAliasAccessibilityData      bool
@@ -11289,6 +11290,12 @@ func (c *Checker) checkPropertyAccessExpressionOrQualifiedName(node *ast.Node, l
 			}
 			if c.isErrorType(apparentType) {
 				return c.errorType
+			}
+			// PTS: `this` is any only because the call is still resolving. A sibling property
+			// the literal itself provides has a real type; caching any here makes a getter's
+			// return type any (H16).
+			if sibling := c.ptsSiblingPropertyType(left, right); sibling != nil {
+				return sibling
 			}
 			return apparentType
 		}
