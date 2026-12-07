@@ -1,0 +1,19 @@
+// A RequestInit variable whose field is not a subtype stays an error, and the
+// diagnostic names that field. The checker reports these before lowering (TS2345).
+// The long PTS1001 that named `body` for a different field, and any objectN name,
+// is not this rejection.
+import { Request } from "pts:http";
+
+const url = "http://example.com/notes";
+const badBody = { method: "POST", body: 1 };
+new Request(url, badBody);
+const badHeaders = { method: "POST", headers: { n: 1 } };
+new Request(url, badHeaders);
+const badMethod = { method: 1, body: "x" };
+new Request(url, badMethod);
+
+// error: Types of property 'body' are incompatible.
+// error: Type 'number' is not assignable to type 'string'.
+// error: Types of property 'headers' are incompatible.
+// error: Type 'number' is not assignable to type 'string'.
+// error: Types of property 'method' are incompatible.

@@ -485,6 +485,46 @@ func (l *lowerer) spreadIntoRecord(record ir.Expr, sourceNode *ast.Node) ir.Expr
 	return &ir.Bind{Local: built, Value: record, In: &ir.Bind{Local: object, Value: source, In: result}}
 }
 
+// copyStringFields copies the string fields of object (of type obj, a stringFieldObject)
+// into a new record of type mt. A field of type `string | undefined` is left out when it
+// is undefined, so a headers record's keys are the fields that were present. The record is
+// published once it is filled (D-226).
+func (l *lowerer) copyStringFields(object ir.Expr, obj ir.Type, mt *ir.MapType, node *ast.Node) ir.Expr {
+	fields, ok := stringFieldObject(obj)
+	if !ok {
+		l.notSupportedYet(node, fmt.Sprintf("copying a %s into a %s is", obj, mt))
+		return nil
+	}
+	source, record := l.newLocal("headers", obj), l.newLocal("record", mt)
+	var steps ir.Expr = &ir.LocalRef{Local: record}
+	for _, field := range fields {
+		read := propertyOf(&ir.LocalRef{Local: source}, field.Name)
+		if read == nil {
+			l.notSupportedYet(node, fmt.Sprintf("copying the property `%s` of a %s into a %s is", field.Name, obj, mt))
+			return nil
+		}
+		key := &ir.StringConst{Value: field.Name}
+		var step ir.Expr
+		if field.Type == ir.String {
+			step = &ir.MapCall{Op: ir.MapSet, Args: []ir.Expr{&ir.LocalRef{Local: record}, key, read}, Map: mt}
+		} else {
+			held := l.newLocal("header", field.Type)
+			step = &ir.Bind{
+				Local: held,
+				Value: read,
+				In: &ir.Conditional{
+					Cond: &ir.IsNullish{X: &ir.LocalRef{Local: held}, Only: ir.Undefined},
+					Then: &ir.LocalRef{Local: record},
+					Else: &ir.MapCall{Op: ir.MapSet, Args: []ir.Expr{&ir.LocalRef{Local: record}, key, fromUnion(&ir.LocalRef{Local: held}, ir.String)}, Map: mt},
+				},
+			}
+		}
+		steps = &ir.Sequence{X: steps, Y: step}
+	}
+	filled := &ir.Bind{Local: record, Value: &ir.NewMap{Map: mt}, In: steps}
+	return &ir.Published{X: &ir.Bind{Local: source, Value: object, In: filled}}
+}
+
 // isObjectStatic reports whether a callee is the static method name of the global Object.
 func (l *lowerer) isObjectStatic(callee *ast.Node, names ...string) bool {
 	return l.isGlobalMember(callee, "Object", names...)

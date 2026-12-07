@@ -281,6 +281,9 @@ func (l *lowerer) toUnion(value ir.Expr, u *ir.Union, node *ast.Node) ir.Expr {
 		if isResultUnion(u) && !slices.ContainsFunc(from.Members, func(m ir.Type) bool { return !isObjectOfProgram(m) }) {
 			return asResult(value, u) // `IteratorResult<T, undefined>` where an `IteratorResult<T>` goes
 		}
+		if adapted, ok := l.headersInitValue(value, u, node); ok {
+			return adapted // an object of strings, or undefined or one, copied into HeadersInit's record (H16)
+		}
 	default:
 		if u.Has(from) {
 			return &ir.ToUnion{X: value, To: u}
@@ -298,6 +301,9 @@ func (l *lowerer) toUnion(value ir.Expr, u *ir.Union, node *ast.Node) ir.Expr {
 		}
 		if isResultUnion(u) && isObjectOfProgram(from) {
 			return asResult(value, u)
+		}
+		if adapted, ok := l.headersInitValue(value, u, node); ok {
+			return adapted // an object of strings copied into HeadersInit's record, not into its Headers (H16)
 		}
 		if member := l.memberFor(from, u); member != nil {
 			if leavesOut(from, member, u) && l.prepareCheckedUnion(u, node) {

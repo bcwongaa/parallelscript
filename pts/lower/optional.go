@@ -435,6 +435,20 @@ func objectTypeString(t ir.Type) string {
 	return t.String()
 }
 
+// typeForDiagnostic writes t the way objectTypeString does, and a union as its members
+// written that way, so a shape nested in a union is its fields and not its objectN name.
+func typeForDiagnostic(t ir.Type) string {
+	u, ok := t.(*ir.Union)
+	if !ok {
+		return objectTypeString(t)
+	}
+	parts := make([]string, len(u.Members))
+	for i, member := range u.Members {
+		parts[i] = typeForDiagnostic(member)
+	}
+	return strings.Join(parts, " | ")
+}
+
 // interfaceCasts lists, for each interface, the types of the values the program converts
 // to it, and the code that converts each (funcUses).
 func (l *lowerer) interfaceCasts(funcs []*ir.Func) (map[*ir.Interface][]ir.Type, map[interfaceSource][]use) {

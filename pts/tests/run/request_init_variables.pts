@@ -1,0 +1,130 @@
+// A variable whose fields are subtypes of RequestInit's is a RequestInit (H16).
+// The variable itself is passed: not a fresh literal, and not a spread.
+import { Headers, Request, type HeadersInit, type RequestInit } from "pts:http";
+
+const url = "http://example.com/notes";
+
+const body: string | undefined = "{\"a\":1}";
+const init = {
+    method: "POST",
+    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    body,
+};
+const req = new Request(url, init);
+console.log(req.method, await req.text(), req.headers.get("content-type"));
+
+const absent: string | undefined = undefined;
+const initAbsent = {
+    method: "POST",
+    headers: absent === undefined ? undefined : { "content-type": "application/json" },
+    body: absent,
+};
+const reqAbsent = new Request(url, initAbsent);
+console.log(reqAbsent.method, JSON.stringify(await reqAbsent.text()), reqAbsent.headers.get("content-type"));
+
+const orNull: string | null = "{\"b\":2}";
+const initNullish = { method: "PUT", body: orNull };
+const reqNullish = new Request(url, initNullish);
+console.log(reqNullish.method, await reqNullish.text());
+
+const asNull: string | null = null;
+const initNull = { method: "PUT", body: asNull };
+const reqNull = new Request(url, initNull);
+console.log(reqNull.method, JSON.stringify(await reqNull.text()));
+
+const initGet = { method: "GET" };
+const reqGet = new Request(url, initGet);
+console.log(reqGet.method, JSON.stringify(await reqGet.text()), reqGet.redirect);
+
+const headerObject = { "content-type": "application/json" };
+const initHeaders = { method: "POST", headers: headerObject, body: "{}" };
+const reqHeaders = new Request(url, initHeaders);
+console.log(reqHeaders.headers.get("content-type"), await reqHeaders.text());
+
+const reqInline = new Request(url, { method: "POST", headers: headerObject, body: "{}" });
+console.log(reqInline.headers.get("content-type"), await reqInline.text());
+
+const asHeaders: HeadersInit = headerObject;
+const reqVia = new Request(url, { method: "POST", headers: asHeaders, body: "z" });
+console.log(reqVia.headers.get("content-type"), await reqVia.text());
+
+const optionalHeader: { "content-type"?: string } = { "content-type": "application/json" };
+const initOptional = { method: "POST", headers: optionalHeader, body: "o" };
+const reqOptional = new Request(url, initOptional);
+console.log(reqOptional.headers.get("content-type"), await reqOptional.text());
+
+const maybeHeaders: { "content-type": string } | undefined = { "content-type": "application/json" };
+const initMaybe = { method: "POST", headers: maybeHeaders, body: "m" };
+const reqMaybe = new Request(url, initMaybe);
+console.log(reqMaybe.headers.get("content-type"), await reqMaybe.text());
+
+const noHeaders: { "content-type": string } | undefined = undefined;
+const initNone = { method: "POST", headers: noHeaders, body: "n" };
+const reqNone = new Request(url, initNone);
+console.log(reqNone.headers.get("content-type"), await reqNone.text());
+
+const annotated: { method: string; headers?: { "content-type": string }; body?: string } = {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+};
+const reqAnnotated = new Request(url, annotated);
+console.log(reqAnnotated.method, reqAnnotated.headers.get("content-type"), await reqAnnotated.text());
+
+const headerClass = new Headers({ "content-type": "text/plain" });
+const initClass = { method: "POST", headers: headerClass, body: "hi" };
+const reqClass = new Request(url, initClass);
+console.log(reqClass.method, reqClass.headers.get("content-type"), await reqClass.text());
+
+const headerRecord: Record<string, string> = { "x-note": "yes" };
+const initRecord = { method: "POST", headers: headerRecord };
+const reqRecord = new Request(url, initRecord);
+console.log(reqRecord.headers.get("x-note"), JSON.stringify(await reqRecord.text()));
+
+const headerPairs: [string, string][] = [["accept", "*/*"]];
+const initPairs = { method: "GET", headers: headerPairs };
+const reqPairs = new Request(url, initPairs);
+console.log(reqPairs.headers.get("accept"));
+
+const initRedirect = { method: "GET" as const, redirect: "manual" as const };
+const reqRedirect = new Request(url, initRedirect);
+console.log(reqRedirect.redirect, reqRedirect.method);
+
+const controller = new AbortController();
+const initSignal = { method: "GET", signal: controller.signal };
+const reqSignal = new Request(url, initSignal);
+console.log(reqSignal.signal.aborted);
+controller.abort();
+console.log(reqSignal.signal.aborted);
+
+const extra = { method: "POST", body: "x", note: "kept" };
+const reqExtra = new Request(url, extra);
+console.log(await reqExtra.text(), extra.note, reqExtra.headers.get("note"));
+
+const source = { method: "post", headers: { "content-type": "application/json" }, body: "{\"a\":1}" };
+const typed: RequestInit = source;
+const reqTyped = new Request(url, typed);
+console.log(reqTyped.method, reqTyped.headers.get("content-type"), await reqTyped.text());
+
+// no-diff: imports pts:http. Node's Request also sets content-type text/plain;charset=UTF-8 when the body is a string and no header was given; this Request leaves that to fetch, so the none-headers line is "null n".
+// expect:
+// POST {"a":1} application/json
+// POST "" null
+// PUT {"b":2}
+// PUT ""
+// GET "" follow
+// application/json {}
+// application/json {}
+// application/json z
+// application/json o
+// application/json m
+// null n
+// POST application/json {}
+// POST text/plain hi
+// yes ""
+// */*
+// manual GET
+// false
+// true
+// x kept null
+// POST application/json {"a":1}
