@@ -106,7 +106,32 @@ const typed: RequestInit = source;
 const reqTyped = new Request(url, typed);
 console.log(reqTyped.method, reqTyped.headers.get("content-type"), await reqTyped.text());
 
-// no-diff: imports pts:http. Node's Request also sets content-type text/plain;charset=UTF-8 when the body is a string and no header was given; this Request leaves that to fetch, so the none-headers line is "null n".
+let getterReads = "";
+const reqGetters = new Request(url, {
+    get method() { getterReads += "method "; return "POST"; },
+    get body() { getterReads += "body "; return "kept"; },
+    get headers() { getterReads += "headers "; return { "x-get": "g" }; },
+});
+console.log(reqGetters.method, await reqGetters.text(), reqGetters.headers.get("x-get"), JSON.stringify(getterReads));
+
+let mixedReads = "";
+const reqMixed = new Request(url, {
+    get method() { mixedReads += "method "; return "POST"; },
+    body: "kept",
+    headers: { "x-get": "g" },
+});
+console.log(reqMixed.method, await reqMixed.text(), reqMixed.headers.get("x-get"), JSON.stringify(mixedReads));
+
+let varReads = "";
+const initGetters = {
+    get method() { varReads += "method "; return "POST"; },
+    body: "from-var",
+    headers: { "x-get": "v" },
+};
+const reqVarGetters = new Request(url, initGetters);
+console.log(reqVarGetters.method, await reqVarGetters.text(), reqVarGetters.headers.get("x-get"), JSON.stringify(varReads));
+
+// no-diff: imports pts:http. Node's Request also sets content-type text/plain;charset=UTF-8 when the body is a string and no header was given; this Request leaves that to fetch, so the none-headers line is "null n". Node reads a fresh literal's getters as body, then headers, then method; the copy reads them in RequestInit's order (method, headers, body).
 // expect:
 // POST {"a":1} application/json
 // POST "" null
@@ -128,3 +153,6 @@ console.log(reqTyped.method, reqTyped.headers.get("content-type"), await reqType
 // true
 // x kept null
 // POST application/json {"a":1}
+// POST kept g "method headers body "
+// POST kept g "method "
+// POST from-var v "method "

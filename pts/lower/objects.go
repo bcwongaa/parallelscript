@@ -357,7 +357,8 @@ func (l *lowerer) objectLiteral(node *ast.Node) ir.Expr {
 		l.madeLiterals[node] = mt
 		return l.recordLiteral(node, mt)
 	}
-	shape := l.literalShape(l.literalType(node), node)
+	literal := l.literalType(node)
+	shape := l.literalShape(literal, node)
 	if shape == nil {
 		return nil
 	}
@@ -366,13 +367,14 @@ func (l *lowerer) objectLiteral(node *ast.Node) ir.Expr {
 	if slices.ContainsFunc(properties, isSpreadAssignment) {
 		return l.spreadObjectLiteral(properties, shape, node)
 	}
+	accessors := len(l.literalAccessors(literal)) > 0
 	fields := make([]*ir.Field, len(properties))
 	values := make([]ir.Expr, len(properties))
 	for i, property := range properties {
 		var value ir.Expr
 		switch property.Kind {
 		case ast.KindPropertyAssignment:
-			value = l.expression(property.Initializer())
+			value = l.propertyInitializer(property, shape, accessors)
 		case ast.KindShorthandPropertyAssignment:
 			value = l.shorthandValue(property)
 		case ast.KindMethodDeclaration:
@@ -412,7 +414,7 @@ func (l *lowerer) objectLiteral(node *ast.Node) ir.Expr {
 			return nil
 		}
 	}
-	fields, values = l.withLeftOut(l.literalType(node), shape, fields, values)
+	fields, values = l.withLeftOut(literal, shape, fields, values)
 	return &ir.NewObject{Shape: shape, Order: shape.Order(fields), Values: values}
 }
 
@@ -427,6 +429,57 @@ func (l *lowerer) literalShape(t *checker.Type, node *ast.Node) *ir.Class {
 }
 
 func isSpreadAssignment(node *ast.Node) bool { return node.Kind == ast.KindSpreadAssignment }
+
+// propertyInitializer lowers a property assignment's value. An accessor literal keeps
+// its own shape (D-045), so a nested literal there is that property's own object, not
+// the contextual record a HeadersInit would make of it. The copy into RequestInit
+// turns the object into a record (H16).
+func (l *lowerer) propertyInitializer(property *ast.Node, shape *ir.Class, accessors bool) ir.Expr {
+	init := property.Initializer()
+	if !accessors || l.recordContext(init) == nil {
+		return l.expression(init)
+	}
+	field := l.writtenField(shape, property)
+	if field == nil || isRecordType(field.Type) {
+		return l.expression(init)
+	}
+	saved := l.literalAsWritten
+	l.literalAsWritten = true
+	defer func() { l.literalAsWritten = saved }()
+	return l.expression(init)
+}
+
+// writtenField is the data field a property assignment writes, or nil when its name
+// is computed and not a constant.
+func (l *lowerer) writtenField(shape *ir.Class, property *ast.Node) *ir.Field {
+	var name string
+	switch {
+	case isIteratorName(property.Name()):
+		name = memberName(property)
+	case property.Name().Kind == ast.KindComputedPropertyName:
+		constant, ok := l.constantName(property.Name())
+		if !ok {
+			return nil
+		}
+		name = constant
+	default:
+		symbol := l.checker.GetSymbolAtLocation(property.Name())
+		if symbol == nil {
+			return nil
+		}
+		name = symbol.Name
+	}
+	if name == "" {
+		return nil
+	}
+	return shape.Field(name)
+}
+
+// isRecordType reports whether t is a record: a hash-map object, not a shape.
+func isRecordType(t ir.Type) bool {
+	record, ok := t.(*ir.MapType)
+	return ok && record.Record
+}
 
 // propertyValue is value, written by the property assignment or method declaration
 // property of an object literal, converted to the field it goes in.
@@ -669,6 +722,9 @@ func (l *lowerer) spreadObject(parts []spreadProperty, shape *ir.Class, node *as
 // its contextual type, its context's one hash-map member (recordMemberOfContext) or its own
 // type, the first that is one; nil if none is.
 func (l *lowerer) recordContext(node *ast.Node) *checker.Type {
+	if l.literalAsWritten {
+		return nil // the shape's field holds this object, not the contextual record (H16)
+	}
 	for _, t := range []*checker.Type{l.literalContext(node), l.recordMemberOfContext(node), l.typeAt(node)} {
 		if t != nil && (l.hasOnlyNumericKeys(t) || l.hasIndexSignatures(t)) {
 			return t
@@ -688,8 +744,8 @@ func (l *lowerer) literalType(node *ast.Node) *checker.Type {
 	if contextual == nil {
 		contextual = l.impliedType(node)
 	}
-	if contextual == nil || len(l.literalAccessors(own)) > 0 {
-		return own // a literal's accessors make objects of a shape of their own (D-045)
+	if l.literalAsWritten || contextual == nil || len(l.literalAccessors(own)) > 0 {
+		return own // a literal's accessors make objects of a shape of their own (D-045); a property of one is its own type too (H16)
 	}
 	if contextual.Flags()&checker.TypeFlagsUnion == 0 {
 		if l.fitsLiteral(own, contextual) {
@@ -1012,10 +1068,11 @@ func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.E
 // RequestInit's (H16). A variable keeps its own field types (`body: string` where
 // `body?: string | null` is expected, a headers object where HeadersInit is), so the
 // exact interface cast does not apply; the copy holds each field as RequestInit does,
-// and drops fields RequestInit does not declare. ok is false when iface is not
-// RequestInit or value is not such an object, so the caller reports the ordinary
-// cast. A field that does not convert is reported here, naming that field, and the
-// result is nil.
+// and drops fields RequestInit does not declare. A fresh literal's getter is called,
+// not left out: the shape holds the getter's closure, not a value (D-045). ok is
+// false when iface is not RequestInit or value is not such an object, so the caller
+// reports the ordinary cast. A field that does not convert is reported here, naming
+// that field, and the result is nil.
 func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast.Node) (ir.Expr, bool) {
 	if !isRequestInit(iface) {
 		return nil, false
@@ -1039,6 +1096,9 @@ func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast
 	for i, field := range fields {
 		read := propertyOf(ref, field.Name)
 		if read == nil {
+			read = shapeGetter(ref, field.Name) // a fresh literal holds the getter's closure, not a value (D-045)
+		}
+		if read == nil {
 			values[i] = &ir.Absent{T: field.Type}
 			continue
 		}
@@ -1054,6 +1114,21 @@ func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast
 	}
 	object := &ir.NewObject{Shape: iface.Copy, Order: iface.CopyOrder, Values: values}
 	return &ir.Bind{Local: local, Value: value, In: &ir.ClassCast{X: object, To: iface}}, true
+}
+
+// shapeGetter calls the getter name of a shape. The shape stores that getter's
+// closure, not the property's value (D-045), so a copy that only reads fields would
+// leave the property out. nil if source is not a shape or has no such getter.
+func shapeGetter(source ir.Expr, name string) ir.Expr {
+	class, ok := source.Type().(*ir.Class)
+	if !ok || !class.Shape {
+		return nil
+	}
+	getter := class.AccessorField(name, ir.Getter)
+	if getter == nil {
+		return nil
+	}
+	return &ir.CallValue{Callee: &ir.FieldRef{X: source, Field: getter}, Args: []ir.Expr{source}}
 }
 
 // isRequestInit reports whether iface is the Fetch RequestInit: the five optional

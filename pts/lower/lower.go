@@ -384,6 +384,7 @@ type lowerer struct {
 	funcNodes            map[*ir.Func]*ast.Node             // the declaration, function expression or source file of each function
 	helpers              map[helperKey]*ir.Func             // the helpers of the array methods that take callbacks; nil if one failed
 	copyShapesOptional   bool                               // prepareDynamicTarget leaves an object type it can't make a copy shape for without one (prepareCheckedUnion)
+	literalAsWritten     bool                               // an accessor literal's property is lowered as its own type, not as a contextual record (H16)
 	mapTypes             []*ir.MapType                      // the map and set types met
 	unions               []*ir.Union                        // the union types met
 	chainObjects         map[*ast.Node]chainObject          // the objects of the `?.` links whose chains are being lowered
