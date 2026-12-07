@@ -486,9 +486,10 @@ func (l *lowerer) spreadIntoRecord(record ir.Expr, sourceNode *ast.Node) ir.Expr
 }
 
 // copyStringFields copies the string fields of object (of type obj, a stringFieldObject)
-// into a new record of type mt. A field of type `string | undefined` is left out when it
-// is undefined, so a headers record's keys are the fields that were present. The record is
-// published once it is filled (D-226).
+// into a new record of type mt. A field of type `string | undefined` is left out when the
+// object leaves it out, and stored as the header value "undefined" when the property was
+// set to undefined, which is what Headers does. The record is published once it is filled
+// (D-226).
 func (l *lowerer) copyStringFields(object ir.Expr, obj ir.Type, mt *ir.MapType, node *ast.Node) ir.Expr {
 	fields, ok := stringFieldObject(obj)
 	if !ok {
@@ -503,26 +504,34 @@ func (l *lowerer) copyStringFields(object ir.Expr, obj ir.Type, mt *ir.MapType, 
 			l.notSupportedYet(node, fmt.Sprintf("copying the property `%s` of a %s into a %s is", field.Name, obj, mt))
 			return nil
 		}
-		key := &ir.StringConst{Value: field.Name}
-		var step ir.Expr
-		if field.Type == ir.String {
-			step = &ir.MapCall{Op: ir.MapSet, Args: []ir.Expr{&ir.LocalRef{Local: record}, key, read}, Map: mt}
-		} else {
-			held := l.newLocal("header", field.Type)
-			step = &ir.Bind{
-				Local: held,
-				Value: read,
-				In: &ir.Conditional{
-					Cond: &ir.IsNullish{X: &ir.LocalRef{Local: held}, Only: ir.Undefined},
-					Then: &ir.LocalRef{Local: record},
-					Else: &ir.MapCall{Op: ir.MapSet, Args: []ir.Expr{&ir.LocalRef{Local: record}, key, fromUnion(&ir.LocalRef{Local: held}, ir.String)}, Map: mt},
-				},
-			}
-		}
-		steps = &ir.Sequence{X: steps, Y: step}
+		steps = &ir.Sequence{X: steps, Y: l.headerValueStep(record, mt, field.Name, read)}
 	}
 	filled := &ir.Bind{Local: record, Value: &ir.NewMap{Map: mt}, In: steps}
 	return &ir.Published{X: &ir.Bind{Local: source, Value: object, In: filled}}
+}
+
+// headerValueStep sets key of record to the header read gives. A string is itself. A
+// `string | undefined` field the object left out (the absent value) sets nothing; one it
+// set to undefined sets the header value "undefined".
+func (l *lowerer) headerValueStep(record *ir.Local, mt *ir.MapType, key string, read ir.Expr) ir.Expr {
+	rec := &ir.LocalRef{Local: record}
+	keyExpr := &ir.StringConst{Value: key}
+	if read.Type() == ir.String {
+		return &ir.MapCall{Op: ir.MapSet, Args: []ir.Expr{rec, keyExpr, read}, Map: mt}
+	}
+	if ref, ok := read.(*ir.FieldRef); ok && ref.Field.Optional {
+		ref.Raw = true // absent stays absent, distinct from an explicit undefined
+	}
+	held := l.newLocal("header", read.Type())
+	href := &ir.LocalRef{Local: held}
+	asString := &ir.MapCall{Op: ir.MapSet, Args: []ir.Expr{rec, keyExpr, fromUnion(href, ir.String)}, Map: mt}
+	asUndefined := &ir.MapCall{Op: ir.MapSet, Args: []ir.Expr{rec, keyExpr, &ir.StringConst{Value: "undefined"}}, Map: mt}
+	present := &ir.Conditional{Cond: &ir.IsNullish{X: href, Only: ir.Undefined}, Then: asUndefined, Else: asString}
+	var body ir.Expr = present
+	if ref, ok := read.(*ir.FieldRef); ok && ref.Raw && ref.Field.Optional {
+		body = &ir.Conditional{Cond: &ir.IsAbsent{X: href}, Then: rec, Else: present}
+	}
+	return &ir.Bind{Local: held, Value: read, In: body}
 }
 
 // isObjectStatic reports whether a callee is the static method name of the global Object.

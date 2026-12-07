@@ -395,8 +395,13 @@ func (c *Checker) ptsSiblingPropertyType(thisExpr *ast.Node, name *ast.Node) (*a
 	}
 	switch member.ValueDeclaration.Kind {
 	case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment:
+	case ast.KindGetAccessor:
+		// Another getter on this literal. container is the getter being resolved;
+		// typing that one again would re-enter this access.
+		if member.ValueDeclaration == container {
+			return nil, nil
+		}
 	default:
-		// An accessor or method may be the getter being resolved. Don't re-enter it.
 		return nil, nil
 	}
 	c.ptsResolvingArgument = true
@@ -405,7 +410,20 @@ func (c *Checker) ptsSiblingPropertyType(thisExpr *ast.Node, name *ast.Node) (*a
 	if t == nil || IsTypeAny(t) || c.isErrorType(t) {
 		return nil, nil
 	}
-	return member, c.getWidenedType(t)
+	// The call is still resolving, so this property's initializer had no contextual type
+	// and its symbol type was widened (`"PUT" | "GET"` became string). The initializer's
+	// own type is the one the literal writes. A regular literal stays a literal: widening
+	// it to string rejects a getter the parameter types as that union (H16).
+	if member.ValueDeclaration.Kind == ast.KindPropertyAssignment {
+		if init := member.ValueDeclaration.Initializer(); init != nil {
+			if fresh := c.checkExpressionCached(init); fresh != nil && !IsTypeAny(fresh) && !c.isErrorType(fresh) {
+				if regular := c.getRegularTypeOfLiteralType(fresh); regular != nil && !IsTypeAny(regular) && !c.isErrorType(regular) {
+					t = regular
+				}
+			}
+		}
+	}
+	return member, t
 }
 
 // ptsLiteralCallIsResolving reports whether literal is an argument of a single

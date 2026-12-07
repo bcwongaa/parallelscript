@@ -178,7 +178,7 @@ console.log(takesNarrow({
     },
 }));
 
-// no-diff: imports pts:http. Node's Request also sets content-type text/plain;charset=UTF-8 when the body is a string and no header was given; this Request leaves that to fetch, so the none-headers line is "null n". Node reads a fresh literal's getters as body, then headers, then method; the copy reads them in RequestInit's order (method, headers, body).
+// no-diff: imports pts:http. Node's Request also sets content-type text/plain;charset=UTF-8 when the body is a string and no header was given; this Request leaves that to fetch, so the none-headers line is "null n".
 // expect:
 // POST {"a":1} application/json
 // POST "" null
@@ -200,7 +200,7 @@ console.log(takesNarrow({
 // true
 // x kept null
 // POST application/json {"a":1}
-// POST kept g "method headers body "
+// POST kept g "body headers method "
 // POST kept g "method "
 // POST from-var v "method "
 // PUT PUT

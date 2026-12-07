@@ -1,0 +1,107 @@
+// RequestInit's copy matches Node's Request where a variable, a class, or a fresh
+// literal's getters are not already RequestInit's own types (H16).
+import { Request } from "pts:http";
+
+const url = "http://example.com/notes";
+
+let n = 0;
+const reads: string[] = [];
+const reqInter = new Request(url, {
+    get method() { n += 1; reads.push("method" + n); return "POST"; },
+    get body() { n += 1; reads.push("body" + n); return "b" + n; },
+    get headers() { n += 1; reads.push("headers" + n); return { "x-n": String(n) }; },
+    get redirect() { n += 1; reads.push("redirect" + n); return "manual" as "manual"; },
+    get signal() { n += 1; reads.push("signal" + n); return null; },
+});
+console.log("interdep", reqInter.method, JSON.stringify(await reqInter.text()), reqInter.headers.get("x-n"), reqInter.redirect, reqInter.signal.aborted, reads.join(" "));
+
+let nVar = 0;
+const readsVar: string[] = [];
+const initVar = {
+    get method() { nVar += 1; readsVar.push("method" + nVar); return "POST"; },
+    get body() { nVar += 1; readsVar.push("body" + nVar); return "b" + nVar; },
+    get headers() { nVar += 1; readsVar.push("headers" + nVar); return { "x-n": String(nVar) }; },
+};
+const reqVar = new Request(url, initVar);
+console.log("var-interdep", reqVar.method, JSON.stringify(await reqVar.text()), reqVar.headers.get("x-n"), readsVar.join(" "));
+
+const order: string[] = [];
+const reqOrder = new Request(url, {
+    get body() { order.push("body"); return "B"; },
+    get headers() { order.push("headers"); return { "x-a": "1" }; },
+    get method() { order.push("method"); return "POST"; },
+    get redirect() { order.push("redirect"); return "error" as "error"; },
+    get signal() { order.push("signal"); return null; },
+});
+console.log("order-pure", reqOrder.method, await reqOrder.text(), reqOrder.headers.get("x-a"), reqOrder.redirect, reqOrder.signal.aborted, order.join(" "));
+
+const undefH: { a: string; b?: string } = { a: "1", b: undefined };
+const reqUndef = new Request(url, { headers: undefH });
+console.log("undef-header", reqUndef.headers.get("a"), reqUndef.headers.get("b"), [...reqUndef.headers.keys()].join(","));
+
+const absentH: { a: string; b?: string } = { a: "1" };
+const reqAbsent = new Request(url, { headers: absentH });
+console.log("absent-opt", reqAbsent.headers.get("a"), reqAbsent.headers.get("b"), [...reqAbsent.headers.keys()].join(","));
+
+class Opts { method = "POST"; body = "hello"; note = "kept"; }
+const opts = new Opts();
+const reqOpts = new Request(url, opts);
+console.log("class-opts", reqOpts.method, await reqOpts.text(), reqOpts.headers.get("note"), opts.note);
+
+class Base { method = "PUT"; }
+class Child extends Base { body = "child"; extra = "kept"; }
+const child = new Child();
+const reqChild = new Request(url, child);
+console.log("subclass", reqChild.method, await reqChild.text(), child.extra);
+
+class GetterOpts {
+    get method() { return "POST"; }
+    body = "g";
+}
+const reqGetter = new Request(url, new GetterOpts());
+console.log("class-getter", reqGetter.method, await reqGetter.text());
+
+function pick(flag: boolean): { a: string } | { b: string } {
+    if (flag) {
+        return { a: "1" };
+    }
+    return { b: "2" };
+}
+const u1 = pick(true);
+const u2 = pick(false);
+const reqU1 = new Request(url, { headers: u1, method: "POST" });
+const reqU2 = new Request(url, { headers: u2, method: "POST" });
+console.log("union", reqU1.method, reqU1.headers.get("a"), reqU1.headers.get("b"), reqU2.headers.get("a"), reqU2.headers.get("b"));
+const initU = { method: "PUT", headers: pick(false) };
+const reqU3 = new Request(url, initU);
+console.log("union-var", reqU3.method, reqU3.headers.get("a"), reqU3.headers.get("b"));
+
+let two = 0;
+const reqTwo = new Request(url, {
+    get method() { two += 1; return "PUT"; },
+    get headers() { two += 1; return { "x-from": this.method }; },
+});
+console.log("two-gets", two, reqTwo.method, reqTwo.headers.get("x-from"));
+
+const cond = true;
+function takes(o: { method: "PUT" | "GET"; get headers(): "PUT" | "GET" }): "PUT" | "GET" {
+    return o.headers;
+}
+console.log("literal", takes({
+    method: cond ? "PUT" : "GET",
+    get headers() { return this.method; },
+}));
+
+// expect:
+// interdep POST "b1" 2 manual false body1 headers2 method3 redirect4 signal5
+// var-interdep POST "b1" 2 body1 headers2 method3
+// order-pure POST B 1 error false body headers method redirect signal
+// undef-header 1 undefined a,b
+// absent-opt 1 null a
+// class-opts POST hello null kept
+// subclass PUT child kept
+// class-getter POST g
+// union POST 1 null null 2
+// union-var PUT null 2
+// two-gets 3 PUT PUT
+// literal PUT

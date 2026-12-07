@@ -62,6 +62,7 @@ func (l *lowerer) shape(t *checker.Type, node *ast.Node) *ir.Class {
 	key := membersKey(fields, methods) + l.accessorsKey(t)
 	if existing, ok := l.shapesByKey[key]; ok && !l.recursiveTypes[shape] {
 		l.shapesByType[t] = existing
+		l.rememberShape(t, existing)
 		return existing
 	}
 	shape.Name = "object" + strconv.Itoa(len(l.shapeList)+1)
@@ -78,7 +79,16 @@ func (l *lowerer) shape(t *checker.Type, node *ast.Node) *ir.Class {
 		l.shapesByKey[key] = shape
 	}
 	l.shapeList = append(l.shapeList, shape)
+	l.rememberShape(t, shape)
 	return shape
+}
+
+// rememberShape records the object type a shape was first made from. A later type with
+// the same fields shares the shape; the first type is the one whose getters the shape holds.
+func (l *lowerer) rememberShape(t *checker.Type, shape *ir.Class) {
+	if shape != nil && l.shapeSource[shape] == nil {
+		l.shapeSource[shape] = t
+	}
 }
 
 // accessorFields replaces the field of each accessor property that an object literal of
@@ -987,7 +997,13 @@ func (l *lowerer) shapeProperty(node *ast.Node) (ir.Expr, *ir.Field) {
 		if t.Shape {
 			// An accessor property of the object's own shape (`this.p` in its literal's methods)
 			// is read and written as through an interface, whose sites call getters and setters.
-			iface := l.interfaceOf(l.typeAt(node.Expression()), node)
+			// `this` in a literal passed where a RequestInit is expected is that contextual
+			// type, whose optional field is not the getter. The shape's own type is (H16).
+			own := l.typeAt(node.Expression())
+			if source := l.shapeSource[t]; source != nil && (t.AccessorField(name, ir.Getter) != nil || t.AccessorField(name, ir.Setter) != nil) {
+				own = source
+			}
+			iface := l.interfaceOf(own, node)
 			if iface == nil || iface.Field(name) == nil {
 				return nil, nil
 			}
@@ -1064,15 +1080,18 @@ func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.E
 }
 
 // adaptRequestInit copies value into an object of iface's copy shape when iface is
-// RequestInit and value is a shape or an object type whose present fields convert to
-// RequestInit's (H16). A variable keeps its own field types (`body: string` where
-// `body?: string | null` is expected, a headers object where HeadersInit is), so the
-// exact interface cast does not apply; the copy holds each field as RequestInit does,
-// and drops fields RequestInit does not declare. A fresh literal's getter is called,
-// not left out: the shape holds the getter's closure, not a value (D-045). ok is
-// false when iface is not RequestInit or value is not such an object, so the caller
-// reports the ordinary cast. A field that does not convert is reported here, naming
-// that field, and the result is nil.
+// RequestInit and value is a shape, a class instance or an object type whose present
+// fields convert to RequestInit's (H16). A variable keeps its own field types (`body:
+// string` where `body?: string | null` is expected, a headers object where HeadersInit
+// is), so the exact interface cast does not apply; the copy holds each field as
+// RequestInit does, and drops fields RequestInit does not declare. A fresh literal's
+// getter is called, not left out: the shape holds the getter's closure, not a value
+// (D-045). The reads run in the order Node's Request reads them (body, headers, method,
+// redirect, signal), into locals, and the shape is then built from those: its own slot
+// order is the declaration order, and a getter that counts reads would otherwise store
+// a different body. ok is false when iface is not RequestInit or value is not such an
+// object, so the caller reports the ordinary cast. A field that does not convert is
+// reported here, naming that field, and the result is nil.
 func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast.Node) (ir.Expr, bool) {
 	if !isRequestInit(iface) {
 		return nil, false
@@ -1080,7 +1099,7 @@ func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast
 	switch from := value.Type().(type) {
 	case *ir.Interface:
 	case *ir.Class:
-		if !from.Shape {
+		if from.Tuple {
 			return nil, false
 		}
 	default:
@@ -1093,13 +1112,23 @@ func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast
 	ref := &ir.LocalRef{Local: local}
 	fields := iface.Copy.Orders[iface.CopyOrder]
 	values := make([]ir.Expr, len(fields))
-	for i, field := range fields {
+	type readValue struct {
+		index int
+		value ir.Expr
+	}
+	var reads []readValue
+	for _, index := range requestInitReadOrder(fields) {
+		field := fields[index]
 		read := propertyOf(ref, field.Name)
 		if read == nil {
 			read = shapeGetter(ref, field.Name) // a fresh literal holds the getter's closure, not a value (D-045)
 		}
 		if read == nil {
-			values[i] = &ir.Absent{T: field.Type}
+			if requestMemberUnusable(value.Type(), field.Name) {
+				l.report(diagnostic.At(node, diagnostic.NotSupportedYet, "RequestInit's `%s` does not accept a method", field.Name))
+				return nil, true
+			}
+			values[index] = &ir.Absent{T: field.Type}
 			continue
 		}
 		if !l.requestFieldFits(read.Type(), field.Type) {
@@ -1110,10 +1139,55 @@ func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast
 		if converted == nil {
 			return nil, true
 		}
-		values[i] = converted
+		reads = append(reads, readValue{index, converted})
 	}
 	object := &ir.NewObject{Shape: iface.Copy, Order: iface.CopyOrder, Values: values}
-	return &ir.Bind{Local: local, Value: value, In: &ir.ClassCast{X: object, To: iface}}, true
+	var body ir.Expr = &ir.ClassCast{X: object, To: iface}
+	for i := len(reads) - 1; i >= 0; i-- {
+		slot := l.newLocal(fields[reads[i].index].Name, fields[reads[i].index].Type)
+		values[reads[i].index] = &ir.LocalRef{Local: slot}
+		body = &ir.Bind{Local: slot, Value: reads[i].value, In: body}
+	}
+	return &ir.Bind{Local: local, Value: value, In: body}, true
+}
+
+// requestInitReadOrder is fields' indexes in the order Node's Request constructor reads
+// them, then any other field in its own order.
+func requestInitReadOrder(fields []*ir.Field) []int {
+	byName := make(map[string]int, len(fields))
+	for i, field := range fields {
+		byName[field.Name] = i
+	}
+	order := make([]int, 0, len(fields))
+	seen := make([]bool, len(fields))
+	for _, name := range []string{"body", "headers", "method", "redirect", "signal"} {
+		if i, ok := byName[name]; ok {
+			order = append(order, i)
+			seen[i] = true
+		}
+	}
+	for i := range fields {
+		if !seen[i] {
+			order = append(order, i)
+		}
+	}
+	return order
+}
+
+// requestMemberUnusable reports whether t has a method named name. A copy treats a
+// missing field as absent; a method of that name is not absent, and is not a field
+// RequestInit can store.
+func requestMemberUnusable(t ir.Type, name string) bool {
+	switch t := t.(type) {
+	case *ir.Class:
+		if field := t.Field(name); field != nil && field.Method {
+			return true
+		}
+		return t.Method(name, ir.Plain) != nil
+	case *ir.Interface:
+		return t.Method(name) != nil
+	}
+	return false
 }
 
 // shapeGetter calls the getter name of a shape. The shape stores that getter's
@@ -1158,11 +1232,10 @@ func (l *lowerer) requestFieldFits(from, target ir.Type) bool {
 	if from == target || holdsAsItIs(target, from) || classFits(from, target) {
 		return true
 	}
-	record := headersInitRecord(target)
-	if record == nil {
+	if headersInitRecord(target) == nil {
 		return false
 	}
-	obj, rest, ok := headersObject(from)
+	_, rest, ok := stringHeaderObjects(from)
 	if !ok {
 		return false
 	}
@@ -1171,8 +1244,7 @@ func (l *lowerer) requestFieldFits(from, target ir.Type) bool {
 			return false
 		}
 	}
-	_, strings := stringFieldObject(obj)
-	return strings
+	return true
 }
 
 // classFits reports whether from is a class that target, a union, accepts by an upcast:
@@ -1281,26 +1353,34 @@ func isStringPairArray(t ir.Type) bool {
 	return ok && tuple.Tuple && len(tuple.Fields) == 2 && tuple.Fields[0].Type == ir.String && tuple.Fields[1].Type == ir.String
 }
 
-// headersObject is the one object type in t (an interface or a plain shape), and t's other
-// members. ok is false when t is not such an object and not a union of one with other members.
-func headersObject(t ir.Type) (obj ir.Type, rest []ir.Type, ok bool) {
+// stringHeaderObjects is every object member of t whose fields are strings (an interface
+// or a plain shape), and t's other members. ok is false when t has no such object, or an
+// object member that is not one. A union of two is one: `{ a: string } | { b: string }`
+// converts to a HeadersInit (H16).
+func stringHeaderObjects(t ir.Type) (objs []ir.Type, rest []ir.Type, ok bool) {
+	add := func(member ir.Type) bool {
+		if _, isInterface := member.(*ir.Interface); isInterface || isPlainShape(member) {
+			if _, strings := stringFieldObject(member); !strings {
+				return false
+			}
+			objs = append(objs, member)
+			return true
+		}
+		rest = append(rest, member)
+		return true
+	}
 	if u, isUnion := t.(*ir.Union); isUnion {
 		for _, member := range u.Members {
-			if _, isInterface := member.(*ir.Interface); isInterface || isPlainShape(member) {
-				if obj != nil {
-					return nil, nil, false
-				}
-				obj = member
-				continue
+			if !add(member) {
+				return nil, nil, false
 			}
-			rest = append(rest, member)
 		}
-		return obj, rest, obj != nil
+		return objs, rest, len(objs) > 0
 	}
-	if _, isInterface := t.(*ir.Interface); isInterface || isPlainShape(t) {
-		return t, nil, true
+	if !add(t) || len(objs) != 1 {
+		return nil, nil, false
 	}
-	return nil, nil, false
+	return objs, rest, true
 }
 
 // stringFieldObject is the fields of t when t is an object type whose every field is a
@@ -1336,16 +1416,17 @@ func stringFieldObject(t ir.Type) ([]*ir.Field, bool) {
 }
 
 // headersInitValue converts value to u when u is a HeadersInit and value is an object of
-// strings, or undefined or that object: a new record holding the fields that are present,
-// then that record as a member of u. ok is false when this is not that conversion, so the
-// caller keeps its ordinary path (a Headers, a record or a list of pairs already is a
-// member). A copy that cannot be made is reported here and the result is nil.
+// strings, a union of such objects, or undefined or that: a new record holding the fields
+// that are present, then that record as a member of u. ok is false when this is not that
+// conversion, so the caller keeps its ordinary path (a Headers, a record or a list of
+// pairs already is a member). A copy that cannot be made is reported here and the result
+// is nil.
 func (l *lowerer) headersInitValue(value ir.Expr, u *ir.Union, node *ast.Node) (ir.Expr, bool) {
 	record := headersInitRecord(u)
 	if record == nil {
 		return nil, false
 	}
-	obj, rest, ok := headersObject(value.Type())
+	objs, rest, ok := stringHeaderObjects(value.Type())
 	if !ok {
 		return nil, false
 	}
@@ -1354,27 +1435,83 @@ func (l *lowerer) headersInitValue(value ir.Expr, u *ir.Union, node *ast.Node) (
 			return nil, false
 		}
 	}
-	if _, strings := stringFieldObject(obj); !strings {
-		return nil, false
-	}
-	if value.Type() == obj {
-		copied := l.copyStringFields(value, obj, record, node)
+	if len(objs) == 1 {
+		obj := objs[0]
+		if value.Type() == obj {
+			copied := l.copyStringFields(value, obj, record, node)
+			if copied == nil {
+				return nil, true
+			}
+			return &ir.ToUnion{X: copied, To: u}, true
+		}
+		local := l.newLocal("headers", value.Type())
+		copied := l.copyStringFields(fromUnion(&ir.LocalRef{Local: local}, obj), obj, record, node)
 		if copied == nil {
 			return nil, true
 		}
-		return &ir.ToUnion{X: copied, To: u}, true
+		cond := &ir.Conditional{
+			Cond: &ir.IsNullish{X: &ir.LocalRef{Local: local}, Only: ir.Undefined},
+			Then: &ir.ToUnion{X: &ir.UndefinedConst{}, To: u},
+			Else: &ir.ToUnion{X: copied, To: u},
+		}
+		return &ir.Bind{Local: local, Value: value, In: cond}, true
 	}
+	return l.unionHeadersValue(value, objs, record, u, node)
+}
+
+// unionHeadersValue converts value, a union of the string-field objects objs, to u by
+// copying whichever fields the value actually has. Undefined, when value can be it, stays
+// undefined.
+func (l *lowerer) unionHeadersValue(value ir.Expr, objs []ir.Type, record *ir.MapType, u *ir.Union, node *ast.Node) (ir.Expr, bool) {
 	local := l.newLocal("headers", value.Type())
-	copied := l.copyStringFields(fromUnion(&ir.LocalRef{Local: local}, obj), obj, record, node)
+	ref := &ir.LocalRef{Local: local}
+	copied := l.copyUnionStringFields(ref, objs, record, node)
 	if copied == nil {
 		return nil, true
 	}
-	cond := &ir.Conditional{
-		Cond: &ir.IsNullish{X: &ir.LocalRef{Local: local}, Only: ir.Undefined},
-		Then: &ir.ToUnion{X: &ir.UndefinedConst{}, To: u},
-		Else: &ir.ToUnion{X: copied, To: u},
+	present := &ir.ToUnion{X: copied, To: u}
+	var result ir.Expr = present
+	if union, ok := value.Type().(*ir.Union); ok && union.Has(ir.Undefined) {
+		result = &ir.Conditional{
+			Cond: &ir.IsNullish{X: ref, Only: ir.Undefined},
+			Then: &ir.ToUnion{X: &ir.UndefinedConst{}, To: u},
+			Else: present,
+		}
 	}
-	return &ir.Bind{Local: local, Value: value, In: cond}, true
+	return &ir.Bind{Local: local, Value: value, In: result}, true
+}
+
+// copyUnionStringFields copies the string fields named by any of objs into a new record
+// of type mt. object is a union of objs (and maybe undefined, which the caller has
+// already excluded). A field one object has and another lacks is read as optional: left
+// out when absent, and the header value "undefined" when the property was set to that.
+func (l *lowerer) copyUnionStringFields(object ir.Expr, objs []ir.Type, mt *ir.MapType, node *ast.Node) ir.Expr {
+	var names []string
+	seen := map[string]bool{}
+	for _, obj := range objs {
+		fields, ok := stringFieldObject(obj)
+		if !ok {
+			l.notSupportedYet(node, fmt.Sprintf("copying a %s into a %s is", obj, mt))
+			return nil
+		}
+		for _, field := range fields {
+			if !seen[field.Name] {
+				seen[field.Name] = true
+				names = append(names, field.Name)
+			}
+		}
+	}
+	record := l.newLocal("record", mt)
+	var steps ir.Expr = &ir.LocalRef{Local: record}
+	fieldType := l.withUndefined(ir.String)
+	for _, name := range names {
+		field := &ir.Field{Name: name, Type: fieldType, Optional: true, Mixed: true}
+		iface := l.internInterface([]*ir.Field{field}, nil)
+		read := &ir.FieldRef{X: &ir.FromUnion{X: object, To: iface}, Field: iface.Fields[0], Raw: true}
+		steps = &ir.Sequence{X: steps, Y: l.headerValueStep(record, mt, name, read)}
+	}
+	filled := &ir.Bind{Local: record, Value: &ir.NewMap{Map: mt}, In: steps}
+	return &ir.Published{X: filled}
 }
 
 // isReferenceNarrowedTo reports whether node is a variable, property or element that tsc
