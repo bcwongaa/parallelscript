@@ -379,9 +379,8 @@ func (e *CommandError) Unwrap() error { return e.Err }
 // execToolBusyBudget is how long a just-written executable may stay busy.
 // ETXTBSY clears once the fork still holding the write descriptor reaches
 // its own exec (https://go.dev/issue/22315). On a loaded machine that fork
-// can stay unscheduled for longer than the 15 ms that 16 one-millisecond
-// waits allowed (CI run 47874625832). A binary that stays busy still
-// returns ETXTBSY once the budget is spent.
+// can stay unscheduled for tens of milliseconds (CI run 47874625832). A
+// binary that stays busy still returns ETXTBSY once the budget is spent.
 const execToolBusyBudget = 2 * time.Second
 
 // A miss usually clears within a millisecond, so the waits between tries
