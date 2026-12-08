@@ -1,0 +1,67 @@
+// A RequestInit or ResponseInit that a value holds as it is stays that object, as in JS:
+// a callee's change is seen, a frozen object stays frozen, identity holds (H16 review 7).
+// Only Request, Response and fetch copy the dictionary they read, and they read each
+// member once, in Node's order. A variable holding a getter literal is copied where it
+// becomes the dictionary type, since a relaxed cast can't read a getter as a value.
+import { Request, Response, type RequestInit, type ResponseInit } from "pts:http";
+
+const url = "http://example.com/notes";
+
+function retitle(init: ResponseInit): void {
+    init.statusText = "changed";
+}
+const opts = { status: 201, statusText: "orig" };
+retitle(opts);
+console.log("callee-change", opts.statusText, new Response(null, opts).statusText);
+
+const frozen: ResponseInit = Object.freeze({ status: 208, statusText: "frozen" });
+let wrote = "kept";
+try {
+    (frozen as any).status = 500;
+    wrote = "wrote";
+} catch (e) {
+    wrote = (e as Error).name;
+}
+console.log("frozen", new Response(null, frozen).status, Object.isFrozen(frozen), wrote);
+
+const seen = new Set<object>();
+const held = { status: 211 };
+seen.add(held);
+const asInit: ResponseInit = held;
+console.log("identity", seen.has(asInit), new Response(null, asInit).status);
+
+class Options {
+    status = 201;
+}
+const options = new Options();
+const fromClass: ResponseInit = options;
+options.status = 202;
+console.log("class", new Response(null, fromClass).status, fromClass instanceof Options);
+
+// Getters on a value already typed as the dictionary run once per Request, in Node's order.
+const order: string[] = [];
+const typed: RequestInit = {
+    get body() { order.push("body"); return "b"; },
+    get method() { order.push("method"); return "POST"; },
+};
+new Request(url, typed);
+console.log("typed-order", order.join(" "));
+
+let n = 0;
+const getterVar = { get method() { n += 1; return "POST" + n; }, note: "x" };
+const viaVar: RequestInit = getterVar;
+const first = new Request(url, viaVar), second = new Request(url, getterVar);
+console.log("getter-var", first.method, second.method, n);
+function send(init: RequestInit): string {
+    return new Request(url, init).method;
+}
+console.log("getter-param", send(getterVar), send({ method: "PUT", body: "q" }), n);
+
+// expect:
+// callee-change changed changed
+// frozen 208 true TypeError
+// identity true 211
+// class 202 true
+// typed-order body method
+// getter-var POST1 POST2 2
+// getter-param POST3 PUT 3

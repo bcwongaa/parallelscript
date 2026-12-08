@@ -245,14 +245,20 @@ export class Request {
     #bodyFailed = false; // the client ended the request before the body arrived (D-238)
 
     constructor(input: string | Request, init?: RequestInit) {
-        const from = typeof input === "string" ? null : input;
-        this.method = (init?.method ?? (from === null ? "GET" : from.method)).toUpperCase();
-        this.url = typeof input === "string" ? input : input.url;
-        this.headers = new Headers(init?.headers ?? (from === null ? undefined : from.headers));
-        this.redirect = init?.redirect ?? (from === null ? "follow" : from.redirect);
+        // Each member once, in the order Node reads the dictionary (WebIDL's), so getters
+        // run as they do there (H16).
         const body = init?.body;
+        const headers = init?.headers;
+        const method = init?.method;
+        const redirect = init?.redirect;
+        const given = init?.signal;
+        const from = typeof input === "string" ? null : input;
+        this.method = (method ?? (from === null ? "GET" : from.method)).toUpperCase();
+        this.url = typeof input === "string" ? input : input.url;
+        this.headers = new Headers(headers ?? (from === null ? undefined : from.headers));
+        this.redirect = redirect ?? (from === null ? "follow" : from.redirect);
         this.#body = body !== undefined ? body : from === null ? null : from.#body;
-        const signal = init?.signal !== undefined ? init.signal : from === null ? null : from.#signal;
+        const signal = given !== undefined ? given : from === null ? null : from.#signal;
         this.#signal = signal === null ? null : AbortSignal.any([signal]); // a signal of its own that follows the one given, as the Fetch standard's
     }
 
@@ -358,13 +364,17 @@ export class Response {
             this.redirected = received.redirected;
             return;
         }
-        const status = unsignedShort(init?.status ?? 200);
+        // Each member once, in the order Node reads the dictionary (H16).
+        const headers = init?.headers;
+        const givenStatus = init?.status;
+        const statusText = init?.statusText;
+        const status = unsignedShort(givenStatus ?? 200);
         if (status < 200 || status > 599) {
             throw new RangeError(`init["status"] must be in the range of 200 to 599, inclusive.`);
         }
         this.status = status;
-        this.statusText = init?.statusText ?? "";
-        this.headers = new Headers(init?.headers);
+        this.statusText = statusText ?? "";
+        this.headers = new Headers(headers);
         this.url = "";
         this.redirected = false;
         if (body !== null && !this.headers.has("content-type")) {

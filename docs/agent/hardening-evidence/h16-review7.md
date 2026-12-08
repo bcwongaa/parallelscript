@@ -99,3 +99,39 @@ Cause (`dyn/n09-two.n7.c`): `errs[0]` takes the new path (`pts_value_is_program_
 - **http library (`q01`, `q03`):** Response doesn't reject a `statusText` containing a newline or a body with status 204, and `Response.redirect`/`Response.error` don't exist. These belong to an http-library task, not H16.
 - **Clean PTS1001s, not H16:** tuple to `[string, string][]` and a frozen literal as `Record` (`t02`); RegExp, closure and AbortSignal structural conversions (`m04`, `m05`, `m08`). H29.
 
+
+## Parent disposition (2026-12-08)
+
+### Finding 1: confirmed, fixed where the value holds the dictionary
+
+`objectCast` now copies a RequestInit or ResponseInit up front only for an argument of a call or `new` of something a pts: module declares (`readsFetchInit`: `new Request`, `new Response`, `fetch`, `Response.json`). It uses the new `isDeclaredInPtsModule`; the existing `isDeclaredInPtsLib` matches only the `.d.ts` declarations, and with it the first attempt never fired. Anywhere else, a value that provides or optionally holds the dictionary is the object itself: the interface or relaxed cast, as on `8b025195d`.
+
+A copy is still made in two cases:
+
+- the value doesn't hold the dictionary in the same representation (a headers object, `body: string` against `string | null | undefined`, `body: null`);
+- tsc's type of the value declares one of the dictionary's fields by an accessor (`accessorProvides`), because the relaxed cast's program-wide check rejects a getter behind an optional field, naming an objectN.
+
+Without the second case, `const ri: RequestInit = getterVar` and a `RequestInit` parameter given that variable were the long PTS1001 again.
+
+`Request` and `Response` in `pts/lib/http.pts` now read each dictionary member once, into locals, in Node's order. Request read `signal` twice and in its own order before.
+
+Parent replay of `copy/`: a04 `changed changed`, a07 `208 frozen true`, a11 `true 211`, b03 `threw TypeError` and b05 `202 true` match Node. `run/fetch_init_identity.pts` (7 lines) is RED on `745b645b2` (callee change, frozen, identity, class) and GREEN now; Node 24 prints the same lines.
+
+**Recorded, not fixed (C384, intentional; H29 for a relaxed cast that could carry them).** a05, a08, b01, b04, c02 and c01's res-getter-timing still hold a copy made where the value converts. Callee changes, later changes to the original, frozen-ness, identity and a getter's later reads are then not shared with that place; Node shares them. These programs were PTS1001 before H16. Two alternatives were rejected:
+
+- refusing these conversions (as kept array copies are refused, D-094) would reject the common `post(url, opts)` wrapper;
+- widening relaxed casts to multi-member optional unions changes every relaxed cast in the language.
+
+### Finding 2: confirmed, fixed
+
+The dynamic-HeadersInit case in `convert` now comes before the checked cases (`isCheckable`, `prepareCheckedUnion`, `isDynamicSource`), so `at`, `find`, `pop` and `any` reach `dynamicHeadersInit` as index reads do. Parent replay against Node:
+
+- n10: getters run (`g=g1` … `reads 5`), Errors and DOMExceptions are accepted, and frozen and class objects match;
+- n07 and u01 likewise;
+- n12: `at-error message=boom`.
+
+The one difference left is the missing `stack` header, already recorded in earlier rounds.
+
+### Finding 3: confirmed, recorded (C385, H29)
+
+A pts: library object (Request, Response) given where headers go is walked as its own string fields. Node has only prototype getters, so it gives no headers. The runtime's descriptors don't mark library classes, and the static path doesn't distinguish them either. This dates from H16's header walk; before H16 it was PTS1001. Low severity: it needs a library object typed as a structural headers interface.

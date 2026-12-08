@@ -1051,11 +1051,11 @@ func (l *lowerer) valueProperty(node *ast.Node, object ir.Expr) ir.Expr {
 // (classCast), or an interface whose members the object provides with the same types
 // (provides), so that every access through the interface finds a member it can use as is.
 func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr {
-	// RequestInit and ResponseInit are copies even when the value already provides them (H16). An exact getter
-	// (`get body(): string | null | undefined`) provides the field, so the interface cast
-	// would keep the getter and the constructor would read it in its own order; a getter
-	// plus another field is the same cast, and then the relaxed check names an objectN.
-	if iface, isInterface := target.(*ir.Interface); isInterface {
+	// Where Request, Response or fetch reads a RequestInit or ResponseInit (readsFetchInit),
+	// it is a copy even when the value already provides it (H16): a getter plus another
+	// field would be a relaxed cast whose check names an objectN. Anywhere else a value that
+	// provides it is the object itself, as in JS, and only one that doesn't is copied.
+	if iface, isInterface := target.(*ir.Interface); isInterface && l.readsFetchInit(node) {
 		if adapted, ok := l.adaptFetchInit(value, iface, node); ok {
 			return adapted
 		}
@@ -1073,6 +1073,13 @@ func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.E
 	} else if missing := unprovided(value.Type(), target.(*ir.Interface)); missing == "" {
 		return l.interfaceCast(value, target.(*ir.Interface), node)
 	} else if holdsOptionally(value.Type(), target.(*ir.Interface)) {
+		if l.accessorProvides(node, target.(*ir.Interface)) {
+			// A getter for one of the fields, which a relaxed cast to RequestInit or
+			// ResponseInit can't read as the value it holds: a copy (H16).
+			if adapted, ok := l.adaptFetchInit(value, target.(*ir.Interface), node); ok {
+				return adapted
+			}
+		}
 		l.relaxedCasts = append(l.relaxedCasts, relaxedCast{from: value.Type(), to: target.(*ir.Interface), node: node, in: l.function, use: l.here()})
 		return l.interfaceCast(value, target.(*ir.Interface), node)
 	} else if l.isReferenceNarrowedTo(node, target) {
@@ -1092,6 +1099,38 @@ func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.E
 	}
 	l.notSupportedYet(node, fmt.Sprintf("using a `%s` as a `%s` is", value.Type(), target))
 	return nil
+}
+
+// readsFetchInit reports whether node is an argument of a call or `new` of a function or
+// class the pts: library declares (`new Request(url, init)`, `fetch(url, init)`,
+// `Response.json(data, init)`), which reads a dictionary it is given once.
+func (l *lowerer) readsFetchInit(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	argument := node
+	for argument.Parent != nil && argument.Parent.Kind == ast.KindParenthesizedExpression {
+		argument = argument.Parent
+	}
+	call := argument.Parent
+	if call == nil || (call.Kind != ast.KindCallExpression && call.Kind != ast.KindNewExpression) {
+		return false
+	}
+	arguments := call.Arguments()
+	return slices.Contains(arguments, argument) && l.isDeclaredInPtsModule(l.target(call.Expression()))
+}
+
+// accessorProvides reports whether tsc's type of node declares one of iface's fields by
+// an accessor (a getter literal's, also through the variable that holds it).
+func (l *lowerer) accessorProvides(node *ast.Node, iface *ir.Interface) bool {
+	if node == nil {
+		return false
+	}
+	t := l.typeAt(node)
+	return slices.ContainsFunc(iface.Fields, func(field *ir.Field) bool {
+		property := l.checker.GetPropertyOfType(t, field.Name)
+		return property != nil && property.Flags&ast.SymbolFlagsAccessor != 0
+	})
 }
 
 // adaptFetchInit copies value into an object of iface's copy shape when iface is

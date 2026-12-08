@@ -1070,6 +1070,11 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 		}
 		l.reportInstanceofCopy(target, node) // D-218, R3-F2
 		return nil
+	case value.Type() == ir.Value && isUnion(target) && headersInitRecord(target.(*ir.Union)) != nil:
+		// An object of strings that a typed source holds (`list.find(…)`, `arr[i]` where
+		// undefined goes, `any`) is no member of a HeadersInit as it is: copied by the
+		// header walk, getters and all, as a typed one is (H16).
+		return l.dynamicHeadersInit(value, target.(*ir.Union), headersInitRecord(target.(*ir.Union)), node)
 	case value.Type() == ir.Value && isCheckable(target): // a dynamic value into a typed place: checked (D-070)
 		return &ir.FromUnion{X: value, To: target}
 	case value.Type() == ir.Value && l.isDynamicSource(node):
@@ -1079,13 +1084,8 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 	case isUnion(target) && value.Type() == ir.Value && !l.trustsDynamic(value) && l.prepareCheckedUnion(target.(*ir.Union), node):
 		return &ir.FromUnion{X: value, To: target} // checked, as into other typed places (D-192)
 	case isUnion(target) && value.Type() == ir.Value && copiesFetchInit(target.(*ir.Union)):
-		// An object of strings that a typed source holds (`list.find(…)`, `arr[i]` where
-		// undefined goes) is no member of a HeadersInit as it is, nor is an object with
-		// such a `headers` a RequestInit or ResponseInit: copied as dynamic data is, not
-		// taken as the union (H16).
-		if record := headersInitRecord(target.(*ir.Union)); record != nil {
-			return l.dynamicHeadersInit(value, target.(*ir.Union), record, node)
-		}
+		// An object with a headers object that a typed source holds is no RequestInit or
+		// ResponseInit as it is: copied as dynamic data is, not taken as the union (H16).
 		return l.dynamicConversion(value, target, node)
 	case isUnion(target) && value.Type() == ir.Value:
 		// A dynamic value tsc types as the union that its typed source holds (`a.find(…)`'s), or
@@ -1124,12 +1124,9 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 	}
 }
 
-// copiesFetchInit reports whether u is a HeadersInit or has a RequestInit or ResponseInit
-// member, whose values a typed source's object may only become by a copy (H16).
+// copiesFetchInit reports whether u has a RequestInit or ResponseInit member, whose values
+// a typed source's object may only become by a copy (H16).
 func copiesFetchInit(u *ir.Union) bool {
-	if headersInitRecord(u) != nil {
-		return true
-	}
 	return slices.ContainsFunc(u.Members, func(m ir.Type) bool {
 		iface, ok := m.(*ir.Interface)
 		if !ok {
@@ -2442,6 +2439,12 @@ func (l *lowerer) isDeclaredInDefaultLib(symbol *ast.Symbol) bool {
 
 func (l *lowerer) isDeclaredInPtsLib(symbol *ast.Symbol) bool {
 	return symbol != nil && symbol.ValueDeclaration != nil && lib.IsLibPath(ast.GetSourceFileOfNode(symbol.ValueDeclaration).FileName())
+}
+
+// isDeclaredInPtsModule reports whether symbol is declared in the source of a pts: module
+// (`Request` and `fetch` in pts:http).
+func (l *lowerer) isDeclaredInPtsModule(symbol *ast.Symbol) bool {
+	return symbol != nil && symbol.ValueDeclaration != nil && lib.IsModulePath(ast.GetSourceFileOfNode(symbol.ValueDeclaration).FileName())
 }
 
 // numericLiteral lowers a literal (negated if it is the operand of unary minus) to a
