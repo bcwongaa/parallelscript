@@ -20,7 +20,8 @@ import time
 from driver import REPO, session_env
 
 CHAIN = [  # (model id, via CLIProxyAPI) in priority order
-    ("claude-opus-5-5", False),
+    # Owner 2026-12-08: Claude runs through CLIProxyAPI's Claude accounts (the CLI's own login is gone).
+    ("claude-opus-5-5", True),
     ("gpt-6.2-sol", True),
     ("grok-4.7", True),
 ]
@@ -37,10 +38,13 @@ SESSION_TIMEOUT = 8 * 3600
 # Usage budget (owner, 2026-10-26: "be more reasonable in using the limit weekly and stop when we
 # are using too much"). Claude plan utilization comes from Claude Code's rate_limit_event.
 WEEK = 7 * 24 * 3600
-OPUS_WEEKLY_CAP = 0.70      # the driver never takes the weekly window past this; the rest is the owner's
+# Owner 2026-12-08: "target using up to 80% of weekly and 75% of 5h limit" (replaces the 70% pacing).
+OPUS_WEEKLY_CAP = 0.80      # the driver never takes the weekly window past this; the rest is the owner's
 OPUS_HEADSTART = 0.10       # allowance available at the start of a week
-OPUS_FIVE_HOUR_START = 0.70 # don't start an Opus session above this 5-hour utilization
-OPUS_HARD_STOP = OPUS_WEEKLY_CAP + 0.05  # stop a running session past this weekly utilization
+OPUS_FIVE_HOUR_START = 0.75 # don't start (and stop) a Claude session at or above this 5-hour utilization
+OPUS_HARD_STOP = OPUS_WEEKLY_CAP  # stop a running session at this weekly utilization
+CLAUDE_AUTH_DIR = Path.home() / ".cli-proxy-api"
+USAGE_POLL = 300            # seconds between Claude account usage checks during a session
 # gpt-6.2-sol / grok-4.7 give no utilization signal, so cap their sessions per day.
 FALLBACK_SESSIONS_PER_DAY = int(os.environ.get("PTS_PROXY_SESSIONS_PER_DAY", "3"))
 LIMIT_RE = re.compile(r"usage limit|rate.?limit|limit reached|hit your limit|quota|429|overloaded|"
@@ -82,11 +86,14 @@ If a task is refused by the model provider, record it as blocked with the exact 
 rephrase it to get around the refusal, and move to the next independent task.
 SUBAGENTS: the Agent tool's model field accepts only aliases; omit it or use "opus", which the
 driver maps to {model}. Never pass "fable" or any other alias (that selects a different model).
+OWNER DIRECTIVE 2026-12-08: the work and the code reviews run on claude-opus-5-5 (the owner's Claude
+accounts) while they are within budget; grok-4.7 takes over when Claude is paused for budget.
 OWNER DIRECTIVE 2026-11-30 (grok-only run): the owner moved all remaining work to grok-4.7. As with
 H01b when the owner switched models, gates refused by the gpt-6.1-sol provider (H09b5b review, H13b
 reproduction, H14b1 review, H14b2 review, H36 whole-port review) are ordinary tasks for grok-4.7:
-run each fresh with its original scope and unchanged wording, in plan order. If grok-4.7 also
-refuses, record it and leave it blocked. First check git status: uncommitted H14 TLS-fixture work
+run each fresh with its original scope and unchanged wording, in plan order, on whichever of
+claude-opus-5-5 / grok-4.7 you are running as (Claude preferred). If that model also refuses, record
+it and leave it blocked. First check git status: uncommitted H14 TLS-fixture work
 from session 92 (its reviewer had not returned) must be reviewed and committed or archived before new work.
 """
 AGENT_PROMPTS = {
@@ -172,10 +179,58 @@ def windows(event: dict) -> dict | None:
 
 
 def weekly_allowance(reset_at: float, now: float | None = None) -> float:
-    """Linear pacing: share of the week elapsed times the cap, plus a head start, capped."""
-    now = time.time() if now is None else now
-    elapsed = max(0.0, min(1.0, 1 - (reset_at - now) / WEEK))
-    return min(OPUS_WEEKLY_CAP, OPUS_HEADSTART + OPUS_WEEKLY_CAP * elapsed)
+    """Owner 2026-12-08: no pacing; the whole cap is available all week."""
+    return OPUS_WEEKLY_CAP
+
+
+def is_claude(model: str) -> bool:
+    return model.startswith("claude")
+
+
+def claude_usage() -> dict | None:
+    """Usage of the enabled CLIProxyAPI Claude accounts, as {'five_hour': (u, reset), 'seven_day': (u, reset)}.
+
+    Takes the highest utilization across enabled accounts (conservative: the proxy round-robins).
+    None when no enabled account answers.
+    """
+    import urllib.request
+    from datetime import datetime
+    best: dict = {}
+    for f in sorted(CLAUDE_AUTH_DIR.glob("claude-*.json")):
+        try:
+            a = json.loads(f.read_text())
+            if a.get("disabled") or a.get("type") != "claude":
+                continue
+            req = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
+                "Authorization": f"Bearer {a['access_token']}", "anthropic-beta": "oauth-2025-04-20",
+                "User-Agent": "claude-cli"})
+            j = json.load(urllib.request.urlopen(req, timeout=20))
+        except Exception as exc:
+            log(f"claude usage check failed for {f.name.split('@')[-1]}: {type(exc).__name__}")
+            continue
+        for lim in j.get("limits") or []:
+            key = {"session": "five_hour", "weekly_all": "seven_day"}.get(lim.get("kind"))
+            if not key or lim.get("percent") is None or (lim.get("scope") or {}).get("model"):
+                continue
+            u = float(lim["percent"]) / 100
+            try:
+                r = datetime.fromisoformat(str(lim.get("resets_at")).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                r = time.time() + 3600
+            if u >= best.get(key, (-1, 0))[0]:
+                best[key] = (u, r)
+    return best or None
+
+
+def over_caps(win: dict | None) -> str | None:
+    """Reason to stop a running Claude session, or None."""
+    if not win:
+        return None
+    if win.get("seven_day", (0, 0))[0] >= OPUS_HARD_STOP:
+        return f"weekly {win['seven_day'][0]:.0%} >= {OPUS_HARD_STOP:.0%}"
+    if win.get("five_hour", (0, 0))[0] >= OPUS_FIVE_HOUR_START:
+        return f"5-hour {win['five_hour'][0]:.0%} >= {OPUS_FIVE_HOUR_START:.0%}"
+    return None
 
 
 def budget_ok(win: dict | None, now: float | None = None) -> tuple[bool, str, float]:
@@ -267,6 +322,24 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
     timer = threading.Timer(timeout, lambda: stop_group(p))
     timer.daemon = True
     timer.start()
+    stop_watch = threading.Event()
+    budget_hit: list = []
+
+    def watch_budget() -> None:
+        while not stop_watch.wait(USAGE_POLL):
+            w = claude_usage()
+            if w:
+                LAST_WINDOWS[model] = w
+                (ROOT / "usage.json").write_text(json.dumps({"model": model, "at": time.time(), **w}))
+            why = over_caps(w)
+            if why:
+                budget_hit.append(w)
+                log(f"STOP: Claude {why}; ending the session (work is committed slice by slice)")
+                stop_group(p)
+                return
+
+    if is_claude(model):
+        threading.Thread(target=watch_budget, daemon=True).start()
     log(f"session {n} started {model} xhigh max_turns={MAX_TURNS}; log={path.name}")
     try:
         with path.open("wb") as f:
@@ -288,7 +361,7 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
                 w = windows(d)
                 if w:
                     (ROOT / "usage.json").write_text(json.dumps({"model": model, "at": time.time(), **w}))
-                    if not via_proxy(model) and w.get("seven_day", (0, 0))[0] >= OPUS_HARD_STOP:
+                    if is_claude(model) and w.get("seven_day", (0, 0))[0] >= OPUS_HARD_STOP:
                         over_budget = True
                         log(f"STOP: weekly utilization {w['seven_day'][0]:.0%} past the driver's hard cap "
                             f"{OPUS_HARD_STOP:.0%}; ending the session (work is committed slice by slice)")
@@ -308,8 +381,10 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
         p.wait()
     finally:
         timer.cancel()
+        stop_watch.set()
         if p.poll() is None:
             stop_group(p)
+    over_budget = over_budget or bool(budget_hit)
     text = str((result or {}).get("result", "")) + " " + last
     limited = bool(reset_at) or bool(result and result.get("is_error") and LIMIT_RE.search(text))
     report = {
@@ -363,12 +438,16 @@ def pick_model(cooldown: dict, notes: list | None = None) -> str | None:
     for model, _ in CHAIN:
         if cooldown.get(model, 0) > time.time():
             continue
-        if via_proxy(model) and fallback_sessions_today(model) >= FALLBACK_SESSIONS_PER_DAY:
+        if not is_claude(model) and fallback_sessions_today(model) >= FALLBACK_SESSIONS_PER_DAY:
             if notes is not None:
                 notes.append(f"{model}: {FALLBACK_SESSIONS_PER_DAY} sessions today already")
             continue
+        if is_claude(model) and via_proxy(model):
+            w = claude_usage()
+            if w:
+                LAST_WINDOWS[model] = w
         ok, txt = probe(model)
-        if ok and not via_proxy(model):
+        if ok and is_claude(model):
             fine, why, retry = budget_ok(LAST_WINDOWS.get(model))
             if not fine:
                 cooldown[model] = retry
@@ -395,8 +474,8 @@ def main() -> None:
         current = None
         none_notified = False
         notify("Hardening driver started: " + " -> ".join(m for m, _ in CHAIN) + ", "
-               f"xhigh, {MAX_TURNS} turns/session; budget: Opus paced to {OPUS_WEEKLY_CAP:.0%} of the week, "
-               f"fallbacks {FALLBACK_SESSIONS_PER_DAY} sessions/day each")
+               f"xhigh, {MAX_TURNS} turns/session; budget: Claude up to {OPUS_WEEKLY_CAP:.0%} weekly and "
+               f"{OPUS_FIVE_HOUR_START:.0%} of the 5-hour window, others {FALLBACK_SESSIONS_PER_DAY} sessions/day")
         while not complete():
             if (ROOT / "PAUSE").exists():
                 time.sleep(60)
@@ -423,9 +502,11 @@ def main() -> None:
                 notify("Paused: a model outside the approved chain was reported. No further inference started.")
                 continue
             if r.get("over_budget"):
-                cooldown[model] = (LAST_WINDOWS.get(model, {}).get("seven_day", (0, time.time() + 3600))[1] + 60)
-                notify(f"{model} reached the driver's weekly cap ({OPUS_HARD_STOP:.0%}); session stopped, "
-                       "Opus paused until the weekly reset.")
+                w = LAST_WINDOWS.get(model, {})
+                fine, why, retry = budget_ok(w)
+                cooldown[model] = retry if not fine else time.time() + 1800
+                notify(f"{model} reached the driver's cap ({why}); session stopped, Claude paused until "
+                       f"{time.strftime('%a %H:%M', time.localtime(cooldown[model]))}.")
                 continue
             if r["limited"]:
                 until = r["reset_at"] or time.time() + 3600

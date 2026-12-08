@@ -83,7 +83,7 @@ class HardeningDriverTests(unittest.TestCase):
         self.assertNotIn("Verify exact\nSHA CI", driver.PROMPT)
         self.assertEqual(set(driver.AGENTS), {"reproducer", "reviewer"})
         self.assertIn("reproducer and reviewer subagents", driver.PROMPT)
-        self.assertFalse(driver.VIA_PROXY)
+        self.assertTrue(driver.VIA_PROXY)  # owner 2026-12-08: Claude via CLIProxyAPI accounts
         self.assertIn("Historical docs/agent/DONE", driver.PROMPT)
 
 
@@ -99,33 +99,30 @@ class OverrideTests(unittest.TestCase):
 
 
 class BudgetTests(unittest.TestCase):
-    def test_pacing_allows_more_as_the_week_passes(self):
+    def test_owner_caps_2026_12_08(self):
+        self.assertEqual(driver.OPUS_WEEKLY_CAP, 0.80)
+        self.assertEqual(driver.OPUS_FIVE_HOUR_START, 0.75)
         reset = 1_000_000_000.0
-        start = reset - driver.WEEK
-        self.assertAlmostEqual(driver.weekly_allowance(reset, start), driver.OPUS_HEADSTART)
-        self.assertAlmostEqual(driver.weekly_allowance(reset, reset - driver.WEEK / 2),
-                               driver.OPUS_HEADSTART + driver.OPUS_WEEKLY_CAP / 2)
-        self.assertEqual(driver.weekly_allowance(reset, reset - 1), driver.OPUS_WEEKLY_CAP)
-
-    def test_budget_blocks_over_pace_and_resumes_later(self):
-        reset = 1_000_000_000.0
-        now = reset - driver.WEEK + 24 * 3600  # one day in: allowance = 0.10 + 0.70/7 = 0.20
-        ok, why, retry = driver.budget_ok({"seven_day": (0.35, reset), "five_hour": (0.1, now + 3600)}, now)
-        self.assertFalse(ok)
-        self.assertGreater(retry, now)
-        self.assertLess(retry, reset)
-        ok, _, _ = driver.budget_ok({"seven_day": (0.15, reset), "five_hour": (0.1, now + 3600)}, now)
+        now = reset - driver.WEEK + 3600  # first hour of the week: no pacing
+        ok, _, _ = driver.budget_ok({"seven_day": (0.79, reset), "five_hour": (0.74, now + 600)}, now)
         self.assertTrue(ok)
-
-    def test_cap_and_five_hour_window(self):
-        reset = 1_000_000_000.0
-        now = reset - 3600
-        ok, _, retry = driver.budget_ok({"seven_day": (0.71, reset)}, now)
+        ok, why, retry = driver.budget_ok({"seven_day": (0.80, reset), "five_hour": (0.1, now + 600)}, now)
         self.assertFalse(ok)
         self.assertGreaterEqual(retry, reset)
-        ok, why, _ = driver.budget_ok({"seven_day": (0.2, reset), "five_hour": (0.8, now + 600)}, now)
+        ok, why, _ = driver.budget_ok({"seven_day": (0.2, reset), "five_hour": (0.75, now + 600)}, now)
         self.assertFalse(ok)
         self.assertIn("5-hour", why)
+
+    def test_running_session_stop_reasons(self):
+        self.assertIsNone(driver.over_caps({"seven_day": (0.5, 0), "five_hour": (0.5, 0)}))
+        self.assertIn("weekly", driver.over_caps({"seven_day": (0.81, 0), "five_hour": (0.1, 0)}))
+        self.assertIn("5-hour", driver.over_caps({"seven_day": (0.1, 0), "five_hour": (0.76, 0)}))
+        self.assertIsNone(driver.over_caps(None))
+
+    def test_claude_goes_through_the_proxy_and_is_not_session_capped(self):
+        self.assertTrue(driver.is_claude("claude-opus-5-5"))
+        self.assertTrue(driver.via_proxy("claude-opus-5-5"))
+        self.assertFalse(driver.is_claude("grok-4.7"))
 
     def test_windows_parsed_from_rate_limit_event(self):
         ev = {"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
