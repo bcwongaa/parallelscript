@@ -1597,7 +1597,7 @@ pts_map *pts_map_set(pts_map *map, const void *key, const void *value);
 bool pts_map_delete(pts_map *map, const void *key);
 /* pts_map_set and pts_map_delete of a hash-map object, which throw TypeError if it is frozen (D-157). */
 pts_map *pts_record_set(pts_map *record, const void *key, const void *value);
-/* Copies object's own string properties into record, in the object's property order, calling getters. A present undefined is the header "undefined"; an absent optional is skipped (H16). Returns record. */
+/* Copies object's own properties into record, each as ToString gives it, in the object's property order, calling getters. A present undefined is the header "undefined"; an absent optional is skipped (H16). Returns record. */
 pts_map *pts_headers_from_object(pts_map *record, pts_value object);
 /* Whether value is an object of a descriptor the program makes (a class's instance, a
  * literal's shape), which pts_headers_from_object copies (H16). */

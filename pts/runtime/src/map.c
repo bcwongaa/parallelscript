@@ -394,19 +394,15 @@ static void header_set(pts_map *record, const char *name, pts_string *text) {
   pts_record_set(record, &key, &text);
 }
 
-/* A dynamic property: nothing when the object left it out, the header "undefined" when
- * the property was set to undefined, and a string as itself (H16). */
+/* A property's value: nothing when the object left it out (or a pointer slot holds NULL),
+ * and otherwise the value as ToString gives it, as Node converts each value of a header
+ * record: a present undefined is the header "undefined", a number, boolean, null or object
+ * its string (H16). */
 static void header_set_value(pts_map *record, const char *name, pts_value value) {
   if (value == PTS_VALUE_ABSENT) {
     return;
   }
-  if (value == PTS_VALUE_UNDEFINED) {
-    header_set(record, name, pts_string_from_cstr("undefined"));
-    return;
-  }
-  if (pts_value_is_string(value)) {
-    header_set(record, name, (pts_string *)pts_value_as_object(value));
-  }
+  header_set(record, name, pts_value_to_string(value));
 }
 
 static const pts_method *header_getter(const pts_type *type, const char *name) {
@@ -430,7 +426,7 @@ static bool is_inherited_error_text(const pts_object *object, const pts_field *f
   return text != NULL && (text->flags & PTS_STRING_INHERITED);
 }
 
-/* The object's own string properties, in its descriptor's order (the order it was
+/* The object's own properties as strings, in its descriptor's order (the order it was
  * written), not the sorted names of its static type. A getter runs once, here. */
 pts_map *pts_headers_from_object(pts_map *record, pts_value object) {
   if (!pts_value_is_object(object)) {
@@ -449,17 +445,15 @@ pts_map *pts_headers_from_object(pts_map *record, pts_value object) {
     if (is_inherited_error_text(obj, field)) {
       continue;
     }
+    const char *slot = (const char *)obj + field->offset;
     switch (field->kind) {
-    case PTS_FIELD_STRING: {
-      pts_string *text = *(pts_string *const *)((const char *)obj + field->offset);
-      header_set(record, field->name, text);
+    case PTS_FIELD_STRING:
+    case PTS_FIELD_OBJECT:
+      header_set_value(record, field->name, pts_value_from_object(*(const void *const *)slot));
       break;
-    }
-    case PTS_FIELD_VALUE: {
-      pts_value value = __atomic_load_n((const pts_value *)((const char *)obj + field->offset), __ATOMIC_RELAXED);
-      header_set_value(record, field->name, value);
+    case PTS_FIELD_VALUE:
+      header_set_value(record, field->name, __atomic_load_n((const pts_value *)slot, __ATOMIC_RELAXED));
       break;
-    }
     case PTS_FIELD_GETTER:
     case PTS_FIELD_GETTER_SETTER: {
       const pts_method *method = header_getter(type, field->name);
@@ -468,7 +462,11 @@ pts_map *pts_headers_from_object(pts_map *record, pts_value object) {
       }
       break;
     }
-    default:
+    case PTS_FIELD_SETTER: /* no getter: the property reads undefined */
+      header_set_value(record, field->name, PTS_VALUE_UNDEFINED);
+      break;
+    default: /* a number, a boolean or a sized integer */
+      header_set_value(record, field->name, pts_value_of_slot(field->kind, slot));
       break;
     }
   }

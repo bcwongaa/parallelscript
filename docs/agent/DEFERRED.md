@@ -36,3 +36,9 @@ here is done; each entry names the later task that owns it and must be listed ag
 - **Why deferred:** programs behave correctly (as Node); it is run time: the probe's loop (two such elements, keys present) costs 97.0M instructions on the base and 119.4M with H12 (callgrind, 1.23×). A typed get-or-undefined (`pts_map_get` into the value's own type and a found flag, as `?? fallback` over a record reads it) would read the number without boxing.
 - **Owner:** H27 (numeric and array code generation), with `cost/record_default_present.pts` in `h12-parent-probes.tar.gz` as the measurement.
 - **Evidence:** docs/agent/hardening-evidence/h12.md, D-222's Costs.
+
+## H16
+- **What remains (C396):** a member of RequestInit or ResponseInit that the value's type doesn't declare is read by name at run time (D-239), also for a class with no subclasses, whose objects can't hold it (program objects aren't extensible): `class Opts { method; headers }` pays three `pts_dynamic_get` calls (body, redirect, signal) per copy. Skip the read where no class that can reach the place declares the member, as a literal's own shape already does.
+- **Why deferred:** programs behave correctly (the read finds nothing and the member is absent, as in Node); it is a cost per copy at `new Request`, `new Response`, `Response.json` and `fetch`, and the lowering doesn't keep the whole program's subclasses when it lowers a copy.
+- **Owner:** H27 (code generation), with review 10's `e/e04-leaf-class.pts` (emit-c: three `pts_dynamic_get`) as the measurement.
+- **Evidence:** docs/agent/hardening-evidence/h16-review10.md (F5), `h16-review10-probes.tar.gz`.

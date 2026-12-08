@@ -1,0 +1,39 @@
+// A member of RequestInit or ResponseInit that the value's type doesn't declare is read
+// by name at run time (H16 review 9). When it holds another type than the dictionary's
+// member, the read is D-070's checked conversion: a TypeError, as the same object given
+// through `any` is. Node converts it instead (`method: 5` is the method "5"); this is an
+// intentional difference (D-239). A member of the right type is read as Node reads it.
+import { Request, Response } from "pts:http";
+
+const url = "http://example.com/";
+interface Narrow { headers?: HeadersInit; note?: string }
+function attempt(label: string, make: () => string): void {
+    try {
+        console.log(label, make());
+    } catch (e) {
+        console.log(label, (e as Error).name, (e as Error).message);
+    }
+}
+
+const numberMethod = { note: "n", method: 5 };
+const viaNumber: Narrow = numberMethod;
+attempt("method-number", () => new Request(url, viaNumber).method);
+
+const numberBody = { note: "b", method: "POST", body: 42 };
+const viaBody: Narrow = numberBody;
+attempt("body-number", () => new Request(url, viaBody).method);
+
+interface StatusText { headers?: HeadersInit; note?: string }
+const textStatus = { note: "s", status: "201" };
+const viaStatus: StatusText = textStatus;
+attempt("status-string", () => String(new Response(null, viaStatus).status));
+
+const fine = { note: "f", method: "PUT" };
+const viaFine: Narrow = fine;
+attempt("method-string", () => new Request(url, viaFine).method);
+
+// expect:
+// method-number TypeError Expected string | undefined, got number
+// body-number TypeError Expected null | string | undefined, got number
+// status-string TypeError Expected number | undefined, got string
+// method-string PUT

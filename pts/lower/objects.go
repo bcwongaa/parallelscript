@@ -1603,7 +1603,7 @@ func (l *lowerer) headersInitValue(value ir.Expr, u *ir.Union, node *ast.Node) (
 
 // dynamicHeadersInit converts value, a dynamic value, to u, a HeadersInit whose record
 // member is record. An object of the program's that is not u's Headers is copied into a
-// new record as a typed one is (headersFromObject: its own string properties in its
+// new record as a typed one is (headersFromObject: its own properties as strings, in its
 // order, getters called, an Error's inherited name and message left out, H16). A Headers,
 // a hash-map object, a list of pairs or undefined converts as dynamic data does.
 func (l *lowerer) dynamicHeadersInit(value ir.Expr, u *ir.Union, record *ir.MapType, node *ast.Node) ir.Expr {

@@ -1,0 +1,42 @@
+// A `headers` member that the value's type doesn't declare is read by name at run time
+// (H16 review 9), then walked as a header record. Node converts each value of that record
+// to a string, so a number, a boolean, null or an object is a header, not left out
+// (H16 review 10, F1).
+import { Headers, Request, Response } from "pts:http";
+
+const url = "http://example.com/";
+const names = ["a", "b", "c", "d", "e", "f"];
+function show(label: string, headers: Headers): void {
+    console.log(label, names.map((name) => `${name}=${headers.has(name) ? JSON.stringify(headers.get(name)) : "-"}`).join(" "));
+}
+
+interface Narrow { method?: string; note?: string }
+const mixed = { note: "n", headers: { a: 1, b: true, c: null, d: undefined, e: "s", f: { toString() { return "obj"; } } } };
+const narrow: Narrow = mixed;
+show("request", new Request(url, narrow).headers);
+
+interface StatusOnly { status?: number }
+const sized = { status: 201, headers: { "content-length": 0, "x-count": 3, "x-ratio": 0.5 } };
+const statusOnly: StatusOnly = sized;
+const response = new Response(null, statusOnly);
+console.log("response", response.status, response.headers.get("content-length"), response.headers.get("x-count"), response.headers.get("x-ratio"));
+
+const getters = { note: "g", headers: { get a() { return 7; }, get b() { return false; }, get e() { return "t"; } } };
+const viaGetters: Narrow = getters;
+show("getters", new Request(url, viaGetters).headers);
+
+class Counted { count = 3; #hidden = 9; label = "c"; peek(): number { return this.#hidden; } }
+const counted = { note: "k", headers: new Counted() };
+const viaClass: Narrow = counted;
+const classHeaders = new Request(url, viaClass).headers;
+console.log("class", classHeaders.get("count"), classHeaders.get("label"), classHeaders.has("#hidden"), classHeaders.has("hidden"), counted.headers.peek());
+
+const loose: any = { a: 2, b: null, e: "u" };
+show("any", new Headers(loose));
+
+// expect:
+// request a="1" b="true" c="null" d="undefined" e="s" f="obj"
+// response 201 0 3 0.5
+// getters a="7" b="false" c=- d=- e="t" f=-
+// class 3 c false false 9
+// any a="2" b="null" c=- d=- e="u" f=-

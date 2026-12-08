@@ -1318,9 +1318,9 @@ var (
 	// Object.is (D-086).
 	ValueKeyArray = &Builtin{Name: "Object.keys", Params: []Type{Value}, Result: StringArray}
 	ObjectAssign  = &Builtin{Name: "Object.assign", Params: []Type{Value, ValueArray}, Result: Void}
-	// HeadersFromObject copies an object's own string properties into the record it is
-	// given, in the object's property order, calling getters. A present undefined is the
-	// header "undefined"; an absent optional is skipped (H16). The arguments are the
+	// HeadersFromObject copies an object's own properties, each as ToString gives it, into
+	// the record it is given, in the object's property order, calling getters. A present
+	// undefined is the header "undefined"; an absent optional is skipped (H16). The arguments are the
 	// record and the object. Callers build the call by hand, so cgen emits each argument
 	// as its own C type: pts_map * and pts_value.
 	HeadersFromObject = &Builtin{Name: "headers from object", Params: []Type{Value, Value}, Result: Void}

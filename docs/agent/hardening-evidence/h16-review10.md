@@ -96,4 +96,51 @@ For `flag ? plain : { method: "DELETE" }`, the message is "converting {body?: �
 
 ## Parent disposition (2026-12-09)
 
-In progress. F1 is a silent wrong value in H16's own scope, so the parent treats this round as NOT READY and fixes it before acceptance; F3 is a cost the delta added and is fixed with it.
+F1 is a silent wrong value in H16's own scope, so the parent counts this round as NOT READY and fixes it before acceptance. F3 is a cost the delta added and is fixed with it. Parent probes: `h16-review10-parent-probes.tar.gz` (22 members, `parent10/README.txt`; no private key).
+
+### F1: confirmed, fixed (C393)
+
+The parent's RED is `run/fetch_init_undeclared_header_values.pts` on `91ae9eb4b`: all five lines are wrong. For example, `request a=- b=- c=- d="undefined" e="s" f=-` where Node prints `request a="1" b="true" c="null" d="undefined" e="s" f="obj"`, and `response 201 null null null` where Node prints `response 201 0 3 0.5`. A class instance's number field (`class 3 …`) and `new Headers(anyValue)` lost values the same way.
+
+`pts_headers_from_object` (`pts/runtime/src/map.c`) now turns every own property into a header with JS ToString (`pts_value_to_string`): typed number, boolean and sized-integer fields (`pts_value_of_slot`), object fields, dynamic values and getter results. An object's `toString()` runs, as Node's ByteString conversion runs it. A present undefined is still `"undefined"`, an absent optional (or a NULL pointer slot) still nothing, and an Error's inherited `name` and `message` are still skipped. A setter-only accessor is now the header `"undefined"`, which is what Node reads from it. The Headers constructor then validates each value, as before.
+
+With the fix the test prints Node's five lines. The walk now also gives an Error's `cause` and an AggregateError's `errors` as headers. Node includes those too, and also the Error's own `stack`, whose newlines make Node throw "invalid header value". That divergence predates this change: C401, H29, with C382 and C385.
+
+### F2: confirmed; intentional (C394, D-239)
+
+A member of another type that a narrow type hides throws D-070's TypeError. The same object given through `any` throws in every version, and D-239 keeps the two paths the same. Node converts such a member. `run/fetch_init_undeclared_member_types.pts` locks the TypeErrors (`method: 5`, `body: 42`, `status: "201"`) and a member of the right type. Naming the member in the run-time message is H22's ("name failing … fields"). REVIEW_LATER lists the choice.
+
+### F3: confirmed, fixed (C395)
+
+`Response.json` now builds its response with a null body. The constructor checks the status, then fills the headers once from `init.headers`. `json` then adds `content-type: application/json` if the headers have none, and stores the body. `#body` is no longer `readonly`; it is private, so programs can't see the change. `responseStatus` is inlined back into the constructor, which is its only caller.
+
+Callgrind (`PTS_THREADS=1`, 20,000 calls of `perf01-json.pts`):
+
+| version | perf01 (Response.json) | perf03 (constructor) |
+|---|---|---|
+| `91ae9eb4b` | 491,887,710 | 209,294,727 |
+| fix | 277,796,847 | 209,218,740 |
+
+The fix is back to `a302033b4`'s 277,856,997.
+
+### F4: noted on C391 (H29)
+
+The test's message names RequestInit's whole copy shape. H29's conversion of the conditional will replace it, and the test with it.
+
+### F5: deferred (C396 → H27)
+
+Skipping the run-time reads for a class with no subclasses needs whole-program subclass knowledge, which the lowering doesn't keep when it lowers a copy. Programs already behave correctly, so under the 2026-10-22 time-box rule this is `DEFERRED.md#h16`, owned by H27.
+
+### The reviewer's pre-existing list
+
+- **UBSan `-fsanitize=function`:** C397 → H20. No CI job runs TestRun under `sanitize`; the nightly uses `publication`.
+- **http library validation:** C398 → H29.
+- **Spread of an interface-typed value:** C399 → H29.
+- **JSON data copied to a narrow interface:** C400, intentional under D-071, listed in REVIEW_LATER.
+
+### Tests run on the follow-up
+
+- `TestRun` for the 12 fetch, Request and Response tests (including the two new ones) passes.
+- `TestHTTPServer`, `TestExampleAPIServer` and the 70 `TestRun/docs/` subtests pass.
+- `TestRuntimeUnitTestsPassUnderSanitizers` passes for `map_test.c`, `dynamic_test.c`, `object_test.c` and `error_test.c`.
+- `go test ./pts/lower/ ./pts/cgen/` passes.
