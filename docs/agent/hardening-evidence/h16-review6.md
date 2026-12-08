@@ -98,3 +98,71 @@ Callgrind instruction counts (`perf/callgrind.txt`):
 Sources:
 - [Node.js Headers / undici](https://github.com/nodejs/undici)
 
+
+## Parent disposition (2026-12-08)
+
+Both findings are in H16's scope and pre-existing (`9f3382b8c7`, before H16 started). Finding 1 is a memory-safety bug, so H16 is not accepted with it open. Finding 2 is fixed with it, and so is the reviewer's "not finding" f01: ResponseInit variables, which take the same machinery. Finding 3 is partly fixed. The delta `8b025195d` had no blocking issue of its own.
+
+### Finding 1: confirmed, fixed
+
+The parent replayed all 24 `crash/` probes. c04, c06, c07, c12, c13, u01, u02 and u08 exited 139 on HEAD, on `ab9ee1ec1` and on `8b025195d`. Root causes:
+
+- `new Headers(arr[0])`, `headers: arr[0]` and `list.at(0)`: an element read where undefined goes is read dynamically (undefined past the end) and converted to the contextual `HeadersInit | undefined`.
+- `list.find(…)` and `list.pop()`: the result is a dynamic value that the typed source is trusted to hold.
+
+Both reach `convert`'s trusting case: "a dynamic value tsc types as the union that its typed source holds" became a bare `ToUnion`. A plain `{ z: string }` object is no member of HeadersInit (its record member is a hash map), so the Headers constructor read the shape's string field as a record's table (`has_array_index_key`, `map.c:578`).
+
+`convert` now sends a dynamic value bound for a HeadersInit union, or for a union holding RequestInit or ResponseInit, through a copy instead (`copiesFetchInit`):
+
+- **HeadersInit (`dynamicHeadersInit`):** an object of the program's (new builtin `ValueIsProgramObject`, `pts_value_is_program_object`) that is not the union's `Headers` is copied by the same header walk as a typed object. The walk calls getters and leaves out an Error's inherited name and message. A Headers, a hash-map object, a list of pairs or undefined converts as dynamic data does. The runtime's `convert_record` would have dropped a getter, so it is not used for these objects.
+- **RequestInit and ResponseInit:** the dynamic copy (`dynamicConversion`), so `new Request(url, inits[0])` with a nested headers object (c10) works.
+
+`run/request_init_element_headers.pts` (18 lines) is RED on HEAD (exit 139, no output) and GREEN now; Node 24 prints the same 18 lines. Every `crash/` probe now matches Node except c09, which tsc rejects (TS2345: an interface without an index signature is not a HeadersInit; Node runs the JS).
+
+### Finding 2: confirmed, fixed together with f01
+
+`adaptRequestInit` is now `adaptFetchInit`. `fetchInit` gives RequestInit's read order (body, headers, method, redirect, signal) or ResponseInit's (headers, status, statusText, checked against Node 24 with logging getters: `headers status statusText`). Its diagnostics name the dictionary, for example "ResponseInit's `headers` does not accept …".
+
+f01, f03, g01 and g07 now run and match Node: `201 1`, `201 made1 1`, `g01 201 1` and `g07 203 t1 1`. `run/response_init_variables.pts` (8 lines) covers:
+
+- a variable with a headers object, and getters in Node's order;
+- a fresh literal's getter and an array element;
+- an extra field, a class instance and an annotated optional type;
+- `Response.json` with a variable.
+
+On HEAD it stops at PTS1001, including one naming `object8`. Node prints the same 8 lines.
+
+Not fixed: r06, `{ status: "201" } as any`. Node's WebIDL coerces the string, while PTS's checked `any` boundary throws TypeError (D-070). That is intentional.
+
+### Found by the parent: H16's literal copy (regression of H16, fixed)
+
+The emit-c sweep of this follow-up against `8b025195d` showed that a fresh RequestInit literal was copied a second time. `objectCast` copies RequestInit "even when the value already provides it", so the literal already built in the copy shape was copied again. That costs an allocation per Request built from a literal, and per Response once ResponseInit takes the copy. It also changes what the program sees: `const qi: RequestInit = { body: "b", method: "POST" }` printed `{"method":"POST","body":"b"}` with `Object.keys` `method,headers,body,redirect,signal` on `ab9ee1ec1`, HEAD and `8b025195d`. Node and `9f3382b8c7`, before H16, print `{"body":"b","method":"POST"}` and `body,method`.
+
+`adaptFetchInit` now casts a value whose type is the copy's own shape as it is: its fields are already the dictionary's, and it has no getters to read in order. `response_init_variables.pts` locks `request-literal` and `response-literal`. In the sweep, every remaining difference from `8b025195d` is one of these:
+
+- a `name`/`message` wrapper dropped for a class receiver that is not an Error;
+- a literal copy that is gone;
+- renumbered temporaries;
+- a copy shape's descriptor lines (ResponseInit's copy shape is new).
+
+### Finding 3: partly fixed
+
+`fieldStore` wraps a store to a field named `name` or `message` only when the receiver may be an Error: an interface, or a class whose parent chain reaches a native error class (`mayBeError`). Callgrind, `ab9ee1ec1` against now:
+
+| probe | base | now |
+|---|---|---|
+| `pname` | 110,886,191 | 110,881,515 |
+| `perfsmall` | 110,885,707 | 110,881,250 |
+| `perfopt` | 724,853,806 | 728,858,122 |
+| `poptname` | 384,857,572 | 402,857,983 |
+| `perr` | 2,268,643,180 | 2,215,611,950 |
+| `pdyn` | 743,853,515 | 780,858,486 |
+
+- **`pdyn`'s extra 33M** is all in glibc's `strcmp` (93M against 60M), in the field-name lookup of `pts_dynamic_set`. That count depends on where static strings fall relative to page boundaries. The `8b025195d` binary, whose C is identical, also measures 780,858,4xx here, while the reviewer measured 747,853,809. Without `strcmp` the difference is +4.0M: two instructions per dynamic string store in `pts_storable`'s string arm, as the reviewer found.
+- **Kept, measured costs:**
+  - `poptname`: `pts_error_own_value` at an optional store through an interface to `name` or `message`. `pts_optional_set_slow` converts a string slot only when the property has a check, so a `{ name?: any }` store needs the call-site copy.
+  - The string-arm test for every dynamic string store, which can reach an Error's slot.
+
+### Not findings
+
+The parent agrees with the reviewer's list. j01 (`{ get z() {…} } as Record<string, string>`) is the general cast message, which prints an accessor shape as `object6`. That is H22's objectN work and not RequestInit's; the same literal with no cast now gets the hash-map message. C382 and C383 are already mapped to H29.

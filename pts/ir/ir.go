@@ -1324,7 +1324,11 @@ var (
 	// record and the object. Callers build the call by hand, so cgen emits each argument
 	// as its own C type: pts_map * and pts_value.
 	HeadersFromObject = &Builtin{Name: "headers from object", Params: []Type{Value, Value}, Result: Void}
-	ValueSameValue    = &Builtin{Name: "Object.is", Params: []Type{Value, Value}, Result: Bool}
+	// ValueIsProgramObject reports whether a value is an object of a descriptor the program
+	// makes (a class's instance, a literal's shape): not an array, a tuple, a hash-map
+	// object, a map or set, or the runtime's own. HeadersFromObject copies such an object (H16).
+	ValueIsProgramObject = &Builtin{Name: "is program object", Params: []Type{Value}, Result: Bool}
+	ValueSameValue       = &Builtin{Name: "Object.is", Params: []Type{Value, Value}, Result: Bool}
 	// The iteration protocol (D-109): IteratorOpen is an iterator over an iterable (its
 	// second argument the iterable's source text, for TypeError); IteratorResume resumes
 	// one as next(v), throw(v) or return(v) do (its I32 argument a ResumeMode) and reports

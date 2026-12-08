@@ -1,0 +1,63 @@
+// ResponseInit takes the copy RequestInit does (H16): a variable, an element or a class
+// instance whose fields are subtypes, a headers object copied into HeadersInit's record,
+// and getters read once in Node's order (headers, status, statusText). These were
+// PTS1001 naming an objectN, or a TypeError for a nested headers object (review 6).
+import { Request, Response, type RequestInit, type ResponseInit } from "pts:http";
+
+const withHeaders = { status: 201, headers: { a: "1" } };
+const varHeaders = new Response("x", withHeaders);
+console.log("var-headers", varHeaders.status, varHeaders.headers.get("a"));
+
+const order: string[] = [];
+const getters = {
+    get headers() { order.push("headers"); return { b: "2" }; },
+    get status() { order.push("status"); return 202; },
+    get statusText() { order.push("statusText"); return "made"; },
+};
+const fromGetters = new Response("x", getters);
+console.log("getters", order.join(" "), fromGetters.status, fromGetters.statusText, fromGetters.headers.get("b"));
+
+let made = 0;
+const literalGetter = new Response("x", { status: 203, get statusText() { made += 1; return "t" + made; } });
+console.log("literal-getter", literalGetter.status, literalGetter.statusText, made);
+
+const inits = [{ status: 204, headers: { c: "3" } }];
+const fromElement = new Response(null, inits[0]);
+console.log("element", fromElement.status, fromElement.headers.get("c"));
+
+const extra = { status: 205, statusText: "reset", note: 1 };
+const withExtra = new Response(null, extra);
+console.log("extra-field", withExtra.status, withExtra.statusText);
+
+class Options {
+    status = 206;
+    headers = { d: "4" };
+}
+const fromClass = new Response("x", new Options());
+console.log("class", fromClass.status, fromClass.headers.get("d"));
+
+const annotated: { status?: number; headers?: Record<string, string> } = { headers: { e: "5" } };
+const fromAnnotated = new Response("x", annotated);
+console.log("annotated", fromAnnotated.status, fromAnnotated.headers.get("e"));
+
+const json = Response.json({ ok: true }, withHeaders);
+console.log("json", json.status, json.headers.get("a"), json.headers.get("content-type"));
+
+// A literal made of the dictionary's own shape is passed as it is, not copied again: a
+// second copy listed the fields it leaves out and reordered the rest.
+const requestLiteral: RequestInit = { body: "b", method: "POST" };
+console.log("request-literal", JSON.stringify(requestLiteral), Object.keys(requestLiteral).join(","), new Request("http://example.com/", requestLiteral).method);
+const responseLiteral: ResponseInit = { headers: { f: "6" }, status: 207 };
+console.log("response-literal", JSON.stringify(responseLiteral), Object.keys(responseLiteral).join(","), new Response(null, responseLiteral).status);
+
+// expect:
+// var-headers 201 1
+// getters headers status statusText 202 made 2
+// literal-getter 203 t1 1
+// element 204 3
+// extra-field 205 reset
+// class 206 4
+// annotated 200 5
+// json 201 1 application/json
+// request-literal {"body":"b","method":"POST"} body,method POST
+// response-literal {"headers":{"f":"6"},"status":207} headers,status 207

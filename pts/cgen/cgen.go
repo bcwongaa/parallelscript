@@ -1694,6 +1694,7 @@ var builtinFunctions = map[*ir.Builtin]string{
 	ir.ValueKeyArray:               "pts_value_key_array",
 	ir.ObjectAssign:                "pts_object_assign",
 	ir.HeadersFromObject:           "pts_headers_from_object",
+	ir.ValueIsProgramObject:        "pts_value_is_program_object",
 	ir.ValueSameValue:              "pts_value_same_value",
 	ir.ValueFreeze:                 "pts_value_freeze",
 	ir.IteratorOpen:                "pts_iterator_open",

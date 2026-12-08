@@ -1078,6 +1078,15 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 		return l.dynamicConversion(value, target, node) // an element of a recursive type's array, which may be any object (D-089)
 	case isUnion(target) && value.Type() == ir.Value && !l.trustsDynamic(value) && l.prepareCheckedUnion(target.(*ir.Union), node):
 		return &ir.FromUnion{X: value, To: target} // checked, as into other typed places (D-192)
+	case isUnion(target) && value.Type() == ir.Value && copiesFetchInit(target.(*ir.Union)):
+		// An object of strings that a typed source holds (`list.find(…)`, `arr[i]` where
+		// undefined goes) is no member of a HeadersInit as it is, nor is an object with
+		// such a `headers` a RequestInit or ResponseInit: copied as dynamic data is, not
+		// taken as the union (H16).
+		if record := headersInitRecord(target.(*ir.Union)); record != nil {
+			return l.dynamicHeadersInit(value, target.(*ir.Union), record, node)
+		}
+		return l.dynamicConversion(value, target, node)
 	case isUnion(target) && value.Type() == ir.Value:
 		// A dynamic value tsc types as the union that its typed source holds (`a.find(…)`'s), or
 		// one of a union with a member that no check describes yet, as before.
@@ -1113,6 +1122,22 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 		l.notSupportedYet(node, fmt.Sprintf("converting %s to %s is", value.Type(), target))
 		return nil
 	}
+}
+
+// copiesFetchInit reports whether u is a HeadersInit or has a RequestInit or ResponseInit
+// member, whose values a typed source's object may only become by a copy (H16).
+func copiesFetchInit(u *ir.Union) bool {
+	if headersInitRecord(u) != nil {
+		return true
+	}
+	return slices.ContainsFunc(u.Members, func(m ir.Type) bool {
+		iface, ok := m.(*ir.Interface)
+		if !ok {
+			return false
+		}
+		_, readOrder := fetchInit(iface)
+		return readOrder != nil
+	})
 }
 
 // holdsDynamicData reports whether a member of u is dynamic data (isDynamicData), which a

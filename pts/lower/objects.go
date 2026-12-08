@@ -1051,12 +1051,12 @@ func (l *lowerer) valueProperty(node *ast.Node, object ir.Expr) ir.Expr {
 // (classCast), or an interface whose members the object provides with the same types
 // (provides), so that every access through the interface finds a member it can use as is.
 func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr {
-	// RequestInit is a copy even when the value already provides it (H16). An exact getter
+	// RequestInit and ResponseInit are copies even when the value already provides them (H16). An exact getter
 	// (`get body(): string | null | undefined`) provides the field, so the interface cast
 	// would keep the getter and the constructor would read it in its own order; a getter
 	// plus another field is the same cast, and then the relaxed check names an objectN.
 	if iface, isInterface := target.(*ir.Interface); isInterface {
-		if adapted, ok := l.adaptRequestInit(value, iface, node); ok {
+		if adapted, ok := l.adaptFetchInit(value, iface, node); ok {
 			return adapted
 		}
 	}
@@ -1084,8 +1084,8 @@ func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.E
 		// converts with a check as a dynamic value does (C223), keeping the object where its
 		// layout provides the type.
 		return l.checkedConversion(value, target, node)
-	} else if adapted, ok := l.adaptRequestInit(value, target.(*ir.Interface), node); ok {
-		return adapted // a copy whose fields are RequestInit's, including ones the variable held more narrowly (H16)
+	} else if adapted, ok := l.adaptFetchInit(value, target.(*ir.Interface), node); ok {
+		return adapted // a copy whose fields are RequestInit's or ResponseInit's, including ones the variable held more narrowly (H16)
 	} else {
 		l.notSupportedYet(node, fmt.Sprintf("using a `%s` as a `%s`, whose `%s` it doesn't provide with the same types, is", value.Type(), target, missing))
 		return nil
@@ -1094,21 +1094,22 @@ func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.E
 	return nil
 }
 
-// adaptRequestInit copies value into an object of iface's copy shape when iface is
-// RequestInit and value is a shape, a class instance or an object type whose present
-// fields convert to RequestInit's (H16). A variable keeps its own field types (`body:
+// adaptFetchInit copies value into an object of iface's copy shape when iface is
+// RequestInit or ResponseInit (fetchInit) and value is a shape, a class instance or an
+// object type whose present fields convert to its fields (H16). A variable keeps its own field types (`body:
 // string` where `body?: string | null` is expected, a headers object where HeadersInit
 // is), so the exact interface cast does not apply; the copy holds each field as
 // RequestInit does, and drops fields RequestInit does not declare. A fresh literal's
 // getter is called, not left out: the shape holds the getter's closure, not a value
-// (D-045). The reads run in the order Node's Request reads them (body, headers, method,
-// redirect, signal), into locals, and the shape is then built from those: its own slot
-// order is the declaration order, and a getter that counts reads would otherwise store
-// a different body. ok is false when iface is not RequestInit or value is not such an
-// object, so the caller reports the ordinary cast. A field that does not convert is
+// (D-045). The reads run in the order Node's Request or Response reads them (body,
+// headers, method, redirect, signal; headers, status, statusText), into locals, and the
+// shape is then built from those: its own slot order is the declaration order, and a
+// getter that counts reads would otherwise store a different body. ok is false when
+// iface is neither or value is not such an object, so the caller reports the ordinary cast. A field that does not convert is
 // reported here, naming that field, and the result is nil.
-func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast.Node) (ir.Expr, bool) {
-	if !isRequestInit(iface) {
+func (l *lowerer) adaptFetchInit(value ir.Expr, iface *ir.Interface, node *ast.Node) (ir.Expr, bool) {
+	kind, readOrder := fetchInit(iface)
+	if readOrder == nil {
 		return nil, false
 	}
 	switch from := value.Type().(type) {
@@ -1123,6 +1124,9 @@ func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast
 	if what := l.copyShape(iface, node); what != "" || iface.Copy == nil {
 		return nil, false
 	}
+	if value.Type() == ir.Type(iface.Copy) {
+		return &ir.ClassCast{X: value, To: iface}, true // a literal made of the copy's shape: its fields are already the dictionary's, with no getter to read in order
+	}
 	local := l.newLocal("init", value.Type())
 	ref := &ir.LocalRef{Local: local}
 	fields := iface.Copy.Orders[iface.CopyOrder]
@@ -1132,7 +1136,7 @@ func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast
 		value ir.Expr
 	}
 	var reads []readValue
-	for _, index := range requestInitReadOrder(fields) {
+	for _, index := range fetchInitReadOrder(fields, readOrder) {
 		field := fields[index]
 		read := propertyOf(ref, field.Name)
 		if read == nil {
@@ -1140,14 +1144,14 @@ func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast
 		}
 		if read == nil {
 			if requestMemberUnusable(value.Type(), field.Name) {
-				l.report(diagnostic.At(node, diagnostic.NotSupportedYet, "RequestInit's `%s` does not accept a method", field.Name))
+				l.report(diagnostic.At(node, diagnostic.NotSupportedYet, "%s's `%s` does not accept a method", kind, field.Name))
 				return nil, true
 			}
 			values[index] = &ir.Absent{T: field.Type}
 			continue
 		}
 		if !l.requestFieldFits(read.Type(), field.Type) {
-			l.report(diagnostic.At(node, diagnostic.NotSupportedYet, "RequestInit's `%s` does not accept `%s`", field.Name, typeForDiagnostic(read.Type())))
+			l.report(diagnostic.At(node, diagnostic.NotSupportedYet, "%s's `%s` does not accept `%s`", kind, field.Name, typeForDiagnostic(read.Type())))
 			return nil, true
 		}
 		converted := l.convert(read, field.Type, node)
@@ -1166,16 +1170,16 @@ func (l *lowerer) adaptRequestInit(value ir.Expr, iface *ir.Interface, node *ast
 	return &ir.Bind{Local: local, Value: value, In: body}, true
 }
 
-// requestInitReadOrder is fields' indexes in the order Node's Request constructor reads
+// fetchInitReadOrder is fields' indexes in readOrder, the order Node's constructor reads
 // them, then any other field in its own order.
-func requestInitReadOrder(fields []*ir.Field) []int {
+func fetchInitReadOrder(fields []*ir.Field, readOrder []string) []int {
 	byName := make(map[string]int, len(fields))
 	for i, field := range fields {
 		byName[field.Name] = i
 	}
 	order := make([]int, 0, len(fields))
 	seen := make([]bool, len(fields))
-	for _, name := range []string{"body", "headers", "method", "redirect", "signal"} {
+	for _, name := range readOrder {
 		if i, ok := byName[name]; ok {
 			order = append(order, i)
 			seen[i] = true
@@ -1220,6 +1224,31 @@ func shapeGetter(source ir.Expr, name string) ir.Expr {
 	return &ir.CallValue{Callee: &ir.FieldRef{X: source, Field: getter}, Args: []ir.Expr{source}}
 }
 
+// fetchInit names iface and gives the order Node reads its members in (WebIDL's
+// dictionary order) when iface is RequestInit or ResponseInit; nil otherwise.
+func fetchInit(iface *ir.Interface) (string, []string) {
+	switch {
+	case isRequestInit(iface):
+		return "RequestInit", []string{"body", "headers", "method", "redirect", "signal"}
+	case isResponseInit(iface):
+		return "ResponseInit", []string{"headers", "status", "statusText"}
+	}
+	return "", nil
+}
+
+// isResponseInit reports whether iface is the Fetch ResponseInit: the three optional
+// fields, and no methods. An object type written with those fields is this interface.
+func isResponseInit(iface *ir.Interface) bool {
+	if len(iface.Methods) != 0 || len(iface.Fields) != 3 {
+		return false
+	}
+	headers, status, statusText := iface.Field("headers"), iface.Field("status"), iface.Field("statusText")
+	if headers == nil || status == nil || statusText == nil || !headers.Optional || !status.Optional || !statusText.Optional {
+		return false
+	}
+	return unionHolds(status.Type, ir.Number, ir.Undefined) && isOptionalString(statusText.Type) && headersInitRecord(headers.Type) != nil
+}
+
 // isRequestInit reports whether iface is the Fetch RequestInit: the five optional
 // fields, and no methods. An object type written with those same fields is this
 // interface (one interface per member list), so it takes the same copy.
@@ -1241,8 +1270,8 @@ func isRequestInit(iface *ir.Interface) bool {
 }
 
 // requestFieldFits reports whether a value of type from can be stored in a RequestInit
-// field of type target: it already is, every constituent it has is one target has, or
-// (for headers) it is an object of strings that becomes the record member.
+// or ResponseInit field of type target: it already is, every constituent it has is one
+// target has, or (for headers) it is an object of strings that becomes the record member.
 func (l *lowerer) requestFieldFits(from, target ir.Type) bool {
 	if from == target || holdsAsItIs(target, from) || classFits(from, target) {
 		return true
@@ -1479,6 +1508,30 @@ func (l *lowerer) headersInitValue(value ir.Expr, u *ir.Union, node *ast.Node) (
 		return &ir.Bind{Local: local, Value: value, In: cond}, true
 	}
 	return l.unionHeadersValue(value, objs, record, u, node)
+}
+
+// dynamicHeadersInit converts value, a dynamic value, to u, a HeadersInit whose record
+// member is record. An object of the program's that is not u's Headers is copied into a
+// new record as a typed one is (headersFromObject: its own string properties in its
+// order, getters called, an Error's inherited name and message left out, H16). A Headers,
+// a hash-map object, a list of pairs or undefined converts as dynamic data does.
+func (l *lowerer) dynamicHeadersInit(value ir.Expr, u *ir.Union, record *ir.MapType, node *ast.Node) ir.Expr {
+	local := l.newLocal("headers", ir.Value)
+	ref := &ir.LocalRef{Local: local}
+	converted := l.dynamicConversion(ref, u, node)
+	if converted == nil {
+		return nil
+	}
+	var headers *ir.Class // headersInitRecord found exactly one
+	for _, member := range u.Members {
+		if class, ok := member.(*ir.Class); ok {
+			headers = class
+		}
+	}
+	isObject := &ir.CallBuiltin{Builtin: ir.ValueIsProgramObject, Args: []ir.Expr{ref}}
+	plain := &ir.Logical{Op: ir.And, X: isObject, Y: &ir.Unary{Op: ir.Not, X: &ir.InstanceOf{X: ref, Class: headers}}}
+	copied := &ir.ToUnion{X: l.headersFromObject(ref, record), To: u}
+	return &ir.Bind{Local: local, Value: value, In: &ir.Conditional{Cond: plain, Then: copied, Else: converted}}
 }
 
 // hasMethodsOrAccessors reports whether t, or a member of t, is a plain shape with a

@@ -857,13 +857,28 @@ func isOptionalThroughInterface(t ir.Type, field *ir.Field) bool {
 	return ok && (field.Optional || field.Mixed)
 }
 
+// mayBeError reports whether an object of static type t may be an Error: an interface's
+// may, and a class's only if it derives from a native error class.
+func mayBeError(t ir.Type) bool {
+	class, ok := t.(*ir.Class)
+	if !ok {
+		return true
+	}
+	for ; class != nil; class = class.Parent {
+		if class.Builtin {
+			return true
+		}
+	}
+	return false
+}
+
 // fieldStore writes a store of value to a field of object, a reference of type t
 // (fieldRef), or to a property through an interface that a setter may provide (D-036),
 // or through an interface, to an optional property (D-066).
 func (e *emitter) fieldStore(object string, t ir.Type, field *ir.Field, value string) string {
 	// An Error's name or message that its prototype provides is a string marked inherited.
 	// A store of one keeps a copy, so the property it makes is own (H16).
-	errorText := field.Name == "name" || field.Name == "message"
+	errorText := (field.Name == "name" || field.Name == "message") && mayBeError(t)
 	if errorText && field.Type == ir.String {
 		value = "pts_error_own_string(" + value + ")"
 	}

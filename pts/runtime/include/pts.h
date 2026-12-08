@@ -1599,6 +1599,11 @@ bool pts_map_delete(pts_map *map, const void *key);
 pts_map *pts_record_set(pts_map *record, const void *key, const void *value);
 /* Copies object's own string properties into record, in the object's property order, calling getters. A present undefined is the header "undefined"; an absent optional is skipped (H16). Returns record. */
 pts_map *pts_headers_from_object(pts_map *record, pts_value object);
+/* Whether value is an object of a descriptor the program makes (a class's instance, a
+ * literal's shape), which pts_headers_from_object copies (H16). */
+static inline bool pts_value_is_program_object(pts_value value) {
+  return pts_value_is_object(value) && pts_unfrozen(pts_value_as_object(value)->type)->kind == PTS_KIND_OBJECT;
+}
 bool pts_record_delete(pts_map *record, const void *key);
 /* Sets in map each entry of source, a map of the same type, in its iteration order (JS's key order for a hash-map object): returns map. */
 pts_map *pts_map_assign(pts_map *map, pts_map *source);

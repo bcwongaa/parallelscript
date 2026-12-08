@@ -1,0 +1,64 @@
+// A header object, or a RequestInit holding one, that comes from an array element or a
+// call result is copied into HeadersInit's record as a variable's is (H16). These were
+// taken as the union as they were, so the Headers constructor read a literal's shape as
+// a hash-map object: a SIGSEGV (review 6 finding 1), a missing getter, or a TypeError
+// for a nested headers object.
+import { Request, Response, Headers } from "pts:http";
+
+const url = "http://example.com/notes";
+const list = [{ z: "1" }, { z: "2" }];
+console.log("element-ctor", new Headers(list[0]).get("z"));
+console.log("element-init", new Request(url, { method: "POST", headers: list[1] }).headers.get("z"));
+let i = 1;
+console.log("element-index", new Headers(list[i]).get("z"));
+console.log("element-response", new Response("x", { headers: list[0] }).headers.get("z"));
+console.log("find", new Request(url, { method: "POST", headers: list.find((h) => h.z === "2") }).headers.get("z"));
+console.log("find-response", new Response("x", { headers: list.find((h) => h.z === "1") }).headers.get("z"));
+console.log("at", new Headers(list.at(0)).get("z"));
+console.log("find-missing", [...new Request(url, { headers: list.find((h) => h.z === "9") }).headers].length);
+console.log("element-missing", [...new Headers(list[5])].length);
+const popped = [{ y: "3" }];
+console.log("pop", new Request(url, { headers: popped.pop() }).headers.get("y"));
+const byKey = new Map<string, { k: string }>([["one", { k: "4" }]]);
+console.log("map-get", new Request(url, { headers: byKey.get("one") }).headers.get("k"));
+
+// A getter runs once, as the header walk reads it.
+let reads = 0;
+const counted = [{ get g() { reads += 1; return "g" + reads; } }];
+console.log("element-getter", new Request(url, { headers: counted[0] }).headers.get("g"), reads);
+
+// Members of HeadersInit stay as they are.
+const headersList = [new Headers({ h: "5" })];
+console.log("headers-element", new Request(url, { headers: headersList.find(() => true) }).headers.get("h"));
+const pairsList: [string, string][][] = [[["p", "6"]]];
+console.log("pairs-element", new Request(url, { headers: pairsList.find(() => true) }).headers.get("p"));
+const records: Record<string, string>[] = [{ r: "7" }];
+console.log("record-pop", new Request(url, { headers: records.pop() }).headers.get("r"));
+
+// A RequestInit element whose headers is an object.
+const inits = [{ method: "PUT", headers: { a: "8" }, body: "b" }];
+const fromElement = new Request(url, inits[0]);
+console.log("init-element", fromElement.method, fromElement.headers.get("a"), await fromElement.text());
+const fromFind = new Request(url, inits.find(() => true));
+console.log("init-find", fromFind.method, fromFind.headers.get("a"));
+console.log("init-missing", new Request(url, inits[3]).method);
+
+// expect:
+// element-ctor 1
+// element-init 2
+// element-index 2
+// element-response 1
+// find 2
+// find-response 1
+// at 1
+// find-missing 0
+// element-missing 0
+// pop 3
+// map-get 4
+// element-getter g1 1
+// headers-element 5
+// pairs-element 6
+// record-pop 7
+// init-element PUT 8 b
+// init-find PUT 8
+// init-missing GET
