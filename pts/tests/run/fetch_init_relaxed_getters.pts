@@ -1,0 +1,56 @@
+// A value whose type holds RequestInit or ResponseInit stays that object (H16 review 7),
+// unless some object of its type has a getter for one of the dictionary's fields: then a
+// relaxed cast can't read it, and the value is copied where it becomes the dictionary
+// type instead of failing to compile (H16 review 8). Response.json reads its dictionary
+// once, in Node's order.
+import { Request, Response, type RequestInit, type ResponseInit } from "pts:http";
+
+const url = "http://example.com/notes";
+
+let n = 0;
+const getterView = { get method() { n += 1; return "PUT" + n; }, note: "x" };
+const view: { method: string; note: string } = getterView;
+const viaView: RequestInit = view;
+console.log("view", new Request(url, viaView).method, new Request(url, view).method, n);
+
+// The getter literal is elsewhere in the program; the plain object only shares its type.
+type Opts = { method: string; note: string };
+const plainOpts: Opts = { method: "PUT", note: "a" };
+function send(init: RequestInit): string {
+    return new Request(url, init).method;
+}
+console.log("plain", send(plainOpts));
+const getterOpts: Opts = { get method() { return "POST"; }, note: "b" };
+console.log("getter", getterOpts.method, send(getterOpts));
+
+let s = 0;
+const getterStatus = { get status() { s += 1; return 200 + s; }, tag: "r" };
+const statusView: { status: number; tag: string } = getterStatus;
+const viaStatusView: ResponseInit = statusView;
+console.log("response-view", new Response(null, viaStatusView).status, new Response(null, statusView).status, s);
+
+let reads: string[] = [];
+const exactInit: ResponseInit = {
+    get headers(): HeadersInit | undefined { reads.push("headers"); return { "x-h": "1" }; },
+    get status(): number | undefined { reads.push("status"); return 201; },
+    get statusText(): string | undefined { reads.push("statusText"); return "made"; },
+};
+reads = [];
+const json = Response.json({ a: 1 }, exactInit);
+console.log("json", reads.join(" "), json.status, json.statusText, json.headers.get("x-h"), json.headers.get("content-type"));
+console.log("json-type", Response.json(1, { headers: { "content-type": "text/x" } }).headers.get("content-type"), Response.json(1).headers.get("content-type"));
+reads = [];
+try {
+    Response.json(undefined, exactInit);
+} catch (e) {
+    console.log("json-undefined", reads.join(" "), (e as Error).name, (e as Error).message);
+}
+
+// expect:
+// view PUT1 PUT2 2
+// plain PUT
+// getter POST POST
+// response-view 201 202 2
+// json headers status statusText 201 made 1 application/json
+// json-type text/x application/json
+// json-undefined headers status statusText TypeError Value is not JSON serializable

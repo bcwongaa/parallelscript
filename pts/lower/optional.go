@@ -271,6 +271,57 @@ type relaxedCast struct {
 	// The code it is in (here), which a report of it is of, as one where it is lowered would
 	// be (C176): it is checked after lowering.
 	use use
+	// What a cast to RequestInit or ResponseInit becomes instead of failing (H16).
+	copy *fetchInitCopy
+}
+
+// fetchInitCopy is what a relaxed cast to RequestInit or ResponseInit becomes when values
+// of its type may refer to an object that holds one of the dictionary's fields by a getter
+// (fetchInitFallback): cast's value becomes object, a copy of it in the dictionary's copy
+// shape, whose own relaxed casts (relaxed) are then checked too.
+type fetchInitCopy struct {
+	cast    *ir.ClassCast
+	object  ir.Expr
+	relaxed []relaxedCast
+}
+
+// copyUnheldFetchInits makes each relaxed cast that checkRelaxedCasts would report, and
+// that has a copy, take the copy: the place then holds a copy made where the value
+// converts, as where the value's own type has a getter (C384). It runs before the dynamic
+// types are prepared, which the copies' code may need.
+func (l *lowerer) copyUnheldFetchInits(funcs []*ir.Func) {
+	if !slices.ContainsFunc(l.relaxedCasts, func(cast relaxedCast) bool { return cast.copy != nil }) {
+		return
+	}
+	sources, _ := l.interfaceCasts(funcs)
+	live := map[*ir.ClassCast]bool{} // a cast the code still holds: not in a dropped trial's function, nor replaced
+	for _, fn := range funcs {
+		if fn.Body != nil {
+			ir.Walk(fn.Body.Stmts, func(ir.Stmt) {}, func(x ir.Expr) {
+				if cast, ok := x.(*ir.ClassCast); ok {
+					live[cast] = true
+				}
+			})
+		}
+	}
+	var kept []relaxedCast
+	for _, cast := range l.relaxedCasts {
+		if cast.copy == nil || !live[cast.copy.cast] || !l.failsRelaxedCast(cast, sources) {
+			kept = append(kept, cast)
+			continue
+		}
+		cast.copy.cast.X = cast.copy.object
+		kept = append(kept, cast.copy.relaxed...)
+	}
+	l.relaxedCasts = kept
+}
+
+// failsRelaxedCast reports whether values of cast's type may refer to an object that holds
+// one of its interface's optional properties some other way (checkRelaxedCasts).
+func (l *lowerer) failsRelaxedCast(cast relaxedCast, sources map[*ir.Interface][]ir.Type) bool {
+	return slices.ContainsFunc(l.concreteTypes(cast.from, sources, map[ir.Type]bool{}), func(object ir.Type) bool {
+		return unheld(object, cast.to) != nil
+	})
 }
 
 // holdsOptionally reports whether values of type t may be used as an interface whose

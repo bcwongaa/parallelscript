@@ -267,6 +267,7 @@ lowering:
 		}
 	}
 	result.Funcs = append(result.Funcs, l.lowered...)
+	l.copyUnheldFetchInits(result.Funcs)
 	l.prepareDynamicTypes(result.Funcs)
 	result.Classes = append(orderedByParent(slices.Concat(l.builtinClasses, l.classList, l.instanceClasses)), l.shapeList...)
 	result.Interfaces = l.interfaceList

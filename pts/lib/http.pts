@@ -353,7 +353,8 @@ export class Response {
     readonly redirected: boolean;
     readonly #body: string | null;
 
-    constructor(body: string | null = null, init?: ResponseInit, received?: Received) {
+    // bodyType is the content type a body gets when init's headers have none (Response.json's).
+    constructor(body: string | null = null, init?: ResponseInit, received?: Received, bodyType: string = "text/plain;charset=UTF-8") {
         this.#body = body;
         if (received !== undefined) {
             this.status = received.status;
@@ -378,7 +379,7 @@ export class Response {
         this.url = "";
         this.redirected = false;
         if (body !== null && !this.headers.has("content-type")) {
-            this.headers.set("content-type", "text/plain;charset=UTF-8");
+            this.headers.set("content-type", bodyType);
         }
     }
 
@@ -394,12 +395,18 @@ export class Response {
         return JSON.parse(this.#body ?? "");
     }
 
-    // A response whose body is data as JSON, with the content type application/json unless init gives one.
+    // A response whose body is data as JSON, with the content type application/json unless
+    // init gives one. As in Node, init's members are read once, in its order, before data is
+    // serialized (H16), and data that has no JSON text is a TypeError.
     static json(data: any, init?: ResponseInit): Response {
-        const response = new Response(JSON.stringify(data), init);
-        if (init === undefined || !new Headers(init.headers).has("content-type")) {
-            response.headers.set("content-type", "application/json");
+        const headers = init?.headers;
+        const status = init?.status;
+        const statusText = init?.statusText;
+        const text: string | undefined = JSON.stringify(data); // undefined for data that has no JSON text
+        if (text === undefined) {
+            throw new TypeError("Value is not JSON serializable");
         }
+        const response = new Response(text, { headers, status, statusText }, undefined, "application/json");
         pts_publish();
         return response;
     }

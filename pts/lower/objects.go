@@ -1072,16 +1072,21 @@ func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.E
 		}
 	} else if missing := unprovided(value.Type(), target.(*ir.Interface)); missing == "" {
 		return l.interfaceCast(value, target.(*ir.Interface), node)
-	} else if holdsOptionally(value.Type(), target.(*ir.Interface)) {
-		if l.accessorProvides(node, target.(*ir.Interface)) {
+	} else if iface := target.(*ir.Interface); holdsOptionally(value.Type(), iface) {
+		if l.accessorProvides(node, iface) {
 			// A getter for one of the fields, which a relaxed cast to RequestInit or
 			// ResponseInit can't read as the value it holds: a copy (H16).
-			if adapted, ok := l.adaptFetchInit(value, target.(*ir.Interface), node); ok {
+			if adapted, ok := l.adaptFetchInit(value, iface, node); ok {
 				return adapted
 			}
 		}
-		l.relaxedCasts = append(l.relaxedCasts, relaxedCast{from: value.Type(), to: target.(*ir.Interface), node: node, in: l.function, use: l.here()})
-		return l.interfaceCast(value, target.(*ir.Interface), node)
+		cast := l.interfaceCast(value, iface, node)
+		relaxed := relaxedCast{from: value.Type(), to: iface, node: node, in: l.function, use: l.here()}
+		if classCast, ok := cast.(*ir.ClassCast); ok && !classCast.FromResult {
+			relaxed.copy = l.fetchInitFallback(value, iface, node, classCast)
+		}
+		l.relaxedCasts = append(l.relaxedCasts, relaxed)
+		return cast
 	} else if l.isReferenceNarrowedTo(node, target) {
 		// tsc narrowed it to a type that its value's type doesn't provide: by a type
 		// predicate to an intersection (`x` is an `A & B` after `isB(x)` for an `x: A`), or
@@ -1207,6 +1212,45 @@ func (l *lowerer) adaptFetchInit(value ir.Expr, iface *ir.Interface, node *ast.N
 		body = &ir.Bind{Local: slot, Value: reads[i].value, In: body}
 	}
 	return &ir.Bind{Local: local, Value: value, In: body}, true
+}
+
+// fetchInitFallback is the copy (adaptFetchInit) that cast, a relaxed cast of value to
+// RequestInit or ResponseInit, takes instead when its values may refer to an object that
+// holds one of the dictionary's fields by a getter, which only the check after lowering
+// finds (copyUnheldFetchInits): another object of value's type may be a getter literal
+// (H16 review 8). Nil if iface is neither or value has no copy. What making the copy
+// reports is taken back, and its own relaxed casts wait until it is taken.
+func (l *lowerer) fetchInitFallback(value ir.Expr, iface *ir.Interface, node *ast.Node, cast *ir.ClassCast) *fetchInitCopy {
+	if _, readOrder := fetchInit(iface); readOrder == nil {
+		return nil
+	}
+	before, start := len(l.relaxedCasts), l.tentatively()
+	var adapted ir.Expr
+	l.quietly(func() bool {
+		var ok bool
+		if adapted, ok = l.adaptFetchInit(value, iface, node); !ok || l.failedSince(start) {
+			adapted = nil // a copy that reported anything is no copy
+		}
+		return adapted != nil
+	})
+	relaxed := slices.Clone(l.relaxedCasts[before:])
+	l.relaxedCasts = l.relaxedCasts[:before]
+	if adapted == nil {
+		return nil
+	}
+	return &fetchInitCopy{cast: cast, object: copiedObject(adapted), relaxed: relaxed}
+}
+
+// copiedObject is adaptFetchInit's copy, adapted, as the object of the copy shape it
+// makes, without its cast to the dictionary.
+func copiedObject(adapted ir.Expr) ir.Expr {
+	switch x := adapted.(type) {
+	case *ir.ClassCast:
+		return x.X
+	case *ir.Bind:
+		return &ir.Bind{Local: x.Local, Value: x.Value, In: copiedObject(x.In)}
+	}
+	panic(fmt.Sprintf("copiedObject: %T is not a copy of a fetch dictionary", adapted))
 }
 
 // fetchInitReadOrder is fields' indexes in readOrder, the order Node's constructor reads
