@@ -1,0 +1,19 @@
+// A headers literal with a getter or a method is a hash-map object, which can't hold
+// one yet, whether the RequestInit or ResponseInit around it has a spread or not. With
+// a spread the literal keeps its own object until the copy, and the conversion named
+// that object's internal objectN (`using a object6 as a Headers`); it now gives the
+// same message as without the spread, at the getter (H16). A variable holding such an
+// object is copied, getter included (request_init_shape.pts, `impure-h`).
+import { Request, Response } from "pts:http";
+
+const url = "http://example.com/notes";
+const plain = { method: "POST", body: "kept" };
+new Request(url, { method: "POST", headers: { get z() { return "1"; } } });
+new Request(url, { ...plain, headers: { get z() { return "1"; } } });
+new Request(url, { ...plain, headers: { z: "1", get y() { return "2"; } } });
+new Response("x", { status: 200, ...{}, headers: { get z() { return "1"; } } });
+
+// error: request_init_spread_accessor_headers.pts:11:47 - error PTS1001: methods and accessors in hash-map objects are not supported yet
+// error: request_init_spread_accessor_headers.pts:12:41 - error PTS1001: methods and accessors in hash-map objects are not supported yet
+// error: request_init_spread_accessor_headers.pts:13:49 - error PTS1001: methods and accessors in hash-map objects are not supported yet
+// error: request_init_spread_accessor_headers.pts:14:52 - error PTS1001: methods and accessors in hash-map objects are not supported yet

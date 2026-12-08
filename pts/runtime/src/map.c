@@ -419,14 +419,15 @@ static const pts_method *header_getter(const pts_type *type, const char *name) {
   return NULL;
 }
 
-/* DOMException's name and message are prototype getters in JS, so neither is an own header (H16). */
-static bool is_dom_exception(const pts_object *object) {
-  for (const pts_type *type = object->type; type != NULL; type = type->parent) {
-    if (type->name != NULL && strcmp(type->name, "DOMException") == 0) {
-      return true;
-    }
+/* Whether field is an Error's name or message that its prototype provides: a born-with
+ * name, an omitted message, or a DOMException's, until a program passes or assigns one,
+ * which every store copies without the flag (H16). message, once passed, and cause are own. */
+static bool is_inherited_error_text(const pts_object *object, const pts_field *field) {
+  if (!pts_is_error(object) || (field->offset != offsetof(pts_error, name) && field->offset != offsetof(pts_error, message))) {
+    return false;
   }
-  return false;
+  const pts_string *text = *(pts_string *const *)((const char *)object + field->offset);
+  return text != NULL && (text->flags & PTS_STRING_INHERITED);
 }
 
 /* The object's own string properties, in its descriptor's order (the order it was
@@ -445,10 +446,7 @@ pts_map *pts_headers_from_object(pts_map *record, pts_value object) {
     if (pts_name_is_symbol(field->name)) {
       continue;
     }
-    /* Error's name is the prototype's until a program assigns it. An omitted message is
-     * the same kind of sentinel. message, once passed or assigned, and cause are own (H16). */
-    if (pts_is_error(obj) && (field->offset == offsetof(pts_error, name) || field->offset == offsetof(pts_error, message)) &&
-        (is_dom_exception(obj) || (field->offset == offsetof(pts_error, name) ? pts_error_name_is_default(obj) : pts_error_message_was_omitted(obj)))) {
+    if (is_inherited_error_text(obj, field)) {
       continue;
     }
     switch (field->kind) {

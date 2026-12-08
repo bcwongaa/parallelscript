@@ -1,0 +1,21 @@
+// A program's own class named DOMException is an ordinary Error: an assigned name
+// and a passed message are own headers. Only the library's DOMException keeps
+// them off the object (H16).
+import { Request } from "pts:http";
+
+class DOMException extends Error {}
+const mine = new DOMException("boom");
+mine.name = "Mine";
+mine.stack = "fine";
+const asHeaders: { message: string } = mine;
+const req = new Request("http://example.com/", { method: "POST", headers: asHeaders });
+console.log("user-dom", JSON.stringify(req.headers.get("name")), JSON.stringify(req.headers.get("message")));
+const unnamed = new DOMException("quiet");
+unnamed.stack = "fine";
+const asUnnamed: { message: string } = unnamed;
+const reqUnnamed = new Request("http://example.com/", { method: "POST", headers: asUnnamed });
+console.log("user-dom-unnamed", JSON.stringify(reqUnnamed.headers.get("name")), JSON.stringify(reqUnnamed.headers.get("message")));
+
+// expect:
+// user-dom "Mine" "boom"
+// user-dom-unnamed null "quiet"

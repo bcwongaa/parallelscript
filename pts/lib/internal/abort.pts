@@ -4,6 +4,7 @@
 
 declare function pts_sync_lock(lock: ArrayBuffer): void;
 declare function pts_sync_unlock(lock: ArrayBuffer): void;
+declare function pts_error_inherit_name_and_message(error: any): void;
 
 // The legacy codes of DOMException's names (WebIDL); other names have code 0.
 const DOM_EXCEPTION_CODES = new Map<string, number>([
@@ -22,6 +23,8 @@ export class DOMException extends Error {
         super(message);
         this.name = name;
         this.#code = DOM_EXCEPTION_CODES.get(name) ?? 0;
+        // WebIDL's name and message are prototype getters, so neither is an own property (H16).
+        pts_error_inherit_name_and_message(this);
     }
 
     get code(): number {

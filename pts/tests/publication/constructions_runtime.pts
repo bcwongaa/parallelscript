@@ -1,5 +1,5 @@
 // Construction only (H35b, D-226): objects the runtime makes (strings, results of methods
-// through `any`, split, copies, JSON, RegExp results, errors, dates, bound functions,
+// through `any`, split, copies, JSON, RegExp results, errors (DOMException too), dates, bound functions,
 // boxed integers), each stored into a field of a shared object as it is made and never
 // changed after. The publication checker runs it in strict mode (every store into a new
 // object is part of its construction), so a runtime maker whose last fill no barrier
@@ -57,6 +57,7 @@ keep(word.match(/l/g));
 keep([...word.matchAll(/l/g)]);
 keep(new Error("plain"));
 keep(new RangeError("range", { cause: "why" }));
+keep(new DOMException("aborted", "AbortError")); // its name and message, copied and marked inherited (H16)
 keep(new Date(0));
 keep(((a: number, b: number) => a + b).bind(null, 1));
 keep(String(2 ** 60));
@@ -89,4 +90,4 @@ function peek(): unknown {
 console.log(made, await parallel peek() !== undefined);
 
 // expect:
-// 49 true
+// 50 true

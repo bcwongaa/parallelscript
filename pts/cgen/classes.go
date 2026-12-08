@@ -861,16 +861,19 @@ func isOptionalThroughInterface(t ir.Type, field *ir.Field) bool {
 // (fieldRef), or to a property through an interface that a setter may provide (D-036),
 // or through an interface, to an optional property (D-066).
 func (e *emitter) fieldStore(object string, t ir.Type, field *ir.Field, value string) string {
-	// Error's born-with name, and the message an omitted argument leaves, are immortal
-	// sentinels. A store of either must keep a copy, or the header walk still treats
-	// the assignment as the prototype's property (H16). Any other string is returned as it is.
-	if field.Type == ir.String {
+	// An Error's name or message that its prototype provides is a string marked inherited.
+	// A store of one keeps a copy, so the property it makes is own (H16).
+	errorText := field.Name == "name" || field.Name == "message"
+	if errorText && field.Type == ir.String {
 		value = "pts_error_own_string(" + value + ")"
 	}
 	if isResultReceiver(t) {
 		return e.resultStore(object, t, field, value)
 	}
 	if isOptionalThroughInterface(t, field) {
+		if errorText {
+			value = "pts_error_own_value(" + value + ")"
+		}
 		site, stored := e.site(), e.temporary()
 		return fmt.Sprintf("({ static pts_site %s; pts_value %s = %s; pts_optional_set(%s, &%s, %s, %s, %s); %s; })", site, stored, value, object, site, cString(field.Name), e.siteCheck(field), stored, stored)
 	}

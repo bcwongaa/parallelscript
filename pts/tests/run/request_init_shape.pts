@@ -272,6 +272,39 @@ const asDomAbort: { message: string } = domAbort;
 const reqDomAbort = new Request(url, { method: "POST", headers: asDomAbort });
 console.log("err-dom-abort", JSON.stringify(domAbort.name), JSON.stringify(reqDomAbort.headers.get("name")), JSON.stringify(reqDomAbort.headers.get("message")));
 
+// A message passed to a constructor is own, even the omitted one read back from
+// another error, through super(), AggregateError, String or a template.
+function errorHeaders(label: string, e: { message: string }): void {
+    const box: any = e;
+    box.stack = "fine";
+    const req = new Request(url, { method: "POST", headers: e });
+    console.log(label, JSON.stringify(req.headers.get("name")), JSON.stringify(req.headers.get("message")));
+}
+errorHeaders("err-ctor-msg", new Error(new Error().message));
+class PassesMessage extends Error {
+    constructor(m: string) {
+        super(m);
+    }
+}
+errorHeaders("err-ctor-super", new PassesMessage(new Error().message));
+errorHeaders("err-ctor-agg", new AggregateError([], new Error().message));
+errorHeaders("err-ctor-string", new TypeError(String(new Error().message)));
+errorHeaders("err-ctor-template", new Error(`${new Error().message}`));
+
+// A DOMException subclass's own field is own (request_init_user_domexception.pts
+// covers a program's own class named DOMException).
+class DomName extends DOMException {
+    name = "Mine";
+}
+const domName = new DomName("boom");
+errorHeaders("err-dom-name-field", domName);
+class DomMessage extends DOMException {
+    message = "own";
+}
+const domMessage = new DomMessage("boom");
+errorHeaders("err-dom-msg-field", domMessage);
+console.log("err-dom-fields-read", domName.name, domName.message, domMessage.name, domMessage.message);
+
 // expect:
 // interdep POST "b1" 2 manual false body1 headers2 method3 redirect4 signal5
 // var-interdep POST "b1" 2 body1 headers2 method3
@@ -310,3 +343,11 @@ console.log("err-dom-abort", JSON.stringify(domAbort.name), JSON.stringify(reqDo
 // err-msg-any ""
 // err-dom "Error" null null
 // err-dom-abort "AbortError" null null
+// err-ctor-msg null ""
+// err-ctor-super null ""
+// err-ctor-agg null ""
+// err-ctor-string null ""
+// err-ctor-template null ""
+// err-dom-name-field "Mine" null
+// err-dom-msg-field null "own"
+// err-dom-fields-read Mine boom Error own

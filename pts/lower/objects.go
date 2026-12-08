@@ -1441,6 +1441,13 @@ func (l *lowerer) headersInitValue(value ir.Expr, u *ir.Union, node *ast.Node) (
 	if record == nil {
 		return nil, false
 	}
+	if hasMethodsOrAccessors(value.Type()) {
+		// A literal's own object with a getter or a method (`{ ...init, headers: { get
+		// z() { … } } }`) converts to no member: what the same literal is without the
+		// spread, where it is a hash-map object (H16), not a cast naming its objectN.
+		l.notSupportedYet(literalMethodOrAccessor(node), "methods and accessors in hash-map objects are")
+		return nil, true
+	}
 	objs, rest, ok := stringHeaderObjects(value.Type())
 	if !ok {
 		return nil, false
@@ -1472,6 +1479,40 @@ func (l *lowerer) headersInitValue(value ir.Expr, u *ir.Union, node *ast.Node) (
 		return &ir.Bind{Local: local, Value: value, In: cond}, true
 	}
 	return l.unionHeadersValue(value, objs, record, u, node)
+}
+
+// hasMethodsOrAccessors reports whether t, or a member of t, is a plain shape with a
+// method or an accessor: a fresh literal's own object (D-045).
+func hasMethodsOrAccessors(t ir.Type) bool {
+	if u, ok := t.(*ir.Union); ok {
+		return slices.ContainsFunc(u.Members, hasMethodsOrAccessors)
+	}
+	if !isPlainShape(t) {
+		return false
+	}
+	return slices.ContainsFunc(t.(*ir.Class).Fields, func(field *ir.Field) bool { return field.Method || field.Kind != ir.Plain })
+}
+
+// literalMethodOrAccessor is the first method or accessor of the object literal that node
+// writes, as a property's value or itself, or node when it writes none.
+func literalMethodOrAccessor(node *ast.Node) *ast.Node {
+	literal := node
+	if node == nil {
+		return nil
+	}
+	if node.Kind == ast.KindPropertyAssignment {
+		literal = ast.SkipParentheses(node.Initializer())
+	}
+	if literal.Kind != ast.KindObjectLiteralExpression {
+		return node
+	}
+	for _, member := range literal.AsObjectLiteralExpression().Properties.Nodes {
+		switch member.Kind {
+		case ast.KindGetAccessor, ast.KindSetAccessor, ast.KindMethodDeclaration:
+			return member
+		}
+	}
+	return node
 }
 
 // unionHeadersValue converts value, a union of the string-field objects objs, to u by

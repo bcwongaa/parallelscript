@@ -3,6 +3,7 @@
  * `throw` use, Error and its native subclasses, and what happens to an uncaught exception.
  */
 #include "pts.h"
+#include "string_internal.h"
 
 #include <backtrace.h>
 #include <uv.h>
@@ -171,7 +172,8 @@ static const pts_type *native_error_of(const pts_type *type) {
 
 bool pts_is_error(const pts_object *object) { return native_error_of(object->type) != NULL; }
 
-PTS_STATIC_STRING(empty, PTS_STRING_ASCII, 0, 0, "");
+/* The message an error has when the argument was omitted: not an own property (H16). */
+PTS_STATIC_STRING(omitted_message, PTS_STRING_ASCII | PTS_STRING_INHERITED, 0, 0, "");
 
 /* ---------------------------------------------------------------- stack traces (D-069) */
 
@@ -314,20 +316,17 @@ static pts_string *format_stack(pts_error *error) {
   return stack;
 }
 
-/* The name an error is born with: one immortal string per native class, so a later
- * assignment (even of the same letters) is a different string (H16). */
-PTS_STATIC_STRING(error_name_error, PTS_STRING_ASCII, 5, 5, "Error");
-PTS_STATIC_STRING(error_name_type, PTS_STRING_ASCII, 9, 9, "TypeError");
-PTS_STATIC_STRING(error_name_range, PTS_STRING_ASCII, 10, 10, "RangeError");
-PTS_STATIC_STRING(error_name_reference, PTS_STRING_ASCII, 14, 14, "ReferenceError");
-PTS_STATIC_STRING(error_name_syntax, PTS_STRING_ASCII, 11, 11, "SyntaxError");
-PTS_STATIC_STRING(error_name_eval, PTS_STRING_ASCII, 9, 9, "EvalError");
-PTS_STATIC_STRING(error_name_uri, PTS_STRING_ASCII, 8, 8, "URIError");
-PTS_STATIC_STRING(error_name_aggregate, PTS_STRING_ASCII, 14, 14, "AggregateError");
-
-static pts_string *const default_error_names[] = {
-    error_name_error, error_name_type, error_name_range, error_name_reference, error_name_syntax, error_name_eval, error_name_uri, error_name_aggregate,
-};
+/* The name an error is born with, which its prototype provides: a store of it keeps a copy,
+ * which is own (H16). */
+#define PTS_ERROR_NAME_FLAGS (PTS_STRING_ASCII | PTS_STRING_INHERITED)
+PTS_STATIC_STRING(error_name_error, PTS_ERROR_NAME_FLAGS, 5, 5, "Error");
+PTS_STATIC_STRING(error_name_type, PTS_ERROR_NAME_FLAGS, 9, 9, "TypeError");
+PTS_STATIC_STRING(error_name_range, PTS_ERROR_NAME_FLAGS, 10, 10, "RangeError");
+PTS_STATIC_STRING(error_name_reference, PTS_ERROR_NAME_FLAGS, 14, 14, "ReferenceError");
+PTS_STATIC_STRING(error_name_syntax, PTS_ERROR_NAME_FLAGS, 11, 11, "SyntaxError");
+PTS_STATIC_STRING(error_name_eval, PTS_ERROR_NAME_FLAGS, 9, 9, "EvalError");
+PTS_STATIC_STRING(error_name_uri, PTS_ERROR_NAME_FLAGS, 8, 8, "URIError");
+PTS_STATIC_STRING(error_name_aggregate, PTS_ERROR_NAME_FLAGS, 14, 14, "AggregateError");
 
 /* The name native (an entry of native_errors, or a class derived from one) starts with. */
 static pts_string *default_error_name(const pts_type *type) {
@@ -356,48 +355,30 @@ static pts_string *default_error_name(const pts_type *type) {
   return error_name_error; /* Error, a class derived from it, and SystemError, whose class name is "Error" */
 }
 
-static bool is_default_error_name(const pts_string *name) {
-  for (size_t i = 0; i < sizeof default_error_names / sizeof default_error_names[0]; i++) {
-    if (name == default_error_names[i]) {
-      return true;
-    }
-  }
-  return false;
+pts_string *pts_string_copy_inherited(const pts_string *text) {
+  return pts_string_from_utf8(text->bytes, text->byte_len); /* measured afresh, so without the flag */
 }
 
-bool pts_error_name_is_default(const pts_object *object) {
-  return pts_is_error(object) && ((const pts_error *)object)->name == default_error_name(object->type);
+/* text, marked as its error's prototype's. The flag is set before the copy is published,
+ * so no thread that reaches it sees it unmarked. */
+static pts_string *inherited(const pts_string *text) {
+  pts_string *copy = pts_string_alloc(text->byte_len);
+  memcpy(copy->bytes, text->bytes, text->byte_len);
+  pts_string_measure(copy);
+  copy->flags |= PTS_STRING_INHERITED;
+  pts_publish();
+  return copy;
 }
 
-bool pts_error_message_was_omitted(const pts_object *object) {
-  return pts_is_error(object) && ((const pts_error *)object)->message == empty;
-}
-
-/* text, unless it is a born-with name or the message an omitted argument leaves.
- * A store of either must keep a different string, or the header walk still treats
- * the assignment as the prototype's property (H16). */
-pts_string *pts_error_own_string(pts_string *text) {
-  if (text == empty || is_default_error_name(text)) {
-    return pts_string_from_cstr(text->bytes);
-  }
-  return text;
-}
-
-pts_value pts_error_own_stored_string(pts_value value) {
-  if (!pts_value_is_string(value)) {
-    return value;
-  }
-  pts_string *text = (pts_string *)pts_value_as_object(value);
-  pts_string *owned = pts_error_own_string(text);
-  if (owned == text) {
-    return value;
-  }
-  return pts_value_from_string(owned);
+void pts_error_inherit_name_and_message(pts_value value) {
+  pts_error *error = (pts_error *)pts_value_as_object(value);
+  error->name = inherited(error->name);
+  error->message = inherited(error->message);
 }
 
 void pts_error_init(pts_error *error, pts_string *message, bool message_given, pts_object *options, bool options_given) {
   error->name = default_error_name(error->pts_header);
-  error->message = message_given ? message : empty;
+  error->message = message_given ? pts_error_own_string(message) : omitted_message;
   error->cause = PTS_VALUE_ABSENT;
   error->pts_private_stack = PTS_VALUE_ABSENT;
   error->pts_private_frames = capture_frames();

@@ -536,7 +536,7 @@ pts_value pts_storable(pts_field_kind kind, const pts_check *check, pts_value va
       fits = false;
       break;
     }
-    return pts_error_own_stored_string(value); /* a dynamic store of a sentinel must not keep it (H16) */
+    return pts_error_own_value(value); /* a store of an Error's inherited name or message is own (H16) */
   default:
     fits = fits_integer(value, kind);
   }

@@ -484,6 +484,7 @@ enum {
   PTS_STRING_ASCII = 1u << 0,
   PTS_STRING_BUFFERED = 1u << 1, /* bytes is the start of a pts_string_buffer's data */
   PTS_STRING_WELL_FORMED = 1u << 2, /* known to hold no lone surrogate, so its bytes are valid UTF-8 (ASCII strings may lack it) */
+  PTS_STRING_INHERITED = 1u << 3,   /* an Error's name or message that its prototype provides, not an own property (H16) */
 };
 
 /*
@@ -1286,12 +1287,9 @@ static inline pts_value pts_result_get(const void *object, pts_site *site, const
 }
 void pts_result_set(pts_object *object, const char *name, pts_value value);
 
-/* A string value that is an Error's born-with name, or the message it has when the argument was omitted, copied so a store does not keep that sentinel (H16). */
-pts_value pts_error_own_stored_string(pts_value value);
 /* Writes value to an optional property: TypeError if the object can't hold it (no such property, or undefined for a field of another type). */
 void pts_optional_set_slow(pts_object *object, pts_site *site, const char *name, const struct pts_check *check, pts_value value);
 static inline void pts_optional_set(void *object, pts_site *site, const char *name, const struct pts_check *check, pts_value value) {
-  value = pts_error_own_stored_string(value);
   const pts_type *type = ((const pts_object *)object)->type;
   uint64_t cache = __atomic_load_n(&site->cache, __ATOMIC_RELAXED);
   if ((uintptr_t)type == (cache & PTS_SITE_TYPE_MASK)) {
@@ -2366,12 +2364,25 @@ void pts_error_init(pts_error *error, pts_string *message, bool message_given, p
 pts_error *pts_error_new(const pts_type *type, pts_string *message);
 /* Whether object is an Error: an instance of Error or of a class derived from it. */
 bool pts_is_error(const pts_object *object);
-/* Whether object's name is still the one its class was born with, not one a program assigned (H16). */
-bool pts_error_name_is_default(const pts_object *object);
-/* Whether object's message is the one an omitted argument leaves, not one a program passed or assigned. */
-bool pts_error_message_was_omitted(const pts_object *object);
-/* text, unless it is a born-with name or that omitted message, in which case a copy. */
-pts_string *pts_error_own_string(pts_string *text);
+/* A copy of text without PTS_STRING_INHERITED. */
+pts_string *pts_string_copy_inherited(const pts_string *text);
+/* text, unless it is an Error's inherited name or message (a born-with name, an omitted
+ * message, DOMException's two), in which case a copy, so the property a store makes is own
+ * (H16). Stores to properties named name or message, and the Error constructor, use this. */
+static inline pts_string *pts_error_own_string(pts_string *text) {
+  return text != NULL && (text->flags & PTS_STRING_INHERITED) ? pts_string_copy_inherited(text) : text;
+}
+/* pts_error_own_string of value, if it is a string. */
+static inline pts_value pts_error_own_value(pts_value value) {
+  if (!pts_value_is_string(value)) {
+    return value;
+  }
+  pts_string *text = (pts_string *)pts_value_as_object(value);
+  return text->flags & PTS_STRING_INHERITED ? pts_value_from_string(pts_string_copy_inherited(text)) : value;
+}
+/* Marks the name and message of error (a DOMException, at the end of its constructor) as its
+ * prototype's, as WebIDL's getters are, so neither is an own property (H16). */
+void pts_error_inherit_name_and_message(pts_value error);
 /* Error.prototype.toString: "name: message", or whichever of them isn't empty. */
 pts_string *pts_error_to_string(pts_error *error);
 /* The stack property: the name and message, then the frames where the error was made, formatted when first read. */
