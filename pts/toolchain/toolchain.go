@@ -376,16 +376,20 @@ func (e *CommandError) Error() string {
 
 func (e *CommandError) Unwrap() error { return e.Err }
 
-// execToolAttempts is how many times a just-written executable is tried.
+// execToolBusyBudget is how long a just-written executable may stay busy.
 // ETXTBSY clears once the fork still holding the write descriptor reaches
-// its own exec (https://go.dev/issue/22315). Immediate retries can all
-// finish before that fork is scheduled, so each miss waits execToolRetryGap.
-// A binary that stays busy still returns ETXTBSY.
-const execToolAttempts = 16
+// its own exec (https://go.dev/issue/22315). On a loaded machine that fork
+// can stay unscheduled for longer than the 15 ms that 16 one-millisecond
+// waits allowed (CI run 47874625832). A binary that stays busy still
+// returns ETXTBSY once the budget is spent.
+const execToolBusyBudget = 2 * time.Second
 
-// execToolRetryGap is long enough for that fork to be scheduled. A
-// millisecond cut a two-CPU streak of 14 misses to 4.
-const execToolRetryGap = time.Millisecond
+// A miss usually clears within a millisecond, so the waits between tries
+// start there and double up to execToolMaxGap.
+const (
+	execToolFirstGap = time.Millisecond
+	execToolMaxGap   = 64 * time.Millisecond
+)
 
 // execTool runs name. Writing an executable and running it at once can fail
 // with ETXTBSY while a fork still holds the descriptor that wrote it
@@ -393,26 +397,30 @@ const execToolRetryGap = time.Millisecond
 // succeeds once the fork reaches its own exec. A command that starts and
 // then fails is not retried.
 func execTool(ctx context.Context, name string, args []string, stdout, stderr io.Writer) error {
-	var err error
-	for attempt := range execToolAttempts {
-		if attempt > 0 {
-			timer := time.NewTimer(execToolRetryGap)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
+	var giveUp time.Time
+	gap := execToolFirstGap
+	for {
 		cmd := exec.CommandContext(ctx, name, args...)
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
-		err = cmd.Run()
+		err := cmd.Run()
 		if !errors.Is(err, syscall.ETXTBSY) {
 			return err
 		}
+		if giveUp.IsZero() {
+			giveUp = time.Now().Add(execToolBusyBudget)
+		} else if time.Now().After(giveUp) {
+			return err
+		}
+		timer := time.NewTimer(gap)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		gap = min(2*gap, execToolMaxGap)
 	}
-	return err
 }
 
 // run executes a command; on failure the error is a *CommandError.
