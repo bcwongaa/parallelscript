@@ -5,6 +5,7 @@ package toolchain
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -53,4 +54,13 @@ func TestCompilerThatStaysBusyFailsWithTextFileBusy(t *testing.T) {
 	if elapsed := time.Since(start); elapsed < execToolBusyBudget {
 		t.Fatalf("gave up after %v, before the %v budget", elapsed, execToolBusyBudget)
 	}
+}
+
+func openForWriting(t *testing.T, path string) *os.File {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return file
 }
