@@ -319,7 +319,7 @@ func (l *lowerer) toUnion(value ir.Expr, u *ir.Union, node *ast.Node) ir.Expr {
 			return nil
 		}
 	}
-	l.notSupportedYet(node, fmt.Sprintf("converting %s to %s is", value.Type(), u))
+	l.notSupportedYet(node, fmt.Sprintf("converting %s to %s is", typeForDiagnostic(value.Type()), typeForDiagnostic(u))) // a shape as its fields, not its objectN name (H16)
 	return nil
 }
 

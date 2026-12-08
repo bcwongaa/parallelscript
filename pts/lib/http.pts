@@ -327,6 +327,15 @@ function unsignedShort(n: number): number {
     return wrapped < 0 ? wrapped + 65536 : wrapped;
 }
 
+// responseStatus is a ResponseInit's status as a Response holds it, or a RangeError.
+function responseStatus(given: number | undefined): number {
+    const status = unsignedShort(given ?? 200);
+    if (status < 200 || status > 599) {
+        throw new RangeError(`init["status"] must be in the range of 200 to 599, inclusive.`);
+    }
+    return status;
+}
+
 export interface ResponseInit {
     status?: number;
     statusText?: string;
@@ -353,8 +362,7 @@ export class Response {
     readonly redirected: boolean;
     readonly #body: string | null;
 
-    // bodyType is the content type a body gets when init's headers have none (Response.json's).
-    constructor(body: string | null = null, init?: ResponseInit, received?: Received, bodyType: string = "text/plain;charset=UTF-8") {
+    constructor(body: string | null = null, init?: ResponseInit, received?: Received) {
         this.#body = body;
         if (received !== undefined) {
             this.status = received.status;
@@ -369,17 +377,13 @@ export class Response {
         const headers = init?.headers;
         const givenStatus = init?.status;
         const statusText = init?.statusText;
-        const status = unsignedShort(givenStatus ?? 200);
-        if (status < 200 || status > 599) {
-            throw new RangeError(`init["status"] must be in the range of 200 to 599, inclusive.`);
-        }
-        this.status = status;
+        this.status = responseStatus(givenStatus);
         this.statusText = statusText ?? "";
         this.headers = new Headers(headers);
         this.url = "";
         this.redirected = false;
         if (body !== null && !this.headers.has("content-type")) {
-            this.headers.set("content-type", bodyType);
+            this.headers.set("content-type", "text/plain;charset=UTF-8");
         }
     }
 
@@ -406,7 +410,13 @@ export class Response {
         if (text === undefined) {
             throw new TypeError("Value is not JSON serializable");
         }
-        const response = new Response(text, { headers, status, statusText }, undefined, "application/json");
+        // As Node initializes the response: the status is checked before the headers are filled.
+        responseStatus(status);
+        const filled = new Headers(headers);
+        if (!filled.has("content-type")) {
+            filled.set("content-type", "application/json");
+        }
+        const response = new Response(text, { headers: filled, status, statusText });
         pts_publish();
         return response;
     }

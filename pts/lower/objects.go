@@ -1143,8 +1143,10 @@ func (l *lowerer) accessorProvides(node *ast.Node, iface *ir.Interface) bool {
 // object type whose present fields convert to its fields (H16). A variable keeps its own field types (`body:
 // string` where `body?: string | null` is expected, a headers object where HeadersInit
 // is), so the exact interface cast does not apply; the copy holds each field as
-// RequestInit does, and drops fields RequestInit does not declare. A fresh literal's
-// getter is called, not left out: the shape holds the getter's closure, not a value
+// RequestInit does, and drops fields RequestInit does not declare. A member of the
+// dictionary that the value's type doesn't declare is absent from a literal's shape, but an
+// object of an interface or class type may hold it, so it is read by name at run time.
+// A fresh literal's getter is called, not left out: the shape holds the getter's closure, not a value
 // (D-045). The reads run in the order Node's Request or Response reads them (body,
 // headers, method, redirect, signal; headers, status, statusText), into locals, and the
 // shape is then built from those: its own slot order is the declaration order, and a
@@ -1191,10 +1193,16 @@ func (l *lowerer) adaptFetchInit(value ir.Expr, iface *ir.Interface, node *ast.N
 				l.report(diagnostic.At(node, diagnostic.NotSupportedYet, "%s's `%s` does not accept a method", kind, field.Name))
 				return nil, true
 			}
-			values[index] = &ir.Absent{T: field.Type}
-			continue
-		}
-		if !l.requestFieldFits(read.Type(), field.Type) {
+			if class, ok := value.Type().(*ir.Class); ok && class.Shape {
+				values[index] = &ir.Absent{T: field.Type} // a literal's own layout holds nothing else
+				continue
+			}
+			// An object of an interface or class type may hold a member its type doesn't
+			// declare (a wider object given to a narrower options type, a subclass's getter),
+			// and Node reads it: found by name at run time, then checked (H16 review 9).
+			l.wantInMethodTables(field.Name)
+			read = &ir.CallBuiltin{Builtin: ir.DynamicGet, Args: []ir.Expr{box(ref), box(&ir.StringConst{Value: field.Name})}}
+		} else if !l.requestFieldFits(read.Type(), field.Type) {
 			l.report(diagnostic.At(node, diagnostic.NotSupportedYet, "%s's `%s` does not accept `%s`", kind, field.Name, typeForDiagnostic(read.Type())))
 			return nil, true
 		}
@@ -1727,8 +1735,12 @@ func (l *lowerer) interfaceCast(value ir.Expr, iface *ir.Interface, node *ast.No
 // conditional, by commonClass or asContextualInterface), which is then interfaceCast's.
 func (l *lowerer) convertedResult(x ir.Expr, node *ast.Node) ir.Expr {
 	if cast, ok := x.(*ir.ClassCast); ok && !cast.FromResult {
-		if iface, ok := cast.To.(*ir.Interface); ok {
-			return l.interfaceCast(cast.X, iface, node)
+		// Only a result's cast changes; any other stays the node it is, which a relaxed
+		// cast's copy may replace later (copyUnheldFetchInits).
+		if class, ok := cast.X.Type().(*ir.Class); ok && class.Result {
+			if iface, ok := cast.To.(*ir.Interface); ok {
+				return l.interfaceCast(cast.X, iface, node)
+			}
 		}
 	}
 	return x

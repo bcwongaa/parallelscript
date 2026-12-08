@@ -85,3 +85,60 @@ In `d/d06-cond-var-literal.pts`, `const c: RequestInit = flag ? plain : { method
   - status 204, 205 or 304 with a body is accepted (Node: TypeError) (`j03`);
   - the wording of the header-name error.
 - **Not H16, but a compiler crash worth recording:** `j/j04-maybe-undefined.pts` and `j/j05-narrowed-undefined-user.pts` fail with PTS9001 (the generated C doesn't compile). The trigger is a `const` narrowed to `undefined` passed to an optional object parameter. pre and a user-defined interface fail the same way.
+
+## Parent disposition (2026-12-09)
+
+Parent probes: `h16-review9-parent-probes.tar.gz` (107 members, `parent9/README.txt`; no private key).
+
+### F1 and F2: confirmed, fixed (C388)
+
+The parent's RED is `run/fetch_init_undeclared_members.pts` on `a302033b4`. Without its last block (which F3 stops from compiling), nine of nine lines are silently wrong, for example:
+
+- `forward GET 1 ""` where Node prints `forward POST 1 "payload"`;
+- `signal false 3` where Node prints `signal true 3`;
+- `narrow GET follow undefined undefined ""` where Node prints `narrow DELETE manual DELETE wide "wide"`.
+
+`adaptFetchInit` now reads a dictionary member that the value's type doesn't declare by name at run time: `DynamicGet`, then the usual conversion to the field's type, which is checked, and for `headers` goes through the header walk. It does this for an interface or a non-shape class, since an object of either may hold more than its type declares. Only a literal's own shape still leaves such a member absent: its objects are its layout.
+
+The reads keep Node's order. One copy now serves the reading calls (`new Request`, `new Response`, `Response.json`, `fetch`) and the relaxed casts that take their copy. The relaxed cast it replaces found the same members through `pts_optional_get` (D-066).
+
+`u06`'s C now reads `body`, `method`, `redirect` and `signal` with `pts_dynamic_get` and a check, where `a302033b4` stored `PTS_VALUE_ABSENT`.
+
+Not taken: the reviewer's first option, refusing the copy when another object holds an undeclared member. Node reads those members, and pre-H16 relaxed casts did too.
+
+### F3: confirmed, fixed (C389)
+
+`convertedResult` now rebuilds a cast only when its operand is an iterator result's object, the one case where `interfaceCast` returns something different. Any other cast stays the node a relaxed cast registered, so `copyUnheldFetchInits` finds it. The `as-operands` line (`c ? (plain as RequestInit) : full`, `(plain as RequestInit) || full`) was two PTS1001s on `a302033b4` and now prints `PUT PUT G`, as Node does.
+
+### F4: confirmed, fixed (C390)
+
+The `bodyType` parameter is gone. `Response.json` checks the status first, through the new `responseStatus` helper that the constructor shares. Node also checks the status before it fills the headers. It then builds the headers, adds `content-type: application/json` if they have none, and passes a plain dictionary to the constructor.
+
+`j02`'s four-argument `new Response` is TS2554 again, as on `n8`. The third parameter, `received`, is visible in the same way. It predates H16 and belongs to the http library (fetch builds received responses with it); it is not changed here.
+
+### F5: the diagnostic is fixed (C391); the conversion stays H29
+
+The "converting … to …" diagnostic in `unions.go` now writes both types with `typeForDiagnostic`, so a shape appears as its fields, not as `object5`. That function now also parenthesizes function members the way `Union.String` does.
+
+`errors/request_init_conditional_literal.pts` locks the message. It names `object5` on `a302033b4` and gives the fields now. The literal's shape is RequestInit's copy shape, because the literal is lowered against its contextual type.
+
+Converting that conditional is the union and conditional class the reviewer already listed (`s01c2`, `s01c4`, `d04`, `d07`), H29.
+
+### Not H16: recorded (C392 → H29)
+
+`j04` and `j05`: a `const` narrowed to `undefined` and passed to an optional object parameter gives PTS9001, because the generated C doesn't compile. `pre` and a user interface fail the same way.
+
+### Replays
+
+- **Review 9's 41 probes on the follow-up (`n10`):**
+  - 10 now match Node: `u01`–`u05`, `u07`, `u08`, `d01`, `d03`, and `s08mod/lib.pts`, which had no earlier run.
+  - `j02` stops at TS2554 (F4).
+  - `e01` and `e02` (emit-c probes) now also run and match Node.
+  - `u06`'s C reads the members (above).
+  - 15 still differ from Node, unchanged from `n9`:
+    - 13 are C384 timing, the H29 union class, or http-library behaviour that the reviewer listed under "not findings";
+    - `s06`'s differing line uses ParallelScript's `parallel`, which Node can't run;
+    - `t00` is the reviewer's copy of `fetch_init_relaxed_getters` and has no Node run.
+- **Emit-c, the 60 fetch-API programs and the two new tests:**
+  - Against a CLI with HEAD's lowering and the new `http.pts`, only five existing tests differ: `fetch_init_identity`, `fetch_init_relaxed_getters`, `request_init_shape`, `request_init_variables` and `response_init_variables`. Each now reads undeclared members with `pts_dynamic_get` (13, 20, 20, 48 and 5 reads, in that order) where it stored absent values. Everything else in the diff is renumbering.
+  - Against `a302033b4` itself, every `pts:http` program also has `Response.json`'s 13 new lines.

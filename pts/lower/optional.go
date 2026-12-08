@@ -496,6 +496,9 @@ func typeForDiagnostic(t ir.Type) string {
 	parts := make([]string, len(u.Members))
 	for i, member := range u.Members {
 		parts[i] = typeForDiagnostic(member)
+		if _, ok := member.(*ir.FuncType); ok {
+			parts[i] = "(" + parts[i] + ")" // as Union.String writes it
+		}
 	}
 	return strings.Join(parts, " | ")
 }

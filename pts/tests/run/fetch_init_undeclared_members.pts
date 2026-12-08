@@ -1,0 +1,82 @@
+// A member of RequestInit or ResponseInit that the value's type doesn't declare is still
+// the object's, and Node reads it: a wider object given to a narrower options type, a
+// subclass's field or getter. A copy of such a value reads it by name at run time, at a
+// reading call and where a relaxed cast takes its copy (H16 review 9).
+import { Request, Response, type RequestInit, type ResponseInit } from "pts:http";
+
+const url = "http://example.com/";
+
+function withHeaders(init: { headers?: HeadersInit }): Request {
+    return new Request(url, init);
+}
+const post: RequestInit = { method: "POST", body: "payload", headers: { "x-a": "1" } };
+const forwarded = withHeaders(post);
+console.log("forward", forwarded.method, forwarded.headers.get("x-a"), JSON.stringify(await forwarded.text()));
+
+function respond(init: { headers?: HeadersInit }): Response {
+    return new Response("ok", init);
+}
+const created: ResponseInit = { status: 201, statusText: "Created", headers: { "x-b": "2" } };
+const responded = respond(created);
+console.log("respond", responded.status, responded.statusText, responded.headers.get("x-b"));
+
+function json(data: unknown, init: { headers?: HeadersInit }): Response {
+    return Response.json(data, init);
+}
+const asJson = json({ ok: true }, created);
+console.log("json-narrow", asJson.status, asJson.statusText, asJson.headers.get("content-type"));
+
+const controller = new AbortController();
+const signalled = withHeaders({ signal: controller.signal, headers: { "x-c": "3" } } as RequestInit);
+controller.abort();
+console.log("signal", signalled.signal.aborted, signalled.headers.get("x-c"));
+
+class BaseInit { headers?: HeadersInit = { "x-d": "4" }; }
+class PostInit extends BaseInit { method = "PUT"; body = "sub"; }
+const base: BaseInit = new PostInit();
+console.log("subclass-field", new Request(url, base).method, new Request(url, base).headers.get("x-d"));
+
+class GetterInit extends BaseInit { get method(): string { return "PATCH"; } }
+const viaBase: BaseInit = new GetterInit();
+const fromSubclass: RequestInit = viaBase;
+console.log("subclass-getter", new Request(url, fromSubclass).method, fromSubclass.method);
+
+class StatusBase { headers?: HeadersInit = { "x-e": "5" }; }
+class StatusGetter extends StatusBase { get status(): number { return 202; } }
+const statusBase: StatusBase = new StatusGetter();
+const statusInit: ResponseInit = statusBase;
+console.log("subclass-status", new Response(null, statusInit).status, statusInit.status);
+
+// The relaxed casts take their copies (a getter literal of the type is among its objects),
+// and the copies keep what the wider object holds.
+interface Narrow { headers?: HeadersInit; note: string }
+const wide = { note: "w", method: "DELETE", body: "wide", redirect: "manual" };
+const narrow: Narrow = wide;
+const fromNarrow: RequestInit = narrow;
+const getterSource = { note: "g", get method(): string { return "OPTIONS"; } };
+const getterNarrow: Narrow = getterSource;
+const fromGetter: RequestInit = getterNarrow;
+const wideRequest = new Request(url, fromNarrow);
+console.log("narrow", wideRequest.method, wideRequest.redirect, fromNarrow.method, fromNarrow.body, JSON.stringify(await wideRequest.text()));
+console.log("narrow-getter", new Request(url, fromGetter).method, fromGetter.method);
+
+// `as RequestInit` as an operand of a conditional or `||` is a relaxed cast like any other.
+type Opts = { method: string; note: string };
+const poison: Opts = { get method() { return "G"; }, note: "p" };
+const plain: Opts = { method: "PUT", note: "a" };
+const full: RequestInit = { method: "POST", body: "b" };
+const chosen = poison.note === "p" ? (plain as RequestInit) : full;
+const either = (plain as RequestInit) || full;
+console.log("as-operands", new Request(url, chosen).method, new Request(url, either).method, new Request(url, poison).method);
+
+// expect:
+// forward POST 1 "payload"
+// respond 201 Created 2
+// json-narrow 201 Created application/json
+// signal true 3
+// subclass-field PUT 4
+// subclass-getter PATCH PATCH
+// subclass-status 202 202
+// narrow DELETE manual DELETE wide "wide"
+// narrow-getter OPTIONS OPTIONS
+// as-operands PUT PUT G

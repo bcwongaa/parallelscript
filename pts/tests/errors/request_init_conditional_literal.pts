@@ -1,0 +1,12 @@
+// A conditional of an options variable and a literal where RequestInit goes doesn't convert
+// yet (tsc types it as the union of the two branches' types; H29). The diagnostic writes the
+// literal's shape by its fields, not as an internal objectN name (H16 review 9).
+import { Request, type RequestInit } from "pts:http";
+
+type Opts = { method: string; note: string };
+const plain: Opts = { method: "PUT", note: "a" };
+const flag = plain.note === "a";
+const chosen: RequestInit = flag ? plain : { method: "DELETE" };
+console.log(new Request("http://example.com/", chosen).method);
+
+// error: request_init_conditional_literal.pts:9:44 - error PTS1001: converting {body?: null | string | undefined; headers?: Headers | Record<string, string> | [string, string][] | undefined; method?: string | undefined; redirect?: string | undefined; signal?: AbortSignal | null | undefined} to {method: string; note: string} | {method: string} is not supported yet
