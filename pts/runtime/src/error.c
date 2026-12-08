@@ -369,11 +369,30 @@ bool pts_error_name_is_default(const pts_object *object) {
   return pts_is_error(object) && ((const pts_error *)object)->name == default_error_name(object->type);
 }
 
-pts_string *pts_error_copy_name(pts_string *name) {
-  if (is_default_error_name(name)) {
-    return pts_string_from_cstr(name->bytes); /* an assignment of the prototype's name is its own property */
+bool pts_error_message_was_omitted(const pts_object *object) {
+  return pts_is_error(object) && ((const pts_error *)object)->message == empty;
+}
+
+/* text, unless it is a born-with name or the message an omitted argument leaves.
+ * A store of either must keep a different string, or the header walk still treats
+ * the assignment as the prototype's property (H16). */
+pts_string *pts_error_own_string(pts_string *text) {
+  if (text == empty || is_default_error_name(text)) {
+    return pts_string_from_cstr(text->bytes);
   }
-  return name;
+  return text;
+}
+
+pts_value pts_error_own_stored_string(pts_value value) {
+  if (!pts_value_is_string(value)) {
+    return value;
+  }
+  pts_string *text = (pts_string *)pts_value_as_object(value);
+  pts_string *owned = pts_error_own_string(text);
+  if (owned == text) {
+    return value;
+  }
+  return pts_value_from_string(owned);
 }
 
 void pts_error_init(pts_error *error, pts_string *message, bool message_given, pts_object *options, bool options_given) {

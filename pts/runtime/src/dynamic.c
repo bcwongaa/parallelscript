@@ -532,8 +532,11 @@ pts_value pts_storable(pts_field_kind kind, const pts_check *check, pts_value va
     fits = value == PTS_VALUE_TRUE || value == PTS_VALUE_FALSE;
     break;
   case PTS_FIELD_STRING:
-    fits = is_string(value);
-    break;
+    if (!is_string(value)) {
+      fits = false;
+      break;
+    }
+    return pts_error_own_stored_string(value); /* a dynamic store of a sentinel must not keep it (H16) */
   default:
     fits = fits_integer(value, kind);
   }

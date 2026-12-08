@@ -1286,9 +1286,12 @@ static inline pts_value pts_result_get(const void *object, pts_site *site, const
 }
 void pts_result_set(pts_object *object, const char *name, pts_value value);
 
+/* A string value that is an Error's born-with name, or the message it has when the argument was omitted, copied so a store does not keep that sentinel (H16). */
+pts_value pts_error_own_stored_string(pts_value value);
 /* Writes value to an optional property: TypeError if the object can't hold it (no such property, or undefined for a field of another type). */
 void pts_optional_set_slow(pts_object *object, pts_site *site, const char *name, const struct pts_check *check, pts_value value);
 static inline void pts_optional_set(void *object, pts_site *site, const char *name, const struct pts_check *check, pts_value value) {
+  value = pts_error_own_stored_string(value);
   const pts_type *type = ((const pts_object *)object)->type;
   uint64_t cache = __atomic_load_n(&site->cache, __ATOMIC_RELAXED);
   if ((uintptr_t)type == (cache & PTS_SITE_TYPE_MASK)) {
@@ -2365,8 +2368,10 @@ pts_error *pts_error_new(const pts_type *type, pts_string *message);
 bool pts_is_error(const pts_object *object);
 /* Whether object's name is still the one its class was born with, not one a program assigned (H16). */
 bool pts_error_name_is_default(const pts_object *object);
-/* name, unless it is that born-with string, in which case a copy. A store of Error's name uses this. */
-pts_string *pts_error_copy_name(pts_string *name);
+/* Whether object's message is the one an omitted argument leaves, not one a program passed or assigned. */
+bool pts_error_message_was_omitted(const pts_object *object);
+/* text, unless it is a born-with name or that omitted message, in which case a copy. */
+pts_string *pts_error_own_string(pts_string *text);
 /* Error.prototype.toString: "name: message", or whichever of them isn't empty. */
 pts_string *pts_error_to_string(pts_error *error);
 /* The stack property: the name and message, then the frames where the error was made, formatted when first read. */

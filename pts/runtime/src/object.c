@@ -437,6 +437,7 @@ pts_value pts_optional_get_slow(const pts_object *object, pts_site *site, const 
 }
 
 void pts_optional_set_slow(pts_object *object, pts_site *site, const char *name, const pts_check *check, pts_value value) {
+  value = pts_error_own_stored_string(value); /* the inline already did; a direct call must too (H16) */
   const pts_type *type = object->type;
   const pts_field *field = find_field(type, name);
   if (field == NULL) {

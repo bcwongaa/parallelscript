@@ -199,6 +199,79 @@ const asIface: { message: string; z: string } = viaIface;
 const reqIface = new Request(url, { method: "POST", headers: asIface });
 console.log("err-iface", JSON.stringify(reqIface.headers.get("name")));
 
+// A store that is not an exact `name: string` write still assigns the prototype's
+// name: through `any`, a bracket, Object.assign, or `{ name?: string }` (H16).
+function setOptName(e: { name?: string }, n: string) { e.name = n; }
+const viaOpt = new Bag("boom");
+setOptName(viaOpt, aliasSrc.name);
+viaOpt.stack = "fine";
+const asOpt: { message: string; z: string } = viaOpt;
+const reqOpt = new Request(url, { method: "POST", headers: asOpt });
+console.log("err-opt", JSON.stringify(reqOpt.headers.get("name")), JSON.stringify(reqOpt.headers.get("message")), JSON.stringify(reqOpt.headers.get("z")));
+const viaAny = new Bag("boom");
+const anyBox: any = viaAny;
+anyBox.name = aliasSrc.name;
+viaAny.stack = "fine";
+const asAny: { message: string; z: string } = viaAny;
+const reqAny = new Request(url, { method: "POST", headers: asAny });
+console.log("err-any", JSON.stringify(reqAny.headers.get("name")), JSON.stringify(reqAny.headers.get("message")), JSON.stringify(reqAny.headers.get("z")));
+const viaBracket = new Bag("boom");
+viaBracket["name"] = aliasSrc.name;
+viaBracket.stack = "fine";
+const asBracket: { message: string; z: string } = viaBracket;
+const reqBracket = new Request(url, { method: "POST", headers: asBracket });
+console.log("err-bracket", JSON.stringify(reqBracket.headers.get("name")), JSON.stringify(reqBracket.headers.get("message")), JSON.stringify(reqBracket.headers.get("z")));
+const viaAssign = new Bag("boom");
+Object.assign(viaAssign, { name: aliasSrc.name });
+viaAssign.stack = "fine";
+const asAssign: { message: string; z: string } = viaAssign;
+const reqAssign = new Request(url, { method: "POST", headers: asAssign });
+console.log("err-assign", JSON.stringify(reqAssign.headers.get("name")), JSON.stringify(reqAssign.headers.get("message")), JSON.stringify(reqAssign.headers.get("z")));
+const typeAssign = new TypeError("boom");
+Object.assign(typeAssign, { name: new TypeError("other").name });
+typeAssign.stack = "fine";
+const asTypeAssign: { message: string } = typeAssign;
+const reqTypeAssign = new Request(url, { method: "POST", headers: asTypeAssign });
+console.log("err-assign-type", JSON.stringify(reqTypeAssign.headers.get("name")));
+
+// new Error() has no own message. new Error("") does. Assigning the omitted
+// message makes it own, including through `any`.
+const omitted = new Error();
+omitted.stack = "fine";
+const asOmitted: { message: string } = omitted;
+const reqOmitted = new Request(url, { method: "POST", headers: asOmitted });
+console.log("err-no-msg", JSON.stringify(reqOmitted.headers.get("name")), JSON.stringify(reqOmitted.headers.get("message")));
+const emptyMsg = new Error("");
+emptyMsg.stack = "fine";
+const asEmptyMsg: { message: string } = emptyMsg;
+const reqEmptyMsg = new Request(url, { method: "POST", headers: asEmptyMsg });
+console.log("err-empty-msg", JSON.stringify(reqEmptyMsg.headers.get("message")));
+const copiedMsg = new Error("boom");
+copiedMsg.message = new Error().message;
+copiedMsg.stack = "fine";
+const asCopiedMsg: { message: string } = copiedMsg;
+const reqCopiedMsg = new Request(url, { method: "POST", headers: asCopiedMsg });
+console.log("err-msg-copy", JSON.stringify(reqCopiedMsg.headers.get("message")));
+const anyMsg = new Error("boom");
+const msgBox: any = anyMsg;
+msgBox.message = new Error().message;
+anyMsg.stack = "fine";
+const asAnyMsg: { message: string } = anyMsg;
+const reqAnyMsg = new Request(url, { method: "POST", headers: asAnyMsg });
+console.log("err-msg-any", JSON.stringify(reqAnyMsg.headers.get("message")));
+
+// DOMException's name and message live on the prototype. The property read stays.
+const dom = new DOMException("boom");
+dom.stack = "fine";
+const asDom: { message: string } = dom;
+const reqDom = new Request(url, { method: "POST", headers: asDom });
+console.log("err-dom", JSON.stringify(dom.name), JSON.stringify(reqDom.headers.get("name")), JSON.stringify(reqDom.headers.get("message")));
+const domAbort = new DOMException("boom", "AbortError");
+domAbort.stack = "fine";
+const asDomAbort: { message: string } = domAbort;
+const reqDomAbort = new Request(url, { method: "POST", headers: asDomAbort });
+console.log("err-dom-abort", JSON.stringify(domAbort.name), JSON.stringify(reqDomAbort.headers.get("name")), JSON.stringify(reqDomAbort.headers.get("message")));
+
 // expect:
 // interdep POST "b1" 2 manual false body1 headers2 method3 redirect4 signal5
 // var-interdep POST "b1" 2 body1 headers2 method3
@@ -226,3 +299,14 @@ console.log("err-iface", JSON.stringify(reqIface.headers.get("name")));
 // err-literal "Error"
 // err-alias "Error"
 // err-iface "Error"
+// err-opt "Error" "boom" "1"
+// err-any "Error" "boom" "1"
+// err-bracket "Error" "boom" "1"
+// err-assign "Error" "boom" "1"
+// err-assign-type "TypeError"
+// err-no-msg null null
+// err-empty-msg ""
+// err-msg-copy ""
+// err-msg-any ""
+// err-dom "Error" null null
+// err-dom-abort "AbortError" null null

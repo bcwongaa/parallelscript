@@ -419,6 +419,16 @@ static const pts_method *header_getter(const pts_type *type, const char *name) {
   return NULL;
 }
 
+/* DOMException's name and message are prototype getters in JS, so neither is an own header (H16). */
+static bool is_dom_exception(const pts_object *object) {
+  for (const pts_type *type = object->type; type != NULL; type = type->parent) {
+    if (type->name != NULL && strcmp(type->name, "DOMException") == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /* The object's own string properties, in its descriptor's order (the order it was
  * written), not the sorted names of its static type. A getter runs once, here. */
 pts_map *pts_headers_from_object(pts_map *record, pts_value object) {
@@ -435,8 +445,10 @@ pts_map *pts_headers_from_object(pts_map *record, pts_value object) {
     if (pts_name_is_symbol(field->name)) {
       continue;
     }
-    /* Error's name is the prototype's until a program assigns it. message and cause are own (H16). */
-    if (field->offset == offsetof(pts_error, name) && pts_error_name_is_default(obj)) {
+    /* Error's name is the prototype's until a program assigns it. An omitted message is
+     * the same kind of sentinel. message, once passed or assigned, and cause are own (H16). */
+    if (pts_is_error(obj) && (field->offset == offsetof(pts_error, name) || field->offset == offsetof(pts_error, message)) &&
+        (is_dom_exception(obj) || (field->offset == offsetof(pts_error, name) ? pts_error_name_is_default(obj) : pts_error_message_was_omitted(obj)))) {
       continue;
     }
     switch (field->kind) {
