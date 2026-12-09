@@ -6,6 +6,9 @@
 // call and the other call sites of the same method, whose arguments lower, lost their instances
 // (`Expected Box<…>, got Box<any…>`). Only the failing sites may keep their erased copies (their
 // own results may come from them: only that they ran is printed).
+// Since D-240 (H17a, C248 fixed) that trigger lowers: the program keeps every instance and no
+// fallback runs. D-199's call-site narrowing keeps its unit tests (pts/lower/containing_code_test.go)
+// and has no end-to-end trigger now (C404).
 class Box<T> {
   constructor(public value: T) {}
 }

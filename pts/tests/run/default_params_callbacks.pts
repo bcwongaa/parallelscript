@@ -1,0 +1,153 @@
+// Guard for H17 (passes before it): functions, arrows and methods with defaults given where a
+// callback or function-typed property that takes the argument as required goes. D-055's
+// adapters pass `true` for an argument the callback type always passes (or `x !== undefined`
+// for one whose type holds undefined), an arrow shaped by such a type drops the flag, and an
+// array method's callback keeps it for holes (C111). Adapting interface methods for H17 must
+// keep these as they are.
+const xs = [10, 20, 30];
+console.log("map-arrow", xs.map((x, i = 0) => x + i).join(","));
+
+function fmt(x: number, i = 100): string {
+  return `${x}@${i}`;
+}
+console.log("map-declaration", [1, 2].map(fmt).join(","));
+
+function apply(f: (x: number) => number, v: number): number {
+  return f(v);
+}
+const triple = (x = 5) => x * 3;
+function dbl(x = 5): number {
+  return x * 2;
+}
+console.log("hof", apply((x = 5) => x * 2, 3), apply(triple, 4), triple(), apply(dbl, 3), dbl());
+
+function applyMaybe(f: (x: number | undefined) => number): string {
+  return `${f(1)},${f(undefined)}`;
+}
+function d(x = 5): number {
+  return x;
+}
+console.log("hof-undefined", applyMaybe((x = 7) => x), applyMaybe(d));
+
+class Fmt {
+  show(x: number, prefix = "#"): string {
+    return prefix + x;
+  }
+  wrap(s = "?"): string {
+    return `<${s}>`;
+  }
+}
+const f = new Fmt();
+function each(cb: (x: number, prefix: string) => string): string {
+  return cb(1, "*");
+}
+console.log("method-value", each(f.show), [3, 4].map((x) => f.show(x)).join(","), ["a", "b"].map((s) => f.wrap(s)).join(""), f.wrap());
+
+class Tagged {
+  tag = "sq";
+  label(suffix = "d"): string {
+    return `${this.tag}:${suffix}`;
+  }
+}
+const t = new Tagged();
+const bound = t.label.bind(t);
+function call1(cb: (x: string) => string): string {
+  return cb("cb");
+}
+console.log("bind", bound(), bound("x"), call1(bound), call1(t.label.bind(t)));
+
+function greet(greeting: string, name = "world"): string {
+  return `${greeting}, ${name}`;
+}
+const hi = greet.bind(null, "hi");
+console.log("bind-partial", hi(), hi("Ann"));
+
+const out: string[] = [];
+[1, 2].forEach((x, i, a, extra = "e") => {
+  out.push(`${x}${i}${a.length}${extra}`);
+});
+console.log("for-each-extra", out.join(","));
+
+class Btn {
+  onClick: (n: number) => string = (n = 1) => `click${n}`;
+}
+console.log("field", new Btn().onClick(5));
+
+function maker(base: number): (x: number) => number {
+  return (x = base) => x + base;
+}
+console.log("returned", maker(10)(1));
+
+function two(x = 5, y = 6): string {
+  return `${x}/${y}`;
+}
+const both: (x: number, y: number) => string = two;
+const one: (x: number) => string = two;
+console.log("typed-variable", both(1, 2), one(3), two());
+
+console.log("sort", [3, 1, 2].sort((a, b = 0) => a - b).join(","), "reduce", [1, 2, 3].reduce((acc, x, i = 10) => acc + x * i, 0));
+
+function app<T>(g: (x: T) => T, v: T): T {
+  return g(v);
+}
+console.log("generic-hof", app((x = 1) => x + 1, 5), app((s = "d") => s + "!", "w"));
+
+// object literals typed by the interface, and function-typed properties
+interface Labeller {
+  label(suffix: string): string;
+}
+interface Counter {
+  n: number;
+  next(step: number): number;
+}
+interface Handler {
+  fn: (x: number) => number;
+}
+interface Scaler {
+  scale(x: number): number;
+}
+type Aliased = { label(suffix: string): string };
+const lit: Labeller = {
+  label(suffix = "o") {
+    return `o:${suffix}`;
+  },
+};
+const arrowLit: Labeller = { label: (suffix = "a") => `a:${suffix}` };
+const counter: Counter = {
+  n: 0,
+  next(step = 1) {
+    this.n += step;
+    return this.n;
+  },
+};
+function thrice(x = 3): number {
+  return x * 3;
+}
+const h1: Handler = { fn: (x = 3) => x * 10 };
+const h2: Handler = { fn: thrice };
+const sc: Scaler = {
+  scale(x: number, by = 10) {
+    return x * by;
+  },
+};
+const aliased: Aliased = {
+  label(suffix = "al") {
+    return `al:${suffix}`;
+  },
+};
+console.log("literals", lit.label("x"), arrowLit.label("y"), counter.next(5), counter.next(2), h1.fn(2), h2.fn(2), thrice(), sc.scale(4), aliased.label("t"));
+// expect:
+// map-arrow 10,21,32
+// map-declaration 1@0,2@1
+// hof 6 12 15 6 10
+// hof-undefined 1,7 1,5
+// method-value *1 #3,#4 <a><b> <?>
+// bind sq:d sq:x sq:cb sq:cb
+// bind-partial hi, world hi, Ann
+// for-each-extra 102e,212e
+// field click5
+// returned 11
+// typed-variable 1/2 3/6 5/6
+// sort 1,2,3 reduce 8
+// generic-hof 6 w!
+// literals o:x a:y 5 7 20 6 9 40 al:t

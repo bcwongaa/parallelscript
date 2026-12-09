@@ -1,0 +1,178 @@
+// skip: known issue (H17b, C17): a method with a default or an optional parameter doesn't provide an interface's or a base class's method that takes the argument as required (PTS1001); see docs/agent/hardening-evidence/h17-reproducer.md
+// A class instance whose method has a default goes where an interface taking the argument as
+// required goes, in every position a conversion happens: a parameter, a field, array elements, a
+// return, a union with null, a Map's value, a conditional of two classes, an interface that
+// extends another, generic interfaces and classes, a generic method (whose typed calls find
+// the instance, D-191), a method a subclass inherits, an object literal's own shape, and a
+// method read off the interface value (H17, C17). Was PTS1001 `… whose label it doesn't
+// provide with the same types`.
+interface Labeller {
+  label(suffix: string): string;
+}
+class Sq {
+  label(suffix = "sq"): string {
+    return `sq:${suffix}`;
+  }
+}
+function use(l: Labeller): string {
+  return l.label("p");
+}
+console.log("parameter", use(new Sq()));
+
+class Holder {
+  l: Labeller;
+  constructor() {
+    this.l = new Sq();
+  }
+}
+console.log("field", new Holder().l.label("f"));
+
+const ls: Labeller[] = [new Sq()];
+ls.push(new Sq());
+console.log("elements", ls.map((l) => l.label("e")).join(","));
+
+function make(): Labeller {
+  return new Sq();
+}
+console.log("return", make().label("r"));
+
+let maybeL: Labeller | null = null;
+maybeL = new Sq();
+if (maybeL !== null) console.log("union", maybeL.label("u"));
+
+const byName = new Map<string, Labeller>();
+byName.set("a", new Sq());
+console.log("map", byName.get("a")!.label("m"));
+
+class Other {
+  label(suffix: string): string {
+    return `other:${suffix}`;
+  }
+}
+function pick(b: boolean): Labeller {
+  return b ? new Sq() : new Other();
+}
+console.log("conditional", pick(true).label("t"), pick(false).label("f"));
+
+const narrowed: Labeller = new Sq();
+if (narrowed instanceof Sq) console.log("instanceof", narrowed.label());
+
+// an interface extending another
+interface Named {
+  name(prefix: string): string;
+}
+interface Aged extends Named {
+  age(): number;
+}
+class Person implements Aged {
+  name(prefix = "Mx. "): string {
+    return prefix + "Lee";
+  }
+  age(): number {
+    return 40;
+  }
+}
+const aged: Aged = new Person();
+const named: Named = aged;
+console.log("extends", aged.name("Dr. "), named.name("Prof. "), aged.age(), new Person().name());
+
+// generic interfaces and classes
+interface GenericLabeller<T> {
+  label(x: T): string;
+}
+class Gq implements GenericLabeller<string> {
+  label(x = "gq"): string {
+    return `gq:${x}`;
+  }
+}
+const gl: GenericLabeller<string> = new Gq();
+console.log("generic-interface", gl.label("x"), new Gq().label());
+
+interface Store<T> {
+  put(x: T, times: number): string;
+}
+class Mem<T> implements Store<T> {
+  put(x: T, times = 1): string {
+    let s = "";
+    for (let i = 0; i < times; i++) s += String(x);
+    return s;
+  }
+}
+const store: Store<number> = new Mem<number>();
+console.log("generic-class", store.put(7, 3), new Mem<string>().put("a"));
+
+// generic methods, one returning a generic class's instance
+interface Tagger {
+  tag<T>(x: T, label: string): string;
+}
+class T1 implements Tagger {
+  tag<T>(x: T, label = "t"): string {
+    return `${label}=${x}`;
+  }
+}
+const tagger: Tagger = new T1();
+console.log("generic-method", tagger.tag(5, "five"), tagger.tag("s", "str"), new T1().tag(true));
+
+class Box<T> {
+  constructor(public value: T) {}
+}
+interface Maker {
+  make<T>(x: T, n: number): Box<T>;
+}
+class M implements Maker {
+  make<T>(x: T, n = 2): Box<T> {
+    console.log("n", n);
+    return new Box(x);
+  }
+}
+const maker: Maker = new M();
+const made: Box<number> = maker.make(5, 4);
+console.log("generic-instance", made.value + 1, new M().make("s").value);
+
+// a method a subclass inherits from a class that doesn't implement the interface
+class Base {
+  label(suffix = "base"): string {
+    return `base:${suffix}`;
+  }
+}
+class Sub extends Base implements Labeller {}
+const inherited: Labeller = new Sub();
+console.log("inherited", inherited.label("x"), new Sub().label());
+
+// an object literal's own shape
+const literal = {
+  label(suffix = "o"): string {
+    return `o:${suffix}`;
+  },
+};
+console.log("literal", use(literal), literal.label());
+
+// the interface value's method, bound and called back
+class Tagged implements Labeller {
+  tag = "tg";
+  label(suffix = "d"): string {
+    return `${this.tag}:${suffix}`;
+  }
+}
+const tl: Labeller = new Tagged();
+const bound = tl.label.bind(tl);
+console.log("bound", ["a", "b"].map((s) => bound(s)).join(","), ["c"].map((s) => tl.label(s)).join(","));
+// expect:
+// parameter sq:p
+// field sq:f
+// elements sq:e,sq:e
+// return sq:r
+// union sq:u
+// map sq:m
+// conditional sq:t other:f
+// instanceof sq:sq
+// extends Dr. Lee Prof. Lee 40 Mx. Lee
+// generic-interface gq:x gq:gq
+// generic-class 777 a
+// generic-method five=5 str=s t=true
+// n 4
+// n 2
+// generic-instance 6 s
+// inherited base:x base:base
+// literal o:p o:o
+// bound tg:a,tg:b tg:c

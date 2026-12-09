@@ -1,4 +1,3 @@
-// skip: known issue (C250, H17): a demand by name whose AllInstances lowering fails at its own site inside a trial's instance (C248) takes the trial back, so the value loses its instance where ValueInstances keeps it (pre-existing)
 // C176 (H09b5b review round 1, F7, pre-existing): the call_site trigger (an interface call by
 // name whose AllInstances lowering fails at its own site) inside a local arrow's instance body.
 // The report was the trial's own, so the trial was taken back silently and use's call kept the

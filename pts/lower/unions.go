@@ -1021,5 +1021,8 @@ func (l *lowerer) maybePassed(x ir.Expr, param ir.Type, node *ast.Node) []ir.Exp
 		return nil
 	}
 	missing := &ir.IsNullish{X: x, Only: ir.Undefined}
-	return []ir.Expr{&ir.Conditional{Cond: missing, Then: &ir.LeftOut{T: param}, Else: value}, &ir.Unary{Op: ir.Not, X: missing}}
+	// The flag is a given, not a boolean, so that calls that convert their arguments to the
+	// parameters' types (an instance's erased copy, C248) take it as it is.
+	flag := &ir.Conditional{Cond: missing, Then: &ir.GivenConst{Value: false}, Else: &ir.GivenConst{Value: true}}
+	return []ir.Expr{&ir.Conditional{Cond: missing, Then: &ir.LeftOut{T: param}, Else: value}, flag}
 }

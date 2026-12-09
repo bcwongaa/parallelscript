@@ -1,0 +1,38 @@
+// C250's trigger without a rest parameter (H17): inside a local arrow's speculative instance (a
+// trial, D-199), an interface call by name of a generic method passes a value that may be
+// undefined to an optional parameter (C248's `converting boolean to given`). The trial took its
+// own report back, so use's value call kept the erased copy (`Expected Box<number>, got
+// Box<any>`) where ValueInstances keeps la's instance. The rest-parameter form is
+// run/generic_fallback_site_inside_a_trial.pts.
+class Box<T> {
+  constructor(public value: T) {}
+}
+interface M {
+  f<T>(x: T, a?: number): Box<T>;
+}
+class CM implements M {
+  f<T>(x: T, a?: number): Box<T> {
+    console.log("a", a ?? "u");
+    return new Box(x);
+  }
+}
+function maybe(): number | undefined {
+  return undefined;
+}
+const m: M = new CM();
+function use(g: <T>(x: T) => Box<T>): number {
+  return g(5).value + 1;
+}
+function main(): void {
+  const la = <T,>(x: T): Box<T> => {
+    const b: Box<T> = m.f(x, maybe());
+    console.log("inner", b.value === x);
+    return new Box(x);
+  };
+  console.log("value call", use(la));
+}
+main();
+// expect:
+// a u
+// inner true
+// value call 6

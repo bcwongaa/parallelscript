@@ -3,6 +3,9 @@
 // first seen in the H09b3a review's r02) sent the whole build to ValueInstances, where the unrelated
 // interface call lost its instance too (`Expected Box<number>, got Box<any>`), and the failing call
 // its own. Only the failing call may keep its erased copy.
+// Since D-240 (H17a, C248 fixed) that trigger lowers: the program keeps every instance and no
+// fallback runs. D-199's call-site narrowing keeps its unit tests (pts/lower/containing_code_test.go)
+// and has no end-to-end trigger now (C404).
 class Box<T> {
   constructor(public value: T) {}
 }

@@ -1,0 +1,45 @@
+// skip: known issue (H17b, C17): a generic method or value whose instance carries a default's given flag isn't found by a call whose signature has none, so the call takes the erased copy (TypeError); see docs/agent/hardening-evidence/h17-reproducer.md
+// A generic method or function value with a default, called as a signature that takes the
+// argument as required, finds its instance (H17): a dispatched abstract method (D-101, D-191)
+// and generic values (D-148) whose instance's parameters carry the default's given flag where
+// the call's signature has none. The lookup missed it, so the call took the erased copy, whose
+// Box<any> failed the result's check: `TypeError: Expected Box<number>, got Box<any>`.
+class Box<T> {
+  constructor(public value: T) {}
+}
+
+// a dispatched abstract generic method implemented with a default
+abstract class Base {
+  abstract make<T>(x: T, n: number): Box<T>;
+}
+class Impl extends Base {
+  make<T>(x: T, n = 2): Box<T> {
+    console.log("n", n);
+    return new Box(x);
+  }
+}
+const base: Base = new Impl();
+const b: Box<number> = base.make(5, 7);
+console.log("dispatched", b.value + 1, new Impl().make("s").value);
+
+// a generic arrow with a default where a generic function type with a required parameter goes
+function use(h: <T>(x: T, n: number) => Box<T>): number {
+  const made: Box<number> = h(5, 3);
+  return made.value + 1;
+}
+console.log("arrow", use(<T,>(x: T, n = 1): Box<T> => new Box(x)));
+
+// a generic function declaration with a default as such a value
+function mk<T>(x: T, n = 1): Box<T> {
+  console.log("mk n", n);
+  return new Box(x);
+}
+console.log("declaration", use(mk), mk("z").value);
+// expect:
+// n 7
+// n 2
+// dispatched 6 s
+// arrow 6
+// mk n 3
+// mk n 1
+// declaration 6 z

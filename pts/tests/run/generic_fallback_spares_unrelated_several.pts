@@ -5,6 +5,9 @@
 // before a rest parameter). The driver lowered the whole program again with DeclaredInstances,
 // where the unrelated local arrow, the unrelated interface call and useDogs' call of its inline
 // arrow lost their instances. All three failing units, and only they, may be dropped.
+// Since D-240 (H17a, C248 fixed) the interface call site's trigger lowers: that unit no longer
+// fails, while the other two still fall back as before. D-199's call-site narrowing keeps its unit
+// tests (pts/lower/containing_code_test.go) and has no end-to-end trigger now (C404).
 class Box<T> {
   constructor(public value: T) {}
 }

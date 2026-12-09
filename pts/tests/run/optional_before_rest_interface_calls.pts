@@ -1,0 +1,125 @@
+// Typed calls of generic methods and values (D-148's value calls, D-101's dispatched calls,
+// D-191's calls by name through interfaces and object literals) given an argument that may be
+// undefined for an optional parameter, before a rest parameter or not, pass its given flag
+// (D-063: `x !== undefined`), evaluate it once and find their instances (H17, C248). The flag,
+// a boolean where the instance call wanted a `given`, was PTS1001 `converting boolean to
+// given`, which sent the whole program to the ValueInstances fallback, where these calls took
+// erased copies: `TypeError: Expected Box<number[]>, got Box<any[]>`.
+class Box<T> {
+  constructor(public value: T) {}
+}
+let calls = 0;
+function maybe(): number | undefined {
+  calls++;
+  return calls % 2 === 0 ? 4 : undefined;
+}
+
+// a method that isn't generic (always worked)
+interface Plain {
+  f(a?: number, ...xs: number[]): string;
+}
+class CPlain implements Plain {
+  f(a?: number, ...xs: number[]): string {
+    return `${a ?? "u"}|${xs.join(",")}`;
+  }
+}
+const plain: Plain = new CPlain();
+console.log("plain", plain.f(), plain.f(1), plain.f(1, 2, 3), plain.f(undefined, 2), plain.f(maybe(), 1, 2), calls);
+
+// an interface's generic method: C248's call, then the other argument shapes
+interface M {
+  f<T>(a?: number, ...xs: T[]): Box<T[]>;
+}
+class CM implements M {
+  f<T>(a?: number, ...xs: T[]): Box<T[]> {
+    console.log("a", a ?? "u");
+    return new Box(xs);
+  }
+}
+const m: M = new CM();
+const b1: Box<number[]> = m.f(maybe(), 1, 2);
+const b2: Box<number[]> = m.f(maybe(), 3);
+console.log("interface", b1.value.length, b1.value[0] + 1, b2.value[0] + 1, calls);
+const v: number | undefined = calls > 100 ? 1 : undefined;
+const holes: (number | undefined)[] = [undefined, 2];
+const c1: Box<string[]> = m.f();
+const c2: Box<string[]> = m.f(1, "x");
+const c3: Box<number[]> = m.f(undefined, 5);
+const c4: Box<number[]> = m.f(v, 6, 7);
+const c5: Box<number[]> = m.f(holes[0], 8);
+const c6: Box<number[]> = m.f(holes[1], 9);
+console.log("shapes", c1.value.length, c2.value[0], c3.value[0] + 1, c4.value.length, c5.value[0] + 1, c6.value[0] + 1);
+
+// an optional parameter without a rest one, and a default
+interface N {
+  g<T>(x: T, a?: number): Box<T>;
+  h<T>(x: T, a?: number): Box<T>;
+}
+class CN implements N {
+  g<T>(x: T, a?: number): Box<T> {
+    console.log("g a", a ?? "u");
+    return new Box(x);
+  }
+  h<T>(x: T, a = 9): Box<T> {
+    console.log("h a", a);
+    return new Box(x);
+  }
+}
+const n: N = new CN();
+const g1: Box<number> = n.g(5, maybe());
+const h1: Box<number> = n.h(6, maybe());
+const h2: Box<number> = n.h(7, maybe());
+console.log("optional", g1.value + 1, h1.value + 1, h2.value + 1, calls);
+
+// a generic function value (D-148)
+const gv = <T,>(a?: number, ...xs: T[]): Box<T[]> => new Box(xs);
+function useValue(h: <T>(a?: number, ...xs: T[]) => Box<T[]>): number {
+  const made: Box<number[]> = h(maybe(), 4, 5);
+  const other: Box<number[]> = h(1, 6);
+  return made.value[0] + other.value[0];
+}
+console.log("value", useValue(gv), calls);
+
+// a dispatched abstract generic method (D-101)
+abstract class Base {
+  abstract f<T>(a?: number, ...xs: T[]): Box<T[]>;
+}
+class Impl extends Base {
+  f<T>(a?: number, ...xs: T[]): Box<T[]> {
+    return new Box(xs);
+  }
+}
+const base: Base = new Impl();
+const d1: Box<number[]> = base.f(maybe(), 1, 2);
+const d2: Box<string[]> = base.f(3, "s");
+console.log("dispatched", d1.value[0] + d1.value[1], d2.value[0], calls);
+
+// an object literal's generic method behind the interface (D-191)
+const literal: M = {
+  f<T>(a?: number, ...xs: T[]): Box<T[]> {
+    console.log("literal a", a ?? "u");
+    return new Box(xs);
+  },
+};
+const l1: Box<number[]> = literal.f(maybe(), 1, 2);
+console.log("literal", l1.value.length, l1.value[1] + 1, calls);
+// expect:
+// plain u| 1| 1|2,3 u|2 u|1,2 1
+// a 4
+// a u
+// interface 2 2 4 3
+// a u
+// a 1
+// a u
+// a u
+// a u
+// a 2
+// shapes 0 x 6 2 9 10
+// g a 4
+// h a 9
+// h a 4
+// optional 6 7 8 6
+// value 10 7
+// dispatched 3 s 8
+// literal a u
+// literal 2 3 9

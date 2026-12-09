@@ -1,0 +1,121 @@
+// skip: known issue (H17b, C17): a method with a default or an optional parameter doesn't provide an interface's or a base class's method that takes the argument as required (PTS1001); see docs/agent/hardening-evidence/h17-reproducer.md
+// An override with a default, or an optional parameter, of a method that takes the argument as
+// required, abstract or not (H17, C17): calls through the base class always pass the argument,
+// calls typed as the subclass may leave it out, and a parameter the overridden method doesn't
+// declare at all is left out by calls through the base. Was PTS1001 `overriding Shape.label
+// with other parameter or result types`.
+
+// an abstract method implemented with a default
+abstract class Shape {
+  abstract label(suffix: string): string;
+  describe(): string {
+    return this.label("d");
+  }
+}
+class Square extends Shape {
+  label(suffix = "sq"): string {
+    return `sq:${suffix}`;
+  }
+}
+const shape: Shape = new Square();
+console.log("abstract", new Square().label(), shape.label("x"), shape.describe());
+
+// a concrete method overridden with a default
+class Base {
+  label(suffix: string): string {
+    return `base:${suffix}`;
+  }
+}
+class Sub extends Base {
+  override label(suffix = "sub"): string {
+    return `sub:${suffix}`;
+  }
+}
+const base: Base = new Sub();
+console.log("concrete", new Sub().label(), base.label("x"), new Base().label("y"));
+
+// an override adding a parameter with a default
+class Area {
+  area(scale: number): number {
+    return scale;
+  }
+}
+class BiggerArea extends Area {
+  override area(scale: number, extra = 100): number {
+    return scale + extra;
+  }
+}
+const area: Area = new BiggerArea();
+console.log("extra", area.area(1), new BiggerArea().area(1), new BiggerArea().area(1, 2));
+
+// an override with a default calling super
+class Wrapped extends Base {
+  override label(suffix = "wrapped"): string {
+    return "[" + super.label(suffix) + "]";
+  }
+}
+const wrapped: Base = new Wrapped();
+console.log("super", wrapped.label("x"), new Wrapped().label());
+
+// an abstract class implementing an interface, its subclass giving the default
+interface Labeller {
+  label(suffix: string): string;
+}
+abstract class Labelled implements Labeller {
+  abstract label(suffix: string): string;
+}
+class Circle extends Labelled {
+  label(suffix = "ci"): string {
+    return `ci:${suffix}`;
+  }
+}
+const asInterface: Labeller = new Circle();
+const asAbstract: Labelled = new Circle();
+console.log("abstract-interface", asInterface.label("i"), asAbstract.label("b"));
+
+// three levels: the middle one adds the default, the last one keeps the parameter optional
+class A {
+  f(x: number): string {
+    return `A${x}`;
+  }
+}
+class B extends A {
+  override f(x = 2): string {
+    return `B${x}`;
+  }
+}
+class C extends B {
+  override f(x?: number): string {
+    return `C${x ?? "u"}`;
+  }
+}
+const chain: A[] = [new A(), new B(), new C()];
+for (const it of chain) console.log("chain", it.f(1));
+const middle: B = new C();
+console.log("chain-left-out", middle.f(), new B().f());
+
+// an instance of a generic class's method overridden with a default
+class Holder<T> {
+  constructor(public v: T) {}
+  put(x: T): string {
+    return `put:${x}`;
+  }
+}
+class NumHolder extends Holder<number> {
+  override put(x = 9): string {
+    return `num:${x}`;
+  }
+}
+const holder: Holder<number> = new NumHolder(1);
+console.log("generic-base", holder.put(3), new NumHolder(2).put());
+// expect:
+// abstract sq:sq sq:x sq:d
+// concrete sub:sub sub:x base:y
+// extra 101 101 3
+// super [base:x] [base:wrapped]
+// abstract-interface ci:i ci:b
+// chain A1
+// chain B1
+// chain C1
+// chain-left-out Cu B2
+// generic-base num:3 num:9

@@ -1,0 +1,195 @@
+// skip: known issue (H17b, C17): a method with a default or an optional parameter doesn't provide an interface's or a base class's method that takes the argument as required (PTS1001); see docs/agent/hardening-evidence/h17-reproducer.md
+// A class method with a default, or an optional parameter, provides an interface method that
+// takes the argument as required (H17, C17, Grok #5). Calls through the interface always pass
+// the argument, so the default applies only where the method is called directly or where the
+// interface's parameter holds undefined and the call passes it (D-055, D-063); a parameter the
+// interface doesn't declare at all is left out. Was PTS1001 `using a Sq as a {label(string):
+// string}, whose label it doesn't provide with the same types`.
+
+// Grok's probe (27_method_iface.pts)
+interface Labeller {
+  label(suffix: string): string;
+}
+class Sq implements Labeller {
+  label(suffix = "sq"): string {
+    return `label:${suffix}`;
+  }
+}
+const through: Labeller = new Sq();
+console.log("direct", new Sq().label());
+console.log("iface", through.label("x"));
+
+// undefined through a required `string | undefined` parameter takes the default
+interface MaybeLabeller {
+  label(suffix: string | undefined): string;
+}
+class Mq implements MaybeLabeller {
+  label(suffix = "mq"): string {
+    return `mq:${suffix}`;
+  }
+}
+function maybe(b: boolean): string | undefined {
+  return b ? "m" : undefined;
+}
+const ml: MaybeLabeller = new Mq();
+console.log("undefined", ml.label("x"), ml.label(undefined), ml.label(maybe(true)), ml.label(maybe(false)));
+const vals: (string | undefined)[] = ["v", undefined];
+for (const v of vals) console.log("variable", ml.label(v));
+
+// a default whose declared type holds undefined
+class Uq implements MaybeLabeller {
+  label(suffix: string | undefined = "uq"): string {
+    return `uq:${suffix}`;
+  }
+}
+const ul: MaybeLabeller = new Uq();
+console.log("undefined-typed", ul.label("x"), ul.label(undefined), new Uq().label());
+
+// an optional parameter without a default
+class Oq implements Labeller {
+  label(suffix?: string): string {
+    return `oq:${suffix ?? "none"}`;
+  }
+}
+const ol: Labeller = new Oq();
+console.log("optional", new Oq().label(), ol.label("x"));
+
+// an extra parameter with a default that the interface doesn't declare: left out
+interface Scaler {
+  scale(x: number): number;
+}
+class Times implements Scaler {
+  scale(x: number, by = 10): number {
+    return x * by;
+  }
+}
+const sc: Scaler = new Times();
+console.log("extra", new Times().scale(2), new Times().scale(2, 3), sc.scale(4));
+
+// two defaults, the interface requiring the first and leaving the second optional
+interface Pair {
+  make(a: number, b?: number): string;
+}
+class P implements Pair {
+  make(a = 1, b = 2): string {
+    return `${a},${b}`;
+  }
+}
+const pair: Pair = new P();
+console.log("two", new P().make(), pair.make(5), pair.make(5, 6), pair.make(5, undefined));
+
+// a default between required parameters
+interface Joiner {
+  join(a: string, b: string | undefined, c: string): string;
+}
+class J implements Joiner {
+  join(a: string, b = "B", c: string): string {
+    return a + b + c;
+  }
+}
+const joiner: Joiner = new J();
+console.log("middle", joiner.join("a", "b", "c"), joiner.join("a", undefined, "c"), new J().join("x", undefined, "z"));
+
+// number and boolean defaults
+interface Calc {
+  f(n: number, flag: boolean): string;
+}
+class C implements Calc {
+  f(n = 7, flag = true): string {
+    return `${n}:${flag}`;
+  }
+}
+const calc: Calc = new C();
+console.log("values", new C().f(), calc.f(0, false), calc.f(3, true));
+
+// a default reading `this` and an earlier parameter
+interface Greeter {
+  greet(name: string, greeting: string): string;
+}
+class G implements Greeter {
+  prefix = "Dr. ";
+  greet(name: string, greeting = "hello " + this.prefix + name.length): string {
+    return `${greeting} ${name}`;
+  }
+}
+const greeter: Greeter = new G();
+console.log("this", new G().greet("Ann"), greeter.greet("Bob", "hi"));
+
+// an object default
+class Opts {
+  constructor(public n: number) {}
+}
+interface Runner {
+  run(o: Opts): number;
+}
+class R implements Runner {
+  run(o = new Opts(42)): number {
+    return o.n;
+  }
+}
+const runner: Runner = new R();
+console.log("object", new R().run(), runner.run(new Opts(1)));
+
+// no `implements`: the class's instance fits the interface structurally
+class Plain {
+  label(suffix = "plain"): string {
+    return `plain:${suffix}`;
+  }
+}
+const pl: Labeller = new Plain();
+console.log("structural", pl.label("s"), new Plain().label());
+
+// classes with and without the default behind one interface
+class WithDefault implements Labeller {
+  label(suffix = "a"): string {
+    return `A:${suffix}`;
+  }
+}
+class WithoutDefault implements Labeller {
+  label(suffix: string): string {
+    return `B:${suffix}`;
+  }
+}
+const mixed: Labeller[] = [new WithDefault(), new WithoutDefault(), new Sq()];
+for (const l of mixed) console.log("mixed", l.label("x"));
+
+// one method providing an interface with the parameter optional and one with it required
+interface Opt {
+  f(x?: number): number;
+}
+interface Req {
+  f(x: number): number;
+}
+class Both implements Opt, Req {
+  f(x = 1): number {
+    return x * 2;
+  }
+}
+const both = new Both();
+const asOpt: Opt = both;
+const asReq: Req = both;
+console.log("both", asOpt.f(), asOpt.f(5), asReq.f(7));
+
+// an interface value whose parameter is optional where one whose parameter is required goes
+const fromOpt: Req = asOpt;
+console.log("iface-to-iface", fromOpt.f(4));
+// expect:
+// direct label:sq
+// iface label:x
+// undefined mq:x mq:mq mq:m mq:mq
+// variable mq:v
+// variable mq:mq
+// undefined-typed uq:x uq:uq uq:uq
+// optional oq:none oq:x
+// extra 20 6 40
+// two 1,2 5,2 5,6 5,2
+// middle abc aBc xBz
+// values 7:true 0:false 3:true
+// this hello Dr. 3 Ann hi Bob
+// object 42 1
+// structural plain:s plain:plain
+// mixed A:x
+// mixed B:x
+// mixed label:x
+// both 2 10 14
+// iface-to-iface 8
