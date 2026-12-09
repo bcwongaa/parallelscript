@@ -34,9 +34,49 @@ console.log("class", classHeaders.get("count"), classHeaders.get("label"), class
 const loose: any = { a: 2, b: null, e: "u" };
 show("any", new Headers(loose));
 
+// The whole walk, in the object's order: a typed string-field object or a subclass whose
+// object holds more than its type says, accessors (a setter alone reads undefined), the
+// order of getters and toString calls, and a throwing toString that stops it (review 11).
+function all(label: string, headers: Headers): void {
+    const out: string[] = [];
+    headers.forEach((value, name) => { out.push(`${name}=${JSON.stringify(value)}`); });
+    console.log(label, out.join(" "));
+}
+type Strings = { a: string };
+const wider = { a: "x", n: 5, b: true, o: { toString() { return "O"; } } };
+const strings: Strings = wider;
+all("typed-extra", new Headers(strings));
+class Base { a = "base"; }
+class Sub extends Base { n = 42; z = "zz"; }
+type BaseFields = { a: string };
+const base: BaseFields = new Sub();
+all("subclass", new Headers(base));
+const log: string[] = [];
+const accessors: any = {
+    get a() { log.push("get a"); return 1; },
+    set s(v: string) { log.push("set s"); },
+    get gs() { log.push("get gs"); return { toString() { log.push("gs.toString"); return "GS"; } }; },
+    set gs(v: any) { log.push("set gs"); },
+    m: { toString() { log.push("m.toString"); return "M"; } },
+};
+all("accessors", new Headers(accessors));
+console.log("order", log.join(", "));
+log.length = 0;
+const throwing: any = { a: { toString(): string { log.push("a.toString"); throw new EvalError("ts"); } }, get b() { log.push("get b"); return "B"; } };
+try {
+    all("throwing", new Headers(throwing));
+} catch (e) {
+    console.log("throwing", (e as Error).name, (e as Error).message, log.join(","));
+}
+
 // expect:
 // request a="1" b="true" c="null" d="undefined" e="s" f="obj"
 // response 201 0 3 0.5
 // getters a="7" b="false" c=- d=- e="t" f=-
 // class 3 c false false 9
 // any a="2" b="null" c=- d=- e="u" f=-
+// typed-extra a="x" b="true" n="5" o="O"
+// subclass a="base" n="42" z="zz"
+// accessors a="1" gs="GS" m="M" s="undefined"
+// order get a, get gs, gs.toString, m.toString
+// throwing EvalError ts a.toString

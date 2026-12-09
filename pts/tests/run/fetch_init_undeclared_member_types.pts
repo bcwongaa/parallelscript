@@ -2,8 +2,9 @@
 // by name at run time (H16 review 9). When it holds another type than the dictionary's
 // member, the read is D-070's checked conversion: a TypeError, as the same object given
 // through `any` is. Node converts it instead (`method: 5` is the method "5"); this is an
-// intentional difference (D-239). A member of the right type is read as Node reads it.
-import { Request, Response } from "pts:http";
+// intentional difference (D-239), as is a function in a header record (C402). A member of the
+// right type is read as Node reads it.
+import { Headers, Request, Response } from "pts:http";
 
 const url = "http://example.com/";
 interface Narrow { headers?: HeadersInit; note?: string }
@@ -28,6 +29,18 @@ const textStatus = { note: "s", status: "201" };
 const viaStatus: StatusText = textStatus;
 attempt("status-string", () => String(new Response(null, viaStatus).status));
 
+// A function in a header record: Node's header is its source text, which a compiled program
+// doesn't keep, so the walk throws a TypeError a program can catch (C402).
+interface NoHeaders { method?: string; note?: string }
+const withFunction = { note: "c", headers: { a: "x", f: (n: number) => n + 1 } };
+const viaFunction: NoHeaders = withFunction;
+attempt("header-function", () => String(new Request(url, viaFunction).headers.get("a")));
+const functionRecord = { a: "x", f: (n: number) => n + 1 };
+const fewer: { a: string } = functionRecord;
+attempt("typed-header-function", () => String(new Headers(fewer).get("a")));
+const looseFunction: any = { a: "x", f: () => 1 };
+attempt("any-header-function", () => String(new Headers(looseFunction).get("a")));
+
 const fine = { note: "f", method: "PUT" };
 const viaFine: Narrow = fine;
 attempt("method-string", () => new Request(url, viaFine).method);
@@ -36,4 +49,7 @@ attempt("method-string", () => new Request(url, viaFine).method);
 // method-number TypeError Expected string | undefined, got number
 // body-number TypeError Expected null | string | undefined, got number
 // status-string TypeError Expected number | undefined, got string
+// header-function TypeError converting a function to a string is not supported yet (header 'f')
+// typed-header-function TypeError converting a function to a string is not supported yet (header 'f')
+// any-header-function TypeError converting a function to a string is not supported yet (header 'f')
 // method-string PUT

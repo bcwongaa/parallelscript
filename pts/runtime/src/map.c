@@ -402,6 +402,11 @@ static void header_set_value(pts_map *record, const char *name, pts_value value)
   if (value == PTS_VALUE_ABSENT) {
     return;
   }
+  if (pts_value_is_object(value) && pts_value_as_object(value)->type->kind == PTS_KIND_FUNCTION) {
+    /* Node's header is the function's source text, which a compiled program doesn't keep:
+     * a TypeError a program can catch, not ToString's exit (C402). */
+    pts_throw_new(&pts_type_builtin_TypeError, "converting a function to a string is not supported yet (header '%s')", name);
+  }
   header_set(record, name, pts_value_to_string(value));
 }
 
@@ -415,11 +420,11 @@ static const pts_method *header_getter(const pts_type *type, const char *name) {
   return NULL;
 }
 
-/* Whether field is an Error's name or message that its prototype provides: a born-with
+/* Whether field, of object, an Error, is its name or message that its prototype provides: a born-with
  * name, an omitted message, or a DOMException's, until a program passes or assigns one,
  * which every store copies without the flag (H16). message, once passed, and cause are own. */
 static bool is_inherited_error_text(const pts_object *object, const pts_field *field) {
-  if (!pts_is_error(object) || (field->offset != offsetof(pts_error, name) && field->offset != offsetof(pts_error, message))) {
+  if (field->offset != offsetof(pts_error, name) && field->offset != offsetof(pts_error, message)) {
     return false;
   }
   const pts_string *text = *(pts_string *const *)((const char *)object + field->offset);
@@ -437,17 +442,20 @@ pts_map *pts_headers_from_object(pts_map *record, pts_value object) {
   if (type->kind != PTS_KIND_OBJECT || type->fields == NULL) {
     return record;
   }
+  bool error = pts_is_error(obj);
   for (uint32_t i = 0; i < type->field_count; i++) {
     const pts_field *field = &type->fields[i];
     if (pts_name_is_symbol(field->name)) {
       continue;
     }
-    if (is_inherited_error_text(obj, field)) {
+    if (error && is_inherited_error_text(obj, field)) {
       continue;
     }
     const char *slot = (const char *)obj + field->offset;
     switch (field->kind) {
-    case PTS_FIELD_STRING:
+    case PTS_FIELD_STRING: /* its own string; NULL is no header */
+      header_set(record, field->name, *(pts_string *const *)slot);
+      break;
     case PTS_FIELD_OBJECT:
       header_set_value(record, field->name, pts_value_from_object(*(const void *const *)slot));
       break;
