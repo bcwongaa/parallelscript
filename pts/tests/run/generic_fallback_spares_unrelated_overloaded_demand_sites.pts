@@ -1,0 +1,65 @@
+// C176/C404 (H17a review 1, F2): the overloaded-type trigger at a value call (D-148) and a
+// dispatched abstract method (D-101), each with a rest parameter (siteDemandAt's demand sites),
+// which fail at AllInstances and ValueInstances alone. With the driver's narrowing the unrelated
+// call by name keeps its instance. This replaces C248 for
+// generic_fallback_spares_unrelated_{value_call_site,dispatched_rest_site}.pts.
+class Box<T> {
+  value: T;
+  constructor(value: T) { this.value = value; }
+}
+interface Ov {
+  (x: number): number;
+  (x: string): string;
+}
+interface M {
+  f<T, U>(x: T, y: U): Box<T>;
+  g<T, U>(x: T, y: U): Box<T>;
+}
+const literal: M = {
+  f<T, U>(x: T, y: U): Box<T> { return new Box(x); },
+  g<T, U>(x: T, y: U): Box<T> { return new Box(x); },
+};
+interface Maker {
+  make<T>(x: T): Box<T>;
+}
+class ClassMaker implements Maker {
+  make<T>(x: T): Box<T> {
+    return new Box(x);
+  }
+}
+abstract class Base {
+  abstract d<T, U>(x: T, y: U, ...r: number[]): Box<T>;
+}
+class Impl extends Base {
+  d<T, U>(x: T, y: U, ...r: number[]): Box<T> { return new Box(x); }
+}
+function attempt(label: string, f: () => string): void {
+  try {
+    console.log(label, f());
+  } catch (error: any) {
+    console.log(label, error.name, error.message);
+  }
+}
+const maker: Maker = new ClassMaker();
+const loose: any = (x: any) => x;
+attempt("victim", () => String(maker.make(5).value + 1));
+const hv = <T, U>(x: T, y: U, ...r: number[]): Box<T> => new Box(x);
+function useValue(h: <T, U>(x: T, y: U, ...r: number[]) => Box<T>): number {
+  const b: Box<number> = h<number, Ov>(1, loose, 2);
+  return b.value + 1;
+}
+// The failing calls' own results may come from their erased copies (the overloaded type is a
+// separate defect), so only that they ran is printed.
+try {
+  useValue(hv);
+} catch (error: any) {}
+console.log("value ran");
+const base: Base = new Impl();
+try {
+  const b: Box<number> = base.d<number, Ov>(1, loose, 3);
+} catch (error: any) {}
+console.log("dispatched ran");
+// expect:
+// victim 6
+// value ran
+// dispatched ran

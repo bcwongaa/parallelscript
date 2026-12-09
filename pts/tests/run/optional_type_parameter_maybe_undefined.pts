@@ -1,0 +1,60 @@
+// An optional parameter typed with the method's own type parameter, given a value that may be
+// undefined, through each kind of generic call: a value (D-148), a dispatched abstract method
+// (D-101), an object literal behind an interface (D-191), a keyed call (D-194) and a union T.
+// D-240 let these calls lower; the instance's check then ran on the left-out argument and threw
+// `Expected number, got undefined` (H17a review 1, F1). The value left out is the instance's.
+class Box<T> {
+  value: T;
+  constructor(value: T) { this.value = value; }
+}
+function maybe(): number | undefined {
+  return undefined;
+}
+function attempt(label: string, f: () => string): void {
+  try {
+    console.log(label, f());
+  } catch (e) {
+    console.log(label, "threw", (e as Error).name, (e as Error).message);
+  }
+}
+const gv = <T,>(x: T, a?: T): Box<T> => new Box(a === undefined ? x : a);
+function useValue(h: <T>(x: T, a?: T) => Box<T>): number {
+  const made: Box<number> = h(5, maybe());
+  return made.value + 1;
+}
+attempt("value", () => String(useValue(gv)));
+
+abstract class Base {
+  abstract f<T>(x: T, a?: T): Box<T>;
+}
+class Impl extends Base {
+  f<T>(x: T, a?: T): Box<T> {
+    return new Box(a === undefined ? x : a);
+  }
+}
+const base: Base = new Impl();
+attempt("dispatched", () => { const d: Box<number> = base.f(6, maybe()); return String(d.value + 1); });
+
+interface M {
+  f<T>(x: T, a?: T): Box<T>;
+  g<T>(x: T, a?: T): Box<T>;
+}
+const literal: M = {
+  f<T>(x: T, a?: T): Box<T> { return new Box(a === undefined ? x : a); },
+  g<T>(x: T, a?: T): Box<T> { return new Box(x); },
+};
+attempt("literal", () => { const l: Box<number> = literal.f(7, maybe()); return String(l.value + 1); });
+
+const key: "f" | "g" = Math.random() < 2 ? "f" : "g";
+attempt("keyed", () => { const k: Box<number> = literal[key](8, maybe()); return String(k.value + 1); });
+
+function maybeS(): string | number | undefined {
+  return undefined;
+}
+attempt("union", () => { const u: Box<string | number> = literal.f<string | number>("s", maybeS()); return String(u.value); });
+// expect:
+// value 6
+// dispatched 7
+// literal 8
+// keyed 9
+// union s

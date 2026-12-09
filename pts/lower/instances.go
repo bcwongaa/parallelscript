@@ -645,6 +645,16 @@ func (l *lowerer) passedAsIs(d *demand, args, values []ir.Expr, nodes []*ast.Nod
 	}
 	passed := make([]ir.Expr, len(args))
 	for i, arg := range args {
+		// maybePassed's argument for an optional parameter (D-240): left out where it is
+		// undefined, which its flag says, else the value, which is passed as any other is.
+		maybe, isMaybe := arg.(*ir.Conditional)
+		if isMaybe {
+			if _, ok := maybe.Then.(*ir.LeftOut); ok && want[i] != params[i] {
+				arg = maybe.Else
+			} else {
+				isMaybe = false
+			}
+		}
 		boxed, isBoxed := arg.(*ir.Box)
 		_, leftOut := arg.(*ir.LeftOut)
 		switch {
@@ -671,6 +681,9 @@ func (l *lowerer) passedAsIs(d *demand, args, values []ir.Expr, nodes []*ast.Nod
 			}
 		default:
 			return nil
+		}
+		if isMaybe {
+			passed[i] = &ir.Conditional{Cond: maybe.Cond, Then: &ir.LeftOut{T: want[i]}, Else: passed[i]}
 		}
 	}
 	return passed

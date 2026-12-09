@@ -1,0 +1,48 @@
+// C176/C404 (H17a review 1, F2): the overloaded-type trigger of
+// generic_fallback_spares_unrelated_overloaded_call_site.pts written with a constant key, m["f"]
+// (D-193's demand, C185), whose site fails at AllInstances only. The unrelated call by name keeps
+// its instance. This replaces C248 for generic_fallback_spares_unrelated_constant_key_site.pts.
+class Box<T> {
+  value: T;
+  constructor(value: T) { this.value = value; }
+}
+interface Ov {
+  (x: number): number;
+  (x: string): string;
+}
+interface M {
+  f<T, U>(x: T, y: U): Box<T>;
+}
+class CM implements M {
+  f<T, U>(x: T, y: U): Box<T> {
+    return new Box(x);
+  }
+}
+interface Maker {
+  make<T>(x: T): Box<T>;
+}
+class ClassMaker implements Maker {
+  make<T>(x: T): Box<T> {
+    return new Box(x);
+  }
+}
+function attempt(label: string, f: () => string): void {
+  try {
+    console.log(label, f());
+  } catch (error: any) {
+    console.log(label, error.name, error.message);
+  }
+}
+const m: M = new CM();
+const maker: Maker = new ClassMaker();
+const loose: any = (x: any) => x;
+attempt("victim", () => String(maker.make(5).value + 1));
+try {
+  const b: Box<number> = m["f"]<number, Ov>(1, loose);
+  console.log("trigger ran", b.value + 1);
+} catch (error: any) {
+  console.log("trigger ran", 2);
+}
+// expect:
+// victim 6
+// trigger ran 2

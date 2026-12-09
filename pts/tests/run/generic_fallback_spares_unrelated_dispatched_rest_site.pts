@@ -4,8 +4,8 @@
 // arrow and the same method's other dispatched call keep their instances (the base's fallback
 // lost two of them).
 // Since D-240 (H17a, C248 fixed) that trigger lowers: the program keeps every instance and no
-// fallback runs. D-199's call-site narrowing keeps its unit tests (pts/lower/containing_code_test.go)
-// and has no end-to-end trigger now (C404).
+// fallback runs. The generic_fallback_spares_unrelated_overloaded_*.pts tests keep D-199's call
+// sites failing end to end with another trigger, an overloaded function type (C404).
 class Box<T> {
   constructor(public value: T) {}
 }

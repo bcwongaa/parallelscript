@@ -1,0 +1,50 @@
+// C176/C404 (H17a review 1, F2): an interface call by name of a generic method whose explicit type
+// argument, for a parameter its result doesn't hold, is an overloaded function type: PTS1001 at that
+// site under AllInstances only, where ValueInstances lowers the call as its erased copy. Only that
+// call may keep its erased copy; the unrelated call by name keeps its instance (victim 6), which a
+// whole-program fallback would lose (`Expected Box<number>, got Box<any>`). This replaces C248, the
+// trigger D-240 fixed, for a call by name (generic_fallback_spares_unrelated_call_site.pts).
+class Box<T> {
+  value: T;
+  constructor(value: T) { this.value = value; }
+}
+interface Ov {
+  (x: number): number;
+  (x: string): string;
+}
+interface M {
+  f<T, U>(x: T, y: U): Box<T>;
+}
+class CM implements M {
+  f<T, U>(x: T, y: U): Box<T> {
+    return new Box(x);
+  }
+}
+interface Maker {
+  make<T>(x: T): Box<T>;
+}
+class ClassMaker implements Maker {
+  make<T>(x: T): Box<T> {
+    return new Box(x);
+  }
+}
+function attempt(label: string, f: () => string): void {
+  try {
+    console.log(label, f());
+  } catch (error: any) {
+    console.log(label, error.name, error.message);
+  }
+}
+const m: M = new CM();
+const maker: Maker = new ClassMaker();
+const loose: any = (x: any) => x;
+attempt("victim", () => String(maker.make(5).value + 1));
+try {
+  const b: Box<number> = m.f<number, Ov>(1, loose);
+  console.log("trigger ran", b.value + 1);
+} catch (error: any) {
+  console.log("trigger ran", 2);
+}
+// expect:
+// victim 6
+// trigger ran 2

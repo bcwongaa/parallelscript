@@ -238,8 +238,8 @@ func TestAFailingCallSiteCostsItsMethodNoOtherSite(t *testing.T) {
 	// that may be undefined before a rest parameter: `converting boolean to given`), so the build
 	// fell back to ValueInstances, where the second call of the same method, whose arguments lower,
 	// lost its lookup by name too (C176). Only the failing site may keep its erased copy.
-	// Since D-240 (H17a, C248 fixed) that site lowers and no fallback runs; D-199's call-site
-	// narrowing has no end-to-end trigger now (C404) and keeps its unit tests in pts/lower.
+	// Since D-240 (H17a, C248 fixed) that site lowers and no fallback runs; the run tests
+	// generic_fallback_spares_unrelated_overloaded_*.pts fail at call sites another way (C404).
 	entry := writeSource(t, `class Box<T> {
   constructor(public value: T) {}
 }
