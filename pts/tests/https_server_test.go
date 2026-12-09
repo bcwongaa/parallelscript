@@ -1111,13 +1111,42 @@ files as before: true
 the port is free: true
 `
 
-// freePort is a port of 127.0.0.1 that nothing listens on (as far as the test knows).
+// freePort is a port of 127.0.0.1 that nothing listens on (as far as the test knows), outside
+// the range the kernel hands out for port 0 and for a connect: the program asks for it seconds
+// later, and by then a port from that range may be a parallel test's server or client (CI run
+// 48219454447: EADDRINUSE at serve_tls_options.pts's last serve). Where that range covers every
+// candidate, it falls back to one from the range.
 func freePort(t *testing.T) string {
 	t.Helper()
+	low, high := ephemeralPorts()
+	for range 100 {
+		var random [2]byte
+		_, _ = rand.Read(random[:])
+		candidate := 20000 + (int(random[0])<<8|int(random[1]))%12000
+		if candidate >= low && candidate <= high {
+			continue
+		}
+		listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(candidate)))
+		if err == nil {
+			listener.Close()
+			return strconv.Itoa(candidate)
+		}
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NilError(t, err)
 	defer listener.Close()
 	return port(listener)
+}
+
+// ephemeralPorts is the range the kernel takes port 0's and a connect's ports from: Linux's
+// ip_local_port_range, else macOS's default.
+func ephemeralPorts() (low, high int) {
+	if data, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		if _, err := fmt.Sscan(string(data), &low, &high); err == nil {
+			return low, high
+		}
+	}
+	return 49152, 65535
 }
 
 // TestHTTPSServerOptions runs http/serve_tls_options.pts (H33b) in a directory of its own:
