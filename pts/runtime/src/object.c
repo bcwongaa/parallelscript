@@ -207,6 +207,24 @@ pts_function pts_method_find_adapted_slow(const pts_object *object, pts_site *si
   return type->methods[index].function;
 }
 
+pts_function pts_method_find_variant_slow(const pts_object *object, pts_site *site, const char *name, const struct pts_check *signature,
+                                          pts_function adapter) {
+  const pts_type *type = object->type;
+  for (uint32_t i = 0; i < type->method_count; i++) {
+    const pts_method *variant = &type->methods[i];
+    if (variant->kind == PTS_VARIANT && variant->signature == signature && strcmp(variant->name, name) == 0) {
+      if (i < PTS_SITE_INDEX(UINT64_MAX)) {
+        cache_member(site, type, i);
+      }
+      return variant->function;
+    }
+  }
+  if (adapter != NULL) {
+    return pts_method_find_adapted_slow(object, site, name, signature, adapter);
+  }
+  return pts_method_find_slow(object, site, name, PTS_METHOD);
+}
+
 pts_value pts_method_call_dynamic(pts_object *object, const char *name, uint32_t argc, const pts_value *argv) {
   int64_t index = method_index(object->type, name, PTS_METHOD);
   if (index < 0 || object->type->methods[index].dynamic == NULL) {

@@ -1,0 +1,76 @@
+// Methods with defaults behind interfaces and base classes, beyond the reproducer's tests (H17b):
+// async and generator methods, a subclass that inherits the defaulted method, an override of
+// it that calls super, an object that went through `any`, and an override of an override that
+// adds another default (calls typed as the middle class pass what it declares). Calls through
+// the interface or base pass the argument; calls typed as the class may leave it out.
+interface Loader {
+  load(key: string): Promise<string>;
+}
+class CacheLoader implements Loader {
+  async load(key = "k", prefix = "c:"): Promise<string> {
+    return prefix + key;
+  }
+}
+interface Counter {
+  counts(n: number): Generator<number>;
+}
+class Steps implements Counter {
+  *counts(n = 2, step = 1): Generator<number> {
+    for (let i = 0; i < n; i += step) yield i;
+  }
+}
+interface Shape {
+  area(scale: number): number;
+}
+class Sq implements Shape {
+  constructor(public s: number) {}
+  area(scale = 1): number {
+    return this.s * this.s * scale;
+  }
+}
+class BigSq extends Sq {} // inherits the defaulted method
+class TallSq extends Sq {
+  area(scale = 10): number {
+    return super.area(scale) + 1;
+  }
+}
+abstract class Base {
+  abstract f(x: number): string;
+}
+class Mid extends Base {
+  f(x: number, y = 1): string {
+    return `mid ${x} ${y}`;
+  }
+}
+class Leaf extends Mid {
+  f(x: number, y = 2, z = 3): string {
+    return `leaf ${x} ${y} ${z}`;
+  }
+}
+async function main(): Promise<void> {
+  const l: Loader = new CacheLoader();
+  console.log(await l.load("a"), await new CacheLoader().load());
+  const c: Counter = new Steps();
+  console.log([...c.counts(3)].join(","), [...new Steps().counts()].join(","));
+  const shapes: Shape[] = [new Sq(2), new BigSq(3), new TallSq(1)];
+  console.log(shapes.map((s) => s.area(2)).join(","));
+  console.log(new BigSq(3).area(), new TallSq(1).area());
+  const viaAny: any = new TallSq(2);
+  const back: Shape = viaAny as Shape;
+  console.log(back.area(2), viaAny.area(), viaAny.area(undefined));
+  const bs: Base[] = [new Mid(), new Leaf()];
+  console.log(bs.map((b) => b.f(5)).join(" | "));
+  const ms: Mid[] = [new Mid(), new Leaf()];
+  console.log(ms.map((m) => m.f(6)).join(" | "), ms.map((m) => m.f(6, 7)).join(" | "));
+  console.log(new Leaf().f(8), new Leaf().f(8, undefined, 9));
+}
+main();
+// expect:
+// c:a c:k
+// 0,1,2 0,1
+// 8,18,3
+// 9 11
+// 9 41 41
+// mid 5 1 | leaf 5 2 3
+// mid 6 1 | leaf 6 2 3 mid 6 7 | leaf 6 7 3
+// leaf 8 2 3 leaf 8 2 9

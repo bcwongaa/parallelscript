@@ -519,7 +519,7 @@ func (l *lowerer) implicitConstructor(node *ast.Node, class *ir.Class) *ir.Func 
 
 // linkOverrides links each method of class that overrides an inherited one to it, and
 // marks both virtual. An override must take and return what the method it overrides
-// does, or fit it (fitOverride).
+// does, or fit it (fitOverride), or else adapt it with a slot of its own (reslotOverride).
 func (l *lowerer) linkOverrides(class *ir.Class) {
 	if class.Parent == nil {
 		return
@@ -535,7 +535,9 @@ func (l *lowerer) linkOverrides(class *ir.Class) {
 			l.notSupportedYet(nameOf(l.methodDeclarations[method]), fmt.Sprintf("overriding `%s.%s` is", overridden.Class.Name, method.Name))
 			continue
 		case !sameSignature(method.Func, overridden.Func) && !l.fitOverride(method.Func, overridden.Func):
-			l.notSupportedYet(nameOf(l.methodDeclarations[method]), fmt.Sprintf("overriding `%s.%s` with other parameter or result types is", overridden.Class.Name, method.Name))
+			if !l.reslotOverride(method, overridden) { // a default where overridden takes the argument as required (H17b)
+				l.notSupportedYet(nameOf(l.methodDeclarations[method]), fmt.Sprintf("overriding `%s.%s` with other parameter or result types is", overridden.Class.Name, method.Name))
+			}
 			continue
 		}
 		method.Overrides = overridden

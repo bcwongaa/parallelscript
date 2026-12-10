@@ -40,6 +40,7 @@ func Emit(program *ir.Program) string {
 	e.collectDeclaredTypes(program)
 	e.collectDynamicEntries(program)
 	e.collectMethodAdapters(program)
+	e.collectVariants(program)
 	e.collectStrings(program)
 	e.collectGlobals(program)
 	e.collectGenerators(program)
@@ -126,6 +127,12 @@ type emitter struct {
 	arrayOrder       []*ir.Array
 	funcTypes        map[string]*ir.FuncType
 	keyedFuncTypes   map[*ir.FuncType]bool // those of instance tables' keys (keyedFuncType), each its own check
+	// variantEntries are the entry points of the variants (H17b) method tables list, in
+	// variantOrder; variantKeys are the interface methods, by name and signature check, that
+	// some class or shape has a variant of, whose calls look for one.
+	variantEntries map[*ir.Func]string
+	variantOrder   []*ir.Func
+	variantKeys    map[string]bool
 	// methodAdapters are the adapters of the interface methods the program calls, by name
 	// and check of their function type, in a program whose objects may come through `any`
 	// with methods of other function types (D-078).

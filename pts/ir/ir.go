@@ -89,6 +89,7 @@ type Class struct {
 	Constructor *Func       // runs the field initialisers, then the constructor's body; in a subclass, the initialisers run when super(...) returns
 	Methods     []*Method   // the methods it declares, overrides included
 	Instances   []*Instance // the instances of the generic methods it declares that dispatched calls find (D-148)
+	Variants    []*Variant  // its methods as interface calls of other signatures call them (H17b)
 
 	// Shape marks the anonymous struct type of an object type (D-033): only Fields, in
 	// name order. Its objects print without a class name, each listing its properties in
@@ -445,6 +446,22 @@ type Method struct {
 	Overrides *Method // the nearest ancestor's method of the same name and kind, or nil
 	Abstract  bool
 	Virtual   bool
+
+	// Replaces is an ancestor's method that this one overrides with a default or an
+	// optional parameter where that one takes the argument as required (H17b): this one
+	// starts a slot of its own, and Adapter fills the slot of Replaces in this class and its
+	// subclasses, calling this one's slot with the arguments adapted (D-055).
+	Replaces *Method
+	Adapter  *Func
+}
+
+// Variant is a function that calls a class's or shape's method as an interface's call of
+// Method's signature calls it, where the method takes other parameters: a default or an
+// optional parameter that the interface takes as required, or one it doesn't declare
+// (H17b). Func takes the object first, then Method's parameters.
+type Variant struct {
+	Method *InterfaceMethod
+	Func   *Func
 }
 
 // Slot is the method whose class's method table has the entry a virtual method fills:

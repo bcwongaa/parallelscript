@@ -1,4 +1,3 @@
-// skip: known issue (H17b, C17): a method with a default or an optional parameter doesn't provide an interface's or a base class's method that takes the argument as required (PTS1001); see docs/agent/hardening-evidence/h17-reproducer.md
 // An override with a default, or an optional parameter, of a method that takes the argument as
 // required, abstract or not (H17, C17): calls through the base class always pass the argument,
 // calls typed as the subclass may leave it out, and a parameter the overridden method doesn't

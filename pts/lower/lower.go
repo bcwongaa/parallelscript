@@ -266,6 +266,8 @@ lowering:
 			break lowering
 		}
 	}
+	l.function = result.Main
+	l.methodVariants(slices.Concat(result.Funcs, l.lowered)) // which interface calls may call (H17b)
 	result.Funcs = append(result.Funcs, l.lowered...)
 	l.copyUnheldFetchInits(result.Funcs)
 	l.prepareDynamicTypes(result.Funcs)

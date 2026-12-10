@@ -1,4 +1,3 @@
-// skip: known issue (H17b, C17): a method with a default or an optional parameter doesn't provide an interface's or a base class's method that takes the argument as required (PTS1001); see docs/agent/hardening-evidence/h17-reproducer.md
 // A class instance whose method has a default goes where an interface taking the argument as
 // required goes, in every position a conversion happens: a parameter, a field, array elements, a
 // return, a union with null, a Map's value, a conditional of two classes, an interface that

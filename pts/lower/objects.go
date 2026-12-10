@@ -1787,8 +1787,11 @@ func providesProperty(t ir.Type, property *ir.Field) bool {
 	return false
 }
 
-// providesMethod reports whether values of type t have a method of the same name and
-// signature as an interface's.
+// providesMethod reports whether values of type t have a method of the same name as an
+// interface's that its calls can call: of the same signature, or one taking fewer
+// parameters (callsAsIs), or one with defaults or optional parameters where the
+// interface's takes the arguments as required, which they call through a variant
+// (adaptsParams, H17b).
 func providesMethod(t ir.Type, method *ir.InterfaceMethod) bool {
 	switch from := t.(type) {
 	case *ir.Class:
@@ -1798,21 +1801,17 @@ func providesMethod(t ir.Type, method *ir.InterfaceMethod) bool {
 				return false
 			}
 			ft := field.Type.(*ir.FuncType)
-			return ft.Result == method.Result && slices.Equal(ft.Params[1:], method.Params)
+			return ft.Result == method.Result && (slices.Equal(ft.Params[1:], method.Params) || adaptsParams(ft.Params[1:], method.Params))
 		}
 		own := from.Method(method.Name, ir.Plain)
-		if own == nil || own.Func.Result != method.Result || len(own.Func.Params) > len(method.Params)+1 {
+		if own == nil || own.Func.Result != method.Result {
 			return false
 		}
-		for i, param := range own.Func.Params[1:] { // fewer parameters are called through the method's adapter
-			if param.Type != method.Params[i] {
-				return false
-			}
-		}
-		n := len(own.Func.Params) - 1
-		return n == len(method.Params) || method.Params[n] != ir.Given // not a parameter the interface may leave out that the method requires
+		params := paramTypes(own.Func.Params[1:])
+		return callsAsIs(params, method.Params) || adaptsParams(params, method.Params)
 	case *ir.Interface:
-		return from.Method(method.Name) != nil && slices.Equal(from.Method(method.Name).Params, method.Params) && from.Method(method.Name).Result == method.Result
+		m := from.Method(method.Name)
+		return m != nil && m.Result == method.Result && (slices.Equal(m.Params, method.Params) || adaptsParams(m.Params, method.Params))
 	}
 	return false
 }

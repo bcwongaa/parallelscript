@@ -1176,16 +1176,11 @@ func descendsFrom(class, ancestor *ir.Class) bool {
 
 // fitsInstance reports whether a function taking params and returning result can be
 // called as a function of type want: it takes want's parameters, or the first of them
-// (but not a parameter without its given flag), and returns want's result or an instance
-// of a subclass.
+// (but not a parameter without its given flag), or has defaults or optional parameters
+// that want takes as required or doesn't declare, which an instance table's entry passes
+// with true flags, or as left out (adaptsParamsAs, H17b); and returns want's result or an
+// instance of a subclass.
 func fitsInstance(params []*ir.Local, result ir.Type, want *ir.FuncType) bool {
-	if len(params) > len(want.Params) || len(params) < len(want.Params) && want.Params[len(params)] == ir.Given {
-		return false
-	}
-	for i, param := range params {
-		if param.Type != want.Params[i] {
-			return false
-		}
-	}
-	return isCovariantResult(result, want.Result)
+	types := paramTypes(params)
+	return (callsAsIs(types, want.Params) || adaptsParamsAs(types, want.Params, false)) && isCovariantResult(result, want.Result)
 }

@@ -134,6 +134,27 @@ func (l *lowerer) valueForward(wrapped *ir.Local, erased *ir.FuncType, source *a
 	}
 }
 
+// adaptedForward forwards an adapter's calls to the generic function value it captures in
+// wrapped, of the function type erased, which takes other parameters than the adapter (fewer,
+// or a default's flag, H17b): a demand's call of the instance that value lists for the
+// demand's signature (whose table entry adapts the arguments, fitsInstance), or else of the
+// value with the arguments adapted to erased, its result converted to the demand's with a
+// check.
+func (l *lowerer) adaptedForward(wrapped *ir.Local, erased *ir.FuncType, source *ast.Node) func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
+	return func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
+		adapted := l.adaptedArguments(fn.Params, erased, d.want, d.node)
+		if adapted == nil {
+			return nil
+		}
+		otherwise := l.fromErasedTo(&ir.CallValue{Callee: &ir.LocalRef{Local: wrapped}, Args: adapted}, d.want.Result, d.node)
+		if otherwise == nil {
+			return nil
+		}
+		l.demands = append(l.demands, &demand{in: fn, source: source, erased: erased, signature: d.signature, subst: d.subst, want: d.want, key: d.key, node: d.node, narrowable: true, allOnly: true})
+		return &ir.InstanceCall{X: &ir.LocalRef{Local: wrapped}, Signature: d.want, Key: d.key, Args: args, Otherwise: otherwise}
+	}
+}
+
 // methodForward forwards a method value's calls to the generic method m (named name) of the
 // object it is bound to (receiver): a demand's call of the instance the object's class lists
 // for the demand's signature (for a class's method generic, a dispatched demand of its

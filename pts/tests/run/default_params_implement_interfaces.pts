@@ -1,4 +1,3 @@
-// skip: known issue (H17b, C17): a method with a default or an optional parameter doesn't provide an interface's or a base class's method that takes the argument as required (PTS1001); see docs/agent/hardening-evidence/h17-reproducer.md
 // A class method with a default, or an optional parameter, provides an interface method that
 // takes the argument as required (H17, C17, Grok #5). Calls through the interface always pass
 // the argument, so the default applies only where the method is called directly or where the

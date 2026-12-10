@@ -1,0 +1,20 @@
+// skip: known issue (C414): a generic method's optional `a?: T` called by name with T = undefined has no instance (the parameter's type without undefined is never), so the call takes the erased copy and its Box<any> fails the check; see docs/agent/hardening-evidence/h17b.md
+// A generic method's optional parameter `a?: T` behind an interface, called with the type
+// argument undefined (C414, pre-existing, found by H17a review 3): no default anywhere.
+class Box<T> {
+  constructor(public value: T) {}
+}
+interface I {
+  o<T>(x: T, a?: T): Box<T>;
+}
+class C implements I {
+  o<T>(x: T, a?: T): Box<T> {
+    return new Box(a === undefined ? x : a);
+  }
+}
+const i: I = new C();
+console.log("optional undefined", i.o<undefined>(undefined, undefined).value);
+console.log("optional number", i.o<number>(1, 2).value);
+// expect:
+// optional undefined undefined
+// optional number 2

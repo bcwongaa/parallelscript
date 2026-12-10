@@ -124,6 +124,7 @@ typedef enum pts_method_kind {
   PTS_METHOD,
   PTS_GETTER,
   PTS_SETTER,
+  PTS_VARIANT, /* a method as interface calls of another signature call it (H17b), found by name and signature */
 } pts_method_kind;
 
 struct pts_object;
@@ -378,6 +379,26 @@ static inline pts_function pts_method_find_adapted(const void *object, pts_site 
     return type->methods[PTS_SITE_INDEX(cache)].function;
   }
   return pts_method_find_adapted_slow((const pts_object *)object, site, name, signature, adapter);
+}
+
+pts_function pts_method_find_variant_slow(const pts_object *object, pts_site *site, const char *name, const struct pts_check *signature,
+                                          pts_function adapter);
+
+/*
+ * pts_method_find for a place whose signature some class's or shape's method takes with
+ * defaults or optional parameters adapted (H17b): the object's variant of the method for
+ * signature if it has one, else its method, or else, if adapter isn't NULL and the method
+ * has another signature, adapter (pts_method_find_adapted). The site caches a variant's
+ * index as it does a method's.
+ */
+static inline pts_function pts_method_find_variant(const void *object, pts_site *site, const char *name, const struct pts_check *signature,
+                                                   pts_function adapter) {
+  const pts_type *type = ((const pts_object *)object)->type;
+  uint64_t cache = __atomic_load_n(&site->cache, __ATOMIC_RELAXED);
+  if ((uintptr_t)type == (cache & PTS_SITE_TYPE_MASK)) {
+    return type->methods[PTS_SITE_INDEX(cache)].function;
+  }
+  return pts_method_find_variant_slow((const pts_object *)object, site, name, signature, adapter);
 }
 
 /* Where a property of an object is: a getter or setter that provides it, or else a field. */

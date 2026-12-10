@@ -904,13 +904,15 @@ static text *format_match_properties(inspector *in, const pts_match_array *match
 }
 
 /* Whether the method at index is the first accessor of its name in type's method table. */
+static bool is_accessor(const pts_method *method) { return method->kind == PTS_GETTER || method->kind == PTS_SETTER; }
+
 static bool is_first_accessor(const pts_type *type, uint32_t index) {
   const pts_method *method = &type->methods[index];
-  if (method->kind == PTS_METHOD || method->name[0] == '#') {
+  if (!is_accessor(method) || method->name[0] == '#') {
     return false;
   }
   for (uint32_t i = 0; i < index; i++) {
-    if (type->methods[i].kind != PTS_METHOD && strcmp(type->methods[i].name, method->name) == 0) {
+    if (is_accessor(&type->methods[i]) && strcmp(type->methods[i].name, method->name) == 0) {
       return false;
     }
   }

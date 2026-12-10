@@ -1,4 +1,3 @@
-// skip: known issue (H17b, C17): a generic method or value whose instance carries a default's given flag isn't found by a call whose signature has none, so the call takes the erased copy (TypeError); see docs/agent/hardening-evidence/h17-reproducer.md
 // A generic method or function value with a default, called as a signature that takes the
 // argument as required, finds its instance (H17): a dispatched abstract method (D-101, D-191)
 // and generic values (D-148) whose instance's parameters carry the default's given flag where
@@ -35,6 +34,17 @@ function mk<T>(x: T, n = 1): Box<T> {
   return new Box(x);
 }
 console.log("declaration", use(mk), mk("z").value);
+
+// a generic function declaration with an optional parameter, or with fewer parameters, as
+// such a value: the adapter finds its instances too
+function opt<T>(x: T, n?: number): Box<T> {
+  console.log("opt n", n);
+  return new Box(x);
+}
+function first<T>(x: T): Box<T> {
+  return new Box(x);
+}
+console.log("optional", use(opt), "fewer", use(first));
 // expect:
 // n 7
 // n 2
@@ -43,3 +53,5 @@ console.log("declaration", use(mk), mk("z").value);
 // mk n 3
 // mk n 1
 // declaration 6 z
+// opt n 3
+// optional 6 fewer 6

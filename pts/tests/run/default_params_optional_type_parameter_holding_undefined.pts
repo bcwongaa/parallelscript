@@ -1,0 +1,69 @@
+// A method with a default `a: T = x` behind an interface's `a?: T`, where T holds undefined
+// (H17b, C412): the interface passes a T without undefined and a flag, the method's default
+// takes a T with it, so the call converts the value. Before, the generic method's instance
+// table had no entry for the interface's signature, so the call took the erased copy and its
+// Box<any> failed the check (generic), or the conversion to the interface was PTS1001
+// (non-generic). Calls by name on a class and an object literal, the argument given, left out,
+// undefined and maybe-undefined, the class called directly, and T without undefined.
+class Box<T> {
+  constructor(public value: T) {}
+}
+interface I {
+  d<T>(x: T, a?: T): Box<T>;
+}
+class C implements I {
+  d<T>(x: T, a: T = x): Box<T> {
+    return new Box(a);
+  }
+}
+const lit: I = {
+  d<T>(x: T, a: T = x): Box<T> {
+    return new Box(a);
+  },
+};
+const c = new C();
+const i: I = c;
+let n = 0;
+function maybe<V>(v: V): V | undefined {
+  n++;
+  return n % 2 === 0 ? v : undefined;
+}
+console.log("class direct", String(c.d<number | undefined>(9, 3).value), String(c.d<number | undefined>(9).value));
+console.log("iface", String(i.d<number | undefined>(9, 3).value), String(i.d<number | undefined>(9).value), String(i.d<number | undefined>(9, undefined).value));
+console.log("iface maybe", String(i.d<number | undefined>(9, maybe(3)).value), String(i.d<number | undefined>(9, maybe(3)).value));
+console.log("literal", String(lit.d<number | undefined>(9, 3).value), String(lit.d<number | undefined>(9).value));
+console.log("strings", String(i.d<string | undefined>("x", "y").value), String(i.d<string | undefined>(undefined).value));
+console.log("null", String(i.d<number | null>(9, 3).value), String(i.d<number | null>(null).value));
+console.log("number", i.d<number>(9, 3).value, i.d<number>(9).value);
+const inferred = i.d(Math.random() < 2 ? 5 : undefined, 6);
+console.log("inferred", String(inferred.value));
+
+// the same without generics: the interface's optional parameter, and one that takes it as required
+interface O {
+  e(x: number | undefined, a?: number | undefined): string;
+}
+interface R {
+  e(x: number | undefined, a: number | undefined): string;
+}
+class E implements O, R {
+  e(x: number | undefined, a: number | undefined = x): string {
+    return "e " + String(a);
+  }
+}
+const o: O = new E();
+const r: R = new E();
+console.log(o.e(9, 3), o.e(9), o.e(9, undefined), o.e(undefined));
+console.log(r.e(9, 3), r.e(9, undefined), r.e(undefined, undefined));
+console.log(new E().e(4), new E().e(4, 5));
+// expect:
+// class direct 3 9
+// iface 3 9 9
+// iface maybe 9 3
+// literal 3 9
+// strings y undefined
+// null 3 null
+// number 3 9
+// inferred 6
+// e 3 e 9 e 9 e undefined
+// e 3 e 9 e undefined
+// e 4 e 5

@@ -1,0 +1,25 @@
+// A class whose method has a default, behind an interface, called from `.par` callbacks
+// (H17b): each pool thread finds the method's variant for the interface's signature through
+// the same call site.
+interface Shape {
+  area(scale: number): number;
+}
+class Sq implements Shape {
+  constructor(public s: number) {}
+  area(scale = 1): number {
+    return this.s * this.s * scale;
+  }
+}
+class TallSq extends Sq {
+  area(scale = 10): number {
+    return super.area(scale) + 1;
+  }
+}
+const shapes: Shape[] = [];
+for (let i = 0; i < 2000; i++) shapes.push(i % 2 === 0 ? new Sq(i % 7) : new TallSq(i % 5));
+const total = shapes.par.map((s) => s.area(3)).reduce((a, b) => a + b, 0);
+let expected = 0;
+for (const s of shapes) expected += s.area(3);
+console.log(total === expected, total, new Sq(2).area(), new TallSq(1).area());
+// expect:
+// true 57964 4 11

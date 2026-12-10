@@ -615,7 +615,16 @@ func (l *lowerer) adapt(value ir.Expr, to *ir.FuncType, node *ast.Node) ir.Expr 
 	if x, ok := l.instantiatingAdapter(value, to, node); ok {
 		return x // a generic function value where a function type that isn't generic goes (D-194)
 	}
-	return l.adaptSkipping(value, to, 0, node, nil)
+	var forward func(*ir.Local) *forwarder
+	if from := value.Type().(*ir.FuncType); from.Result == ir.Value && to.Result == ir.Value && l.genericSignature(adaptedExpression(node)) != nil {
+		// a generic function value where a generic function type of other parameters goes
+		// (fewer, or a default's flag): typed calls of the adapter find the value's instances
+		// (H17b)
+		forward = func(wrapped *ir.Local) *forwarder {
+			return &forwarder{call: l.adaptedForward(wrapped, from, adaptedExpression(node))}
+		}
+	}
+	return l.adaptSkipping(value, to, 0, node, forward)
 }
 
 // functionAsMethod is a function value given for a method field of a shape (`{ combine: (a, b)

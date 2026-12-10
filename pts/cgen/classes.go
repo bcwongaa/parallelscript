@@ -3,6 +3,7 @@ package cgen
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/microsoft/typescript-go/pts/ir"
@@ -169,8 +170,45 @@ func (e *emitter) entryFunctions() {
 		}
 		e.line(0, "static %s%s(%s) { %s }", e.declarator(f.Result), e.entryNames[f], strings.Join(params, ", "), call)
 	}
-	if len(e.entryOrder) > 0 {
+	for _, f := range e.variantOrder {
+		params := []string{"pts_object *this"}
+		args := []string{"(" + strings.TrimSuffix(e.declarator(f.Params[0].Type), " ") + ")this"}
+		for i, param := range f.Params[1:] {
+			name := fmt.Sprintf("arg%d", i+1)
+			params = append(params, e.declarator(param.Type)+name)
+			args = append(args, name)
+		}
+		call := e.funcNames[f] + "(" + strings.Join(args, ", ") + ");"
+		if f.Result != ir.Void {
+			call = "return " + call
+		}
+		e.line(0, "static %s%s(%s) { %s }", e.declarator(f.Result), e.variantEntries[f], strings.Join(params, ", "), call)
+	}
+	if len(e.entryOrder) > 0 || len(e.variantOrder) > 0 {
 		e.line(0, "")
+	}
+}
+
+// collectVariants names the entry point of each variant (H17b), which takes `this` as any
+// object, as the entries of method tables do, and the checks of the signatures that method
+// tables list them by and the interface calls that look for them use.
+func (e *emitter) collectVariants(program *ir.Program) {
+	e.variantEntries, e.variantKeys = map[*ir.Func]string{}, map[string]bool{}
+	for _, class := range program.Classes {
+		for _, v := range class.Variants {
+			e.variantKeys[v.Method.Name+"\x00"+e.check(e.canonicalFuncType(v.Method.Params, v.Method.Result))] = true
+			if _, named := e.variantEntries[v.Func]; !named {
+				e.variantEntries[v.Func] = "pts_entry_" + strings.TrimPrefix(e.funcNames[v.Func], "pts_fn_")
+				e.variantOrder = append(e.variantOrder, v.Func)
+			}
+		}
+	}
+}
+
+// variantRows writes the method table entries of a class's or shape's variants.
+func (e *emitter) variantRows(class *ir.Class) {
+	for _, v := range class.Variants {
+		e.line(1, "{%s, PTS_VARIANT, (pts_function)%s, 0, .signature = %s},", cString(v.Method.Name), e.variantEntries[v.Func], e.signatureCheck(v.Method.Params, v.Method.Result))
 	}
 }
 
@@ -320,7 +358,7 @@ func (e *emitter) classDescriptors(classes []*ir.Class) {
 			e.line(0, "};")
 		}
 		callable := e.interfaceMembers[class]
-		if len(callable) > 0 {
+		if len(callable) > 0 || len(class.Variants) > 0 {
 			methods = "pts_methods_" + name
 			e.line(0, "static const pts_method %s[] = {", methods)
 			for _, method := range callable {
@@ -333,6 +371,7 @@ func (e *emitter) classDescriptors(classes []*ir.Class) {
 				}
 				e.line(1, "{%s, %s, (pts_function)%s, %s%s},", cString(method.Name), methodKinds[method.Kind], e.entryNames[method.Func], resultKind(method), declared)
 			}
+			e.variantRows(class)
 			e.line(0, "};")
 		}
 		parent := "NULL"
@@ -347,7 +386,7 @@ func (e *emitter) classDescriptors(classes []*ir.Class) {
 			".size = sizeof(pts_class_" + name + ")",
 			fmt.Sprintf(".field_count = %d", len(visible)),
 			".fields = " + fields,
-			fmt.Sprintf(".method_count = %d", len(callable)),
+			fmt.Sprintf(".method_count = %d", len(callable)+len(class.Variants)),
 			".methods = " + methods,
 		}
 		if class.Display != "" {
@@ -376,7 +415,12 @@ func (e *emitter) classDescriptors(classes []*ir.Class) {
 			for _, slot := range owner.Slots() {
 				if implementation := class.Method(slot.Name, slot.Kind); !implementation.Abstract {
 					function := e.funcNames[implementation.Func]
-					if implementation.Func.Result != slot.Func.Result { // a covariant result, a pointer to a subclass's instance
+					if root := implementation.Slot(); root != slot { // an override with a slot of its own fills this one with its adapter (H17b)
+						for root.Replaces.Slot() != slot {
+							root = root.Replaces.Slot()
+						}
+						function = e.funcNames[root.Adapter]
+					} else if implementation.Func.Result != slot.Func.Result { // a covariant result, a pointer to a subclass's instance
 						function = fmt.Sprintf("(%s)%s", e.slotPointerType(slot), function)
 					}
 					e.line(1, ".%s%s = %s,", basePath(class, owner), slotName(slot), function)
@@ -424,7 +468,7 @@ func (e *emitter) shapeDescriptors(shape *ir.Class) {
 		e.line(1, ".field_count = %d,", len(entries))
 		e.line(1, ".fields = %s,", fields)
 		if methods != "" {
-			e.line(1, ".method_count = %d,", len(methodFields(shape)))
+			e.line(1, ".method_count = %d,", len(methodFields(shape))+len(shape.Variants))
 			e.line(1, ".methods = %s,", methods)
 		}
 		e.line(0, "};")
@@ -494,7 +538,7 @@ func methodFields(shape *ir.Class) []*ir.Field {
 // and calls the closure the object's field holds with it (D-036, D-044).
 func (e *emitter) shapeMethodTable(shape *ir.Class) string {
 	methods := methodFields(shape)
-	if len(methods) == 0 {
+	if len(methods) == 0 && len(shape.Variants) == 0 {
 		return ""
 	}
 	name := e.classNames[shape]
@@ -535,6 +579,7 @@ func (e *emitter) shapeMethodTable(shape *ir.Class) string {
 			e.line(1, "{%s, PTS_METHOD, (pts_function)%s, 0%s},", cString(field.Name), entries[i], e.dynamicMethodMembers(entries[i], ft.Params[1:], ft.Result))
 		}
 	}
+	e.variantRows(shape)
 	e.line(0, "};")
 	return table
 }
@@ -1055,7 +1100,16 @@ func (e *emitter) interfaceCall(call *ir.InterfaceCall) string {
 	}
 	site := e.site()
 	find := fmt.Sprintf("pts_method_find(%s, &%s, %s, PTS_METHOD)", args[0], site, cString(call.Method.Name))
-	if adapter, ok := e.methodAdapters[call.Method.Name+"\x00"+e.checks[e.canonicalFuncType(call.Method.Params, call.Method.Result)]]; ok {
+	key := call.Method.Name + "\x00" + e.checks[e.canonicalFuncType(call.Method.Params, call.Method.Result)]
+	adapter, adapted := e.methodAdapters[key]
+	switch {
+	case e.variantKeys[key]: // some object's method takes other parameters, adapted by its variant (H17b)
+		fallback := "NULL"
+		if adapted {
+			fallback = "(pts_function)" + adapter.c
+		}
+		find = fmt.Sprintf("pts_method_find_variant(%s, &%s, %s, %s, %s)", args[0], site, cString(call.Method.Name), e.signatureCheck(call.Method.Params, call.Method.Result), fallback)
+	case adapted:
 		find = fmt.Sprintf("pts_method_find_adapted(%s, &%s, %s, %s, (pts_function)%s)", args[0], site, cString(call.Method.Name),
 			e.signatureCheck(call.Method.Params, call.Method.Result), adapter.c) // its object may have come through `any` (D-078)
 	}
@@ -1130,12 +1184,9 @@ func (e *emitter) instanceTable(owner string, instances []*ir.Instance) []string
 			takes = takes[1:]
 		}
 		for j, param := range inst.Signature.Params {
-			arg := fmt.Sprintf("a%d", j+1)
-			params = append(params, e.declarator(param)+arg)
-			if j < len(takes) {
-				args = append(args, arg)
-			}
+			params = append(params, e.declarator(param)+fmt.Sprintf("a%d", j+1))
 		}
+		args = append(args, e.instanceArguments(takes, inst.Signature.Params)...)
 		call := e.funcNames[inst.Func] + "(" + strings.Join(args, ", ") + ")"
 		switch {
 		case inst.Signature.Result == ir.Void:
@@ -1157,6 +1208,37 @@ func (e *emitter) instanceTable(owner string, instances []*ir.Instance) []string
 	}
 	e.line(0, "};")
 	return []string{fmt.Sprintf(".instance_count = %d", len(instances)), ".instances = " + table}
+}
+
+// instanceArguments are the C arguments an instance table's entry, whose own are a1, a2, …
+// of the types signature has, passes an instance that takes params: each of its own in
+// turn, with a true flag after one the instance has a default for that the signature takes
+// as required, and a zero value with a false flag for each parameter with a default the
+// signature doesn't declare (fitsInstance, H17b); one whose parameter holds undefined besides
+// the signature's type gets the value boxed (C412). Those the instance doesn't take are left.
+func (e *emitter) instanceArguments(params []*ir.Local, signature []ir.Type) []string {
+	var args []string
+	j, passed := 0, false // in signature; whether the last parameter got one of its arguments
+	for _, param := range params {
+		switch {
+		case param.Type == ir.Given && j < len(signature) && signature[j] == ir.Given:
+			args = append(args, fmt.Sprintf("a%d", j+1))
+			j++
+		case param.Type == ir.Given:
+			args = append(args, strconv.FormatBool(passed))
+		case j < len(signature):
+			arg := fmt.Sprintf("a%d", j+1)
+			if param.Type != signature[j] { // a default's, which holds undefined besides the signature's type (C412)
+				arg = boxAs(arg, signature[j])
+			}
+			args = append(args, arg)
+			j, passed = j+1, true
+		default:
+			args = append(args, "("+strings.TrimSuffix(e.declarator(param.Type), " ")+"){0}")
+			passed = false
+		}
+	}
+	return args
 }
 
 // classCast writes an instance as one of a related class: their structs start alike. An
