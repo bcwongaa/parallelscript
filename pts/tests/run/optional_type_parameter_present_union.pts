@@ -1,0 +1,142 @@
+// A present argument for an optional parameter typed with the method's type parameter
+// (`a?: T`), where T is a union whose representation differs from the argument's: a number,
+// boolean, string or object going into `number | string`, `boolean | number`,
+// `string | null` or `P | number` (H17a review 2, C409). The argument may be undefined
+// (maybePassed, D-240), so its flag says whether it was given. Before the fix the call kept the
+// present value's own representation where the instance takes the union's: a number came back
+// as null, false, true or the default, a boolean or a number read as a malformed value, and a
+// string or an object made C that clang rejects, so the whole program fell back and the
+// unrelated `maker.make(5)` lost its instance (`victim`).
+class Box<T> {
+  value: T;
+  constructor(value: T) {
+    this.value = value;
+  }
+}
+class P {
+  constructor(public n: number) {}
+}
+
+let calls = 0;
+const order: string[] = [];
+// undefined on odd calls, v on even ones; each evaluation is logged
+function flip<V>(v: V): V | undefined {
+  calls++;
+  order.push("a" + calls);
+  return calls % 2 === 0 ? v : undefined;
+}
+function first<V>(v: V): V {
+  order.push("x");
+  return v;
+}
+function present<V>(v: V): V | undefined {
+  return v;
+}
+
+interface M {
+  f<T>(x: T, a?: T): Box<T>;
+}
+const literal: M = {
+  f<T>(x: T, a?: T): Box<T> {
+    return new Box(a === undefined ? x : a);
+  },
+};
+interface Maker {
+  make<T>(x: T): Box<T>;
+}
+class ClassMaker implements Maker {
+  make<T>(x: T): Box<T> {
+    return new Box(x);
+  }
+}
+const maker: Maker = new ClassMaker();
+console.log("victim", maker.make(5).value + 1);
+
+// numbers whose bits mean null, false, true and undefined as a dynamic value
+for (const n of [2, 6, 7, 10]) {
+  const b: Box<number | string> = literal.f<number | string>("x", present(n));
+  console.log(n, "->", b.value === null ? "null" : String(b.value), typeof b.value);
+}
+
+for (let i = 0; i < 2; i++) {
+  const b: Box<boolean | number> = literal.f<boolean | number>(first(0), flip(true));
+  console.log("boolean", b.value, typeof b.value);
+}
+for (let i = 0; i < 2; i++) {
+  const b: Box<string | number> = literal.f<string | number>(first(0), flip("p"));
+  console.log("string", b.value, typeof b.value);
+}
+for (let i = 0; i < 2; i++) {
+  const b: Box<string | null> = literal.f<string | null>(first(null), flip("p"));
+  console.log("nullable", b.value, typeof b.value);
+}
+for (let i = 0; i < 2; i++) {
+  const b: Box<P | number> = literal.f<P | number>(first(0), flip(new P(3)));
+  const v = b.value;
+  console.log("object", typeof v === "number" ? "num " + v : "P " + v.n);
+}
+
+// T inferred, a class behind the interface
+interface Store {
+  pick<T>(fallback: T, override?: T): Box<T>;
+}
+class S implements Store {
+  pick<T>(fallback: T, override?: T): Box<T> {
+    return new Box(override === undefined ? fallback : override);
+  }
+}
+const store: Store = new S();
+const label: string | number = Math.random() < 2 ? "default" : 0;
+function readCount(i: number): number | undefined {
+  return i === 0 ? undefined : i * 7;
+}
+for (let i = 0; i < 3; i++) {
+  const b = store.pick(label, readCount(i));
+  console.log("inferred", i, String(b.value), typeof b.value);
+}
+
+// keyed and constant-key calls
+interface MK {
+  f<T>(x: T, a?: T): Box<T>;
+  g<T>(x: T, a?: T): Box<T>;
+}
+const lk: MK = {
+  f<T>(x: T, a?: T): Box<T> {
+    return new Box(a === undefined ? x : a);
+  },
+  g<T>(x: T, a?: T): Box<T> {
+    return new Box(x);
+  },
+};
+const key: "f" | "g" = Math.random() < 2 ? "f" : "g";
+for (let i = 0; i < 2; i++) {
+  const b: Box<number | string> = lk[key]<number | string>(first("x"), flip(6));
+  console.log("keyed", b.value, typeof b.value);
+}
+for (let i = 0; i < 2; i++) {
+  const b: Box<number | string> = lk["f"]<number | string>(first("x"), flip(10));
+  console.log("constant key", b.value, typeof b.value);
+}
+console.log("order", order.join(" "));
+// expect:
+// victim 6
+// 2 -> 2 number
+// 6 -> 6 number
+// 7 -> 7 number
+// 10 -> 10 number
+// boolean 0 number
+// boolean true boolean
+// string 0 number
+// string p string
+// nullable null object
+// nullable p string
+// object num 0
+// object P 3
+// inferred 0 default string
+// inferred 1 7 number
+// inferred 2 14 number
+// keyed x string
+// keyed 6 number
+// constant key x string
+// constant key 10 number
+// order x a1 x a2 x a3 x a4 x a5 x a6 x a7 x a8 x a9 x a10 x a11 x a12

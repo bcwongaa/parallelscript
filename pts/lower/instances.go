@@ -682,8 +682,8 @@ func (l *lowerer) passedAsIs(d *demand, args, values []ir.Expr, nodes []*ast.Nod
 		default:
 			return nil
 		}
-		if isMaybe {
-			passed[i] = &ir.Conditional{Cond: maybe.Cond, Then: &ir.LeftOut{T: want[i]}, Else: passed[i]}
+		if isMaybe { // of the present value's type, which the call converts to the instance's, as it does a value passed as it is (C409)
+			passed[i] = &ir.Conditional{Cond: maybe.Cond, Then: &ir.LeftOut{T: passed[i].Type()}, Else: passed[i]}
 		}
 	}
 	return passed
