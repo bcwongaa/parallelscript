@@ -1129,6 +1129,9 @@ func (e *emitter) instanceCall(call *ir.InstanceCall) string {
 	find := fmt.Sprintf("pts_function %s = pts_instance_find(%s, NULL, %s)", found, x, signature)
 	params, args := []string{"pts_closure *"}, []string{"(pts_closure *)" + x}
 	switch {
+	case call.This != nil: // a method X, its closure, lists, called on This (H17b)
+		find = fmt.Sprintf("pts_function %s = pts_instance_find(%s, %s, %s)", found, x, cString(call.Name), signature)
+		params, args = []string{"pts_closure *", "pts_object *"}, []string{"(pts_closure *)" + x, "(pts_object *)" + e.expr(call.This)}
 	case call.ByKey != nil: // a name a key holds at run time, which no site's cache can hold (D-194)
 		closure := e.temporary()
 		find = fmt.Sprintf("pts_closure *%s; pts_function %s = pts_method_instance_find_keyed((pts_object *)%s, %s, %s, &%s)", closure, found, x, e.expr(call.ByKey), signature, closure)

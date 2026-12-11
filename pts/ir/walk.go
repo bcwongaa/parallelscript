@@ -85,8 +85,11 @@ func children(x Expr) []Expr {
 	case *VirtualCall:
 		return x.Args
 	case *InstanceCall:
-		if x.ByKey != nil {
+		switch {
+		case x.ByKey != nil:
 			return append(append([]Expr{x.X, x.ByKey}, x.Args...), x.Otherwise)
+		case x.This != nil:
+			return append(append([]Expr{x.X, x.This}, x.Args...), x.Otherwise)
 		}
 		return append(append([]Expr{x.X}, x.Args...), x.Otherwise)
 	case *InterfaceCall:

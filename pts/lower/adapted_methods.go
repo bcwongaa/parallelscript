@@ -164,6 +164,37 @@ func (l *lowerer) adapterFunc(name string, class *ir.Class, to []ir.Type, result
 	return fn
 }
 
+// adaptLiteralMethod is adapt for an object literal's generic method fn (generic's erased
+// copy, whose instances demands list, D-191) whose parameters aren't its field's, ft: a
+// default or an optional parameter the field's method or function type takes as required
+// or doesn't declare. The adapter forwards the typed calls of a method by its name to fn's
+// instances (literalMethodForward), and those of a function-typed field's value to the
+// instances fn lists as a value (adaptedForward); their table entries adapt the arguments.
+// It is lowered where the literal is, outside the erased copy, whose type parameters its
+// demands don't mention.
+func (l *lowerer) adaptLiteralMethod(fn *ir.Func, ft *ir.FuncType, generic *genericFunc, node *ast.Node) ir.Expr {
+	value := &ir.MakeClosure{Func: fn, FuncType: l.typeOfFunc(fn)}
+	if x, ok := l.instantiatingAdapter(value, ft, node); ok {
+		return x // a generic method for one that isn't generic: its instance (D-194)
+	}
+	erasing := l.subst
+	l.subst = generic.outer
+	defer func() { l.subst = erasing }()
+	field := generic.field
+	if field == nil { // `make<T>(x: T, tag = "") { … }` for a `make: <T>(x: T) => Box<T>`
+		return l.adaptSkipping(value, ft, 0, node, func(wrapped *ir.Local) *forwarder {
+			return &forwarder{call: l.adaptedForward(wrapped, value.FuncType, node)}
+		})
+	}
+	literal := l.checker.GetWidenedType(l.checker.GetTypeAtLocation(node.Parent))
+	if outer := generic.outer; outer != nil {
+		literal = l.checker.PtsInstantiateType(literal, outer.parameters, outer.arguments)
+	}
+	return l.adaptSkipping(value, ft, 0, node, func(wrapped *ir.Local) *forwarder {
+		return &forwarder{name: field.Name, shape: field.Class, literal: literal, call: l.literalMethodForward(wrapped, value.FuncType, field.Name)}
+	})
+}
+
 // methodVariants gives each class and shape a variant (H17b) of each of its methods that an
 // interface call in funcs calls with another signature, which the method adapts
 // (adaptsParams) but doesn't take as it is (callsAsIs): the interface's object may be one of

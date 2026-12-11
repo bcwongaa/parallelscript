@@ -72,17 +72,21 @@ func (l *lowerer) objectMethod(node *ast.Node, field *ir.Field) ir.Expr {
 	}
 	l.function = outer
 	l.inFunction(fn, func() { fn.Body = l.block(node.Body(), node.Body().Statements()) })
+	recorded := false
 	if generic != nil {
 		generic.name, generic.jsName, generic.closure = fn.Name, fn.JSName, fn
 		if field.Method {
 			generic.field = field // its calls are a method's, by name
 		}
-		if l.addErasedValue(fn, generic) {
+		if recorded = l.addErasedValue(fn, generic); recorded {
 			generic.scope = l.scopeOf(node)
 		}
 	}
 	var closure ir.Expr = &ir.MakeClosure{Func: fn, FuncType: ft}
-	if differs { // `deposit(amount, memo)` for `deposit(amount: number, memo?: string)`: adapted to the field's type
+	switch {
+	case differs && recorded: // `make<T>(x: T, tag = "")` for `make<T>(x: T)`: its instances found through the adapter (H17b)
+		closure = l.adaptLiteralMethod(fn, ft, generic, node)
+	case differs: // `deposit(amount, memo)` for `deposit(amount: number, memo?: string)`: adapted to the field's type
 		closure = l.adapt(&ir.MakeClosure{Func: fn, FuncType: l.typeOfFunc(fn)}, ft, node)
 	}
 	if closure == nil || field.Type == ft {

@@ -1,0 +1,121 @@
+// An object literal's generic method with a default or an optional parameter, where an
+// interface's or a shape's generic method takes the argument as required or doesn't declare
+// it, finds its instance through the adapter that fills the literal's field (H17b review 1):
+// the adapter listed no instance, so typed calls took the erased copy, whose Box<any> failed
+// the result's check: `TypeError: Expected Box<number>, got Box<any>`. Also a generic arrow
+// with a default given for such a method, and a generic method filling a function-typed
+// property.
+class Box<T> {
+  constructor(public value: T, public tag: string = "") {}
+}
+interface Maker {
+  make<T>(x: T): Box<T>;
+}
+interface TaggedMaker {
+  make<T>(x: T, tag: string): Box<T>;
+}
+type MakerShape = { make<T>(x: T): Box<T> };
+interface MakerField {
+  make: <T>(x: T) => Box<T>;
+}
+
+// an optional parameter, and a default, the interface doesn't declare
+const optional: Maker = { make<T>(x: T, tag?: string): Box<T> { return new Box(x, "o" + tag); } };
+const o: Box<number> = optional.make(4);
+console.log("optional", o.value + 1, o.tag);
+const defaulted: Maker = { make<T>(x: T, tag: string = "lit"): Box<T> { return new Box(x, tag); } };
+const d: Box<boolean> = defaulted.make(true);
+console.log("default", d.value === true, d.tag);
+
+// a default the interface takes as required
+const tagged: TaggedMaker = { make<T>(x: T, tag: string = "unused"): Box<T> { return new Box(x, tag); } };
+const t1: Box<number> = tagged.make(2, "u");
+const t2: Box<string[]> = tagged.make(["a", "b"], "v");
+console.log("required", t1.value * 2, t1.tag, t2.value.length, t2.tag);
+
+// a shape's method, a factory's result, a nested property, a parameter, an array
+const shaped: MakerShape = { make<T>(x: T, tag: string = "alias"): Box<T> { return new Box(x, tag); } };
+const s: Box<number> = shaped.make(5);
+console.log("shape", s.value + 1, s.tag);
+function factory(prefix: string): Maker {
+  return { make<T>(x: T, tag: string = prefix + "-ret"): Box<T> { return new Box(x, tag); } };
+}
+const f: Box<number> = factory("p").make(6);
+console.log("factory", f.value + 1, f.tag);
+interface Holder {
+  inner: Maker;
+  n: number;
+}
+const holder: Holder = { n: 1, inner: { make<T>(x: T, tag: string = "nested"): Box<T> { return new Box(x, tag); } } };
+const h: Box<number> = holder.inner.make(7);
+console.log("nested", h.value + 1, h.tag);
+function use(m: Maker): string {
+  const b: Box<number> = m.make(8);
+  return b.value + 1 + b.tag;
+}
+console.log("parameter", use({ make<T>(x: T, tag: string = "arg"): Box<T> { return new Box(x, tag); } }));
+const makers: Maker[] = [
+  { make<T>(x: T, tag: string = "A"): Box<T> { return new Box(x, tag); } },
+  { make<T>(x: T): Box<T> { return new Box(x, "B"); } },
+  { make<T>(x: T, tag?: string): Box<T> { return new Box(x, "C" + tag); } },
+];
+for (const m of makers) {
+  const b: Box<number> = m.make(1);
+  const c: Box<string> = m.make("zz");
+  console.log("array", b.value + 1, b.tag, c.value.length, c.tag);
+}
+
+// `this` in the method, an outer generic function's type parameter in the default
+interface PrefixedMaker {
+  prefix: string;
+  make<T>(x: T): Box<T>;
+}
+const prefixed: PrefixedMaker = {
+  prefix: "pre",
+  make<T>(x: T, tag?: string): Box<T> { return new Box(x, this.prefix + "/" + tag); },
+};
+const p: Box<number> = prefixed.make(9);
+console.log("this", p.value + 1, p.tag);
+function around<U>(u: U): Maker {
+  return { make<T>(x: T, tag: string = String(u)): Box<T> { return new Box(x, tag); } };
+}
+const a: Box<number> = around(true).make(10);
+const a2: Box<number> = around(42).make(11);
+console.log("outer", a.value + 1, a.tag, a2.value + 1, a2.tag);
+
+// a generic arrow with a default given for a method, and a generic method for a function-typed property
+const arrow: Maker = { make: <T,>(x: T, tag: string = "arrow"): Box<T> => new Box(x, tag) };
+const ar: Box<number> = arrow.make(12);
+console.log("arrow", ar.value + 1, ar.tag);
+const short = <T,>(x: T, tag: string = "short"): Box<T> => new Box(x, tag);
+const shorthand: Maker = { make: short };
+const sh: Box<string> = shorthand.make("q");
+console.log("shorthand", sh.value.length, sh.tag);
+const field: MakerField = { make: <T,>(x: T, tag?: string): Box<T> => new Box(x, "fp" + tag) };
+const fd: Box<boolean> = field.make(false);
+console.log("field arrow", fd.value === false, fd.tag);
+const methodField: MakerField = { make<T>(x: T, tag: string = "fm"): Box<T> { return new Box(x, tag); } };
+const mf: Box<number> = methodField.make(13);
+console.log("field method", mf.value + 1, mf.tag);
+
+// the same object through any
+const dynamic: any = defaulted;
+console.log("any", dynamic.make(14).value, dynamic.make(15).tag);
+// expect:
+// optional 5 oundefined
+// default true lit
+// required 4 u 2 v
+// shape 6 alias
+// factory 7 p-ret
+// nested 8 nested
+// parameter 9arg
+// array 2 A 2 A
+// array 2 B 2 B
+// array 2 Cundefined 2 Cundefined
+// this 10 pre/undefined
+// outer 11 true 12 42
+// arrow 13 arrow
+// shorthand 1 short
+// field arrow true fpundefined
+// field method 14 fm
+// any 14 lit

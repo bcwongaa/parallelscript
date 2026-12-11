@@ -350,6 +350,9 @@ func FormatExpr(expr Expr) string {
 		if e.ByKey != nil {
 			name = "by " + FormatExpr(e.ByKey)
 		}
+		if e.This != nil {
+			name += " on " + FormatExpr(e.This)
+		}
 		return "instance " + key + name + formatArgs(append([]Expr{e.X}, e.Args...)) + " else " + FormatExpr(e.Otherwise)
 	case *NewArray:
 		if e.Length != nil {

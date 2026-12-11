@@ -139,10 +139,10 @@ func (l *lowerer) valueForward(wrapped *ir.Local, erased *ir.FuncType, source *a
 // or a default's flag, H17b): a demand's call of the instance that value lists for the
 // demand's signature (whose table entry adapts the arguments, fitsInstance), or else of the
 // value with the arguments adapted to erased, its result converted to the demand's with a
-// check.
+// check. A method's adapter (by name) passes the value its arguments after `this`.
 func (l *lowerer) adaptedForward(wrapped *ir.Local, erased *ir.FuncType, source *ast.Node) func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
 	return func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
-		adapted := l.adaptedArguments(fn.Params, erased, d.want, d.node)
+		adapted := l.adaptedArguments(fn.Params[len(fn.Params)-len(args):], erased, d.want, d.node)
 		if adapted == nil {
 			return nil
 		}
@@ -152,6 +152,29 @@ func (l *lowerer) adaptedForward(wrapped *ir.Local, erased *ir.FuncType, source 
 		}
 		l.demands = append(l.demands, &demand{in: fn, source: source, erased: erased, signature: d.signature, subst: d.subst, want: d.want, key: d.key, node: d.node, narrowable: true, allOnly: true})
 		return &ir.InstanceCall{X: &ir.LocalRef{Local: wrapped}, Signature: d.want, Key: d.key, Args: args, Otherwise: otherwise}
+	}
+}
+
+// literalMethodForward forwards the calls of an adapter of an object literal's generic method
+// named name (H17b), whose closure it captures in wrapped, of the function type erased: the
+// literal first, then other parameters than the adapter's (a default or an optional parameter
+// the method's field takes as required or doesn't declare). A demand's call is of the
+// instance that closure lists by name for the demand's signature (whose table entry adapts
+// the arguments, fitsInstance), on the adapter's `this`, or else of the closure with the
+// arguments adapted to erased, its result converted to the demand's with a check.
+func (l *lowerer) literalMethodForward(wrapped *ir.Local, erased *ir.FuncType, name string) func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
+	return func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
+		this := fn.Params[0]
+		adapted := l.adaptedArguments(fn.Params, erased, &ir.FuncType{Params: append([]ir.Type{this.Type}, d.want.Params...), Result: d.want.Result}, d.node)
+		if adapted == nil {
+			return nil
+		}
+		otherwise := l.fromErasedTo(&ir.CallValue{Callee: &ir.LocalRef{Local: wrapped}, Args: adapted}, d.want.Result, d.node)
+		if otherwise == nil {
+			return nil
+		}
+		l.demands = append(l.demands, &demand{in: fn, signature: d.signature, subst: d.subst, want: d.want, key: d.key, node: d.node, name: name, shape: d.shape, receiver: d.receiver, narrowable: true, allOnly: true})
+		return &ir.InstanceCall{X: &ir.LocalRef{Local: wrapped}, Name: name, This: &ir.LocalRef{Local: this}, Signature: d.want, Key: d.key, Args: args, Otherwise: otherwise}
 	}
 }
 

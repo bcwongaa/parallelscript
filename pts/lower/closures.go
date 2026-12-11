@@ -632,8 +632,10 @@ func (l *lowerer) adapt(value ir.Expr, to *ir.FuncType, node *ast.Node) ir.Expr 
 // (D-044): an adapter that leaves `this` out, as JS calls an arrow without it. For a generic
 // function value whose result may hold generic class instances (`make: <T>(x: T) => new
 // Box(x)` for a `make<T>(x: T): Box<T>`, or `{ make }`), the adapter forwards the typed
-// calls of the method, by its name, to the instances the value lists, and for a method that
-// isn't generic it calls the value's instance for the method's types (D-194).
+// calls of the method, by its name, to the instances the value lists, also where the value
+// has a default or an optional parameter the method takes as required or doesn't declare
+// (H17b), and for a method that isn't generic it calls the value's instance for the
+// method's types (D-194).
 func (l *lowerer) functionAsMethod(value ir.Expr, field *ir.Field, node *ast.Node) ir.Expr {
 	if !isFunction(value.Type()) {
 		l.notSupportedYet(node, fmt.Sprintf("a %s as the method %s is", value.Type(), field.Name))
@@ -647,7 +649,14 @@ func (l *lowerer) functionAsMethod(value ir.Expr, field *ir.Field, node *ast.Nod
 	if isProperty && value.Type().(*ir.FuncType).Result == ir.Value && l.genericSignature(adaptedExpression(node)) != nil {
 		literal := l.checker.GetWidenedType(l.checker.GetTypeAtLocation(node.Parent))
 		forward = func(wrapped *ir.Local) *forwarder {
-			return &forwarder{name: field.Name, shape: field.Class, literal: literal, call: l.valueForward(wrapped, wrapped.Type.(*ir.FuncType), adaptedExpression(node))}
+			erased := wrapped.Type.(*ir.FuncType)
+			asIs, adapted := l.valueForward(wrapped, erased, adaptedExpression(node)), l.adaptedForward(wrapped, erased, adaptedExpression(node))
+			return &forwarder{name: field.Name, shape: field.Class, literal: literal, call: func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
+				if takesAs(erased.Params, d.want.Params) {
+					return asIs(d, fn, args)
+				}
+				return adapted(d, fn, args)
+			}}
 		}
 	}
 	return l.adaptSkipping(value, field.Type.(*ir.FuncType), 1, node, forward)
