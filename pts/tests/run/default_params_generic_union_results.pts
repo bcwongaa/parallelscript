@@ -1,0 +1,188 @@
+// A generic method or a generic function value whose result is a member of the call's
+// union result (Box<T> where the interface's method returns Box<T> | undefined) finds its
+// instance: the instance table's entry is an adapter that converts the result into the
+// union (H17b review 3, C432). The entry was empty, so typed calls took the erased copy,
+// whose Box<any> failed the result's check: `TypeError: Expected Box | undefined, got
+// Box<any>`. With a default where the interface passes `string | undefined` or doesn't
+// declare the parameter this was PTS1001 before H17b; without a default it failed the same
+// way before H17b. Also an instance whose result is a narrower union of the call's
+// union's members, and one whose result is a subclass of the call's or of a member of its
+// union (an adapter that upcasts it).
+class Box<T> {
+  constructor(public value: T, public tag: string = "") {}
+}
+class SubBox<T> extends Box<T> {
+  extra = "sub";
+}
+interface MaybeResult {
+  make<T>(x: T, tag: string | undefined): Box<T> | undefined;
+}
+interface LeftOutResult {
+  make<T>(x: T): Box<T> | undefined;
+}
+interface PlainResult {
+  make<T>(x: T, tag: string): Box<T> | undefined;
+}
+interface NullResult {
+  make<T>(x: T, tag: string | undefined): Box<T> | null;
+}
+interface StringResult {
+  make<T>(x: T): Box<T> | string;
+}
+interface SubResult {
+  make<T>(x: T, tag: string | undefined): Box<T>;
+}
+interface WideResult {
+  make<T>(x: T, tag: string | undefined): Box<T> | null | undefined;
+}
+interface PlainWideResult {
+  make<T>(x: T, tag: string): Box<T> | null | undefined;
+}
+interface TwoBoxes {
+  make<T>(x: T): Box<T> | Box<string>;
+}
+
+function check(name: string, f: () => Box<number> | undefined | null | string): void {
+  try {
+    const b = f();
+    if (b instanceof Box) {
+      console.log(name, b.value + 1, b.tag, b instanceof SubBox);
+    } else {
+      console.log(name, "not a box", b);
+    }
+  } catch (e) {
+    console.log(name, "threw", (e as Error).message);
+  }
+}
+
+const maybe: string | undefined = Math.random() < 2 ? undefined : "never";
+
+// a default where the interface passes `string | undefined`: a class, a literal, an abstract
+// base, a generic arrow value
+class Defaulted implements MaybeResult {
+  make<T>(x: T, tag: string = "class"): Box<T> {
+    return new Box(x, tag);
+  }
+}
+const byClass: MaybeResult = new Defaulted();
+check("class undefined", () => byClass.make(1, undefined));
+check("class given", () => byClass.make(2, "given"));
+check("class maybe", () => byClass.make(3, maybe));
+const s: Box<string> | undefined = byClass.make("abc", maybe);
+console.log("class string", s!.value.length, s!.tag);
+const byLiteral: MaybeResult = { make<T>(x: T, tag: string = "literal"): Box<T> { return new Box(x, tag); } };
+check("literal", () => byLiteral.make(4, maybe));
+abstract class Base {
+  abstract make<T>(x: T, tag: string | undefined): Box<T> | undefined;
+}
+class Impl extends Base {
+  make<T>(x: T, tag: string = "impl"): Box<T> {
+    return new Box(x, tag);
+  }
+}
+const base: Base = new Impl();
+check("abstract", () => base.make(5, maybe));
+function use(name: string, h: <T>(x: T, tag: string | undefined) => Box<T> | undefined): void {
+  check(name, () => h(6, undefined));
+}
+use("value", <T,>(x: T, tag: string = "value"): Box<T> => new Box(x, tag));
+
+// a default the interface doesn't declare, and no default at all
+class LeftOut implements LeftOutResult {
+  make<T>(x: T, tag: string = "left-out"): Box<T> {
+    return new Box(x, tag);
+  }
+}
+const leftOut: LeftOutResult = new LeftOut();
+check("left out", () => leftOut.make(7));
+class Plain implements PlainResult {
+  make<T>(x: T, tag: string): Box<T> {
+    return new Box(x, "plain-" + tag);
+  }
+}
+const plain: PlainResult = new Plain();
+check("plain", () => plain.make(8, "x"));
+class Fewer implements PlainResult {
+  make<T>(x: T): Box<T> {
+    return new Box(x, "fewer");
+  }
+}
+const fewer: PlainResult = new Fewer();
+check("fewer", () => fewer.make(8, "x"));
+
+// other unions: with null, with string
+class NullDefaulted implements NullResult {
+  make<T>(x: T, tag: string = "null"): Box<T> {
+    return new Box(x, tag);
+  }
+}
+const nulls: NullResult = new NullDefaulted();
+check("null union", () => nulls.make(9, maybe));
+class StringDefaulted implements StringResult {
+  make<T>(x: T, tag: string = "string"): Box<T> {
+    return new Box(x, tag);
+  }
+}
+const strings: StringResult = new StringDefaulted();
+check("string union", () => strings.make(10));
+
+// a subclass of a union member, and of the call's result
+class SubDefaulted implements MaybeResult, SubResult {
+  make<T>(x: T, tag: string = "sub"): SubBox<T> {
+    return new SubBox(x, tag);
+  }
+}
+const subUnion: MaybeResult = new SubDefaulted();
+check("subclass union", () => subUnion.make(11, maybe));
+const sub: SubResult = new SubDefaulted();
+check("subclass", () => sub.make(12, maybe));
+const subString: Box<string> = sub.make("xy", "t");
+console.log("subclass string", subString.value.length, subString.tag, subString instanceof SubBox);
+
+// a narrower union of the call's union's members, with a default and without
+class Narrower implements WideResult {
+  make<T>(x: T, tag: string = "narrower"): Box<T> | null {
+    return new Box(x, tag);
+  }
+}
+const narrower: WideResult = new Narrower();
+check("narrower union", () => narrower.make(13, maybe));
+class PlainNarrower implements PlainWideResult {
+  make<T>(x: T, tag: string): Box<T> | null {
+    return new Box(x, "plain-narrower-" + tag);
+  }
+}
+const plainNarrower: PlainWideResult = new PlainNarrower();
+check("plain narrower union", () => plainNarrower.make(14, "y"));
+
+// a subclass of one of two instances of a class in the call's union
+class TwoBoxesSub implements TwoBoxes {
+  make<T>(x: T): SubBox<T> {
+    return new SubBox(x, "two");
+  }
+}
+const twoBoxes: TwoBoxes = new TwoBoxesSub();
+const two: Box<number> | Box<string> = twoBoxes.make(15);
+console.log("two boxes", String(two.value), two.tag, two instanceof SubBox);
+const twoString: Box<string> = twoBoxes.make("abcd");
+console.log("two boxes string", twoString.value.length, twoString.tag, twoString instanceof SubBox);
+// expect:
+// class undefined 2 class false
+// class given 3 given false
+// class maybe 4 class false
+// class string 3 class
+// literal 5 literal false
+// abstract 6 impl false
+// value 7 value false
+// left out 8 left-out false
+// plain 9 plain-x false
+// fewer 9 fewer false
+// null union 10 null false
+// string union 11 string false
+// subclass union 12 sub true
+// subclass 13 sub true
+// subclass string 2 t true
+// narrower union 14 narrower false
+// plain narrower union 15 plain-narrower-y false
+// two boxes 15 two true
+// two boxes string 4 two true

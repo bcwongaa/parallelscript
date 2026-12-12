@@ -167,27 +167,55 @@ func (l *lowerer) adapterFunc(name string, class *ir.Class, to []ir.Type, result
 // fittedInstance is what an instance table's entry for a call of signature want calls for
 // fn, an instance whose parameters after its first skip (`this`) are params: fn itself if
 // the entry passes it the call's arguments as they are, or with flags (fitsInstance); else,
-// where fn adapts want's parameters only with conversions (adaptsParams: a default or an
+// where fn adapts want's parameters (adaptsParams, also with conversions: a default or an
 // optional parameter for an argument that may be undefined or is dynamic, a rest parameter
-// want doesn't declare), an adapter that passes it adaptedArguments (instanceAdapter);
-// else nil.
+// want doesn't declare) and returns want's result, a subclass of it or a member of want's
+// union result (C432), an adapter that passes it adaptedArguments and converts its result
+// (instanceAdapter); else nil.
 func (l *lowerer) fittedInstance(fn *ir.Func, skip int, want *ir.FuncType, node *ast.Node) *ir.Func {
 	params := fn.Params[skip:]
 	switch {
 	case fitsInstance(params, fn.Result, want):
 		return fn
-	case adaptsParams(paramTypes(params), want.Params) && isCovariantResult(fn.Result, want.Result):
+	case adaptsParams(paramTypes(params), want.Params) &&
+		(isCovariantResult(fn.Result, want.Result) || unionMember(fn.Result, want.Result) != nil):
 		return l.instanceAdapter(fn, skip, want, node)
 	}
 	return nil
 }
 
+// unionMember is what an instance table entry's adapter converts an instance's result to
+// before it converts that into the union to a call returns (C432): the member of to that
+// result is, or is a subclass of (`Box<T>` for `Box<T> | undefined`); result itself, a union
+// of members of to (`Box<T> | null` for `Box<T> | null | undefined`); else nil.
+func unionMember(result, to ir.Type) ir.Type {
+	u, ok := to.(*ir.Union)
+	if !ok {
+		return nil
+	}
+	if r, ok := result.(*ir.Union); ok {
+		for _, member := range r.Members {
+			if !u.Has(member) {
+				return nil
+			}
+		}
+		return result
+	}
+	for _, member := range u.Members {
+		if isCovariantResult(result, member) {
+			return member
+		}
+	}
+	return nil
+}
+
 // instanceAdapter is a function that takes inst's first skip parameters and want's, and
-// calls inst with those and adaptedArguments of want's, returning its result as want's: an
-// instance table entry's for a call of signature want (fittedInstance). For an instance of
-// a generic arrow function or an object literal's method, it runs with the erased copy's
-// closure, as the instance does (D-190), and hands that closure on. It returns nil, having
-// taken back what it made, if the arguments don't adapt; a trial that fails takes it back.
+// calls inst with those and adaptedArguments of want's, returning its result as want's
+// (upcast, or converted into want's union): an instance table entry's for a call of
+// signature want (fittedInstance). For an instance of a generic arrow function or an object
+// literal's method, it runs with the erased copy's closure, as the instance does (D-190),
+// and hands that closure on. It returns nil, having taken back what it made, if the
+// arguments or the result don't convert; a trial that fails takes it back.
 func (l *lowerer) instanceAdapter(inst *ir.Func, skip int, want *ir.FuncType, node *ast.Node) *ir.Func {
 	fn := &ir.Func{Name: inst.Name + "_adapted", Module: inst.Module, Pos: inst.Pos, Result: want.Result, JSName: inst.JSName}
 	if inst.Closure {
@@ -219,8 +247,17 @@ func (l *lowerer) instanceAdapter(inst *ir.Func, skip int, want *ir.FuncType, no
 			fn.Body = &ir.Block{At: fn.Pos, Stmts: []ir.Stmt{&ir.ExprStmt{At: fn.Pos, X: x}}}
 			return
 		}
-		if class, ok := want.Result.(*ir.Class); ok && x.Type() != want.Result {
+		result := want.Result
+		if member := unionMember(inst.Result, want.Result); member != nil {
+			result = member
+		}
+		if class, ok := result.(*ir.Class); ok && x.Type() != result {
 			x = upcast(x, class) // a covariant result
+		}
+		if result != want.Result {
+			if x = l.convert(x, want.Result, node); x == nil { // into the call's union (C432)
+				return
+			}
 		}
 		fn.Body = &ir.Block{At: fn.Pos, Stmts: []ir.Stmt{&ir.Return{At: fn.Pos, Value: x}}}
 	})
