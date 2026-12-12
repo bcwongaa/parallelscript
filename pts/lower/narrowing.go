@@ -179,6 +179,9 @@ func (l *lowerer) useListedInstance(d *demand, generic *genericFunc, p pairing, 
 	if fn == nil {
 		return // an entry that keeps the erased copy
 	}
+	if adapted := l.instanceAdapters[fn]; adapted != nil {
+		fn = adapted
+	}
 	for _, inst := range generic.instances {
 		if inst.fn == fn {
 			u := instanceUse(d.subst)

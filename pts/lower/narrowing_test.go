@@ -75,6 +75,18 @@ func TestAnErasedDescriptorEntryMakesNoInstance(t *testing.T) {
 	}
 }
 
+func TestADescriptorHitOnAnAdapterUsesItsInstance(t *testing.T) {
+	fn, adapter, subst := &ir.Func{}, &ir.Func{}, &substitution{}
+	generic := &genericFunc{instances: []*instance{{fn: fn, subst: subst}}}
+	l := &lowerer{instanceAdapters: map[*ir.Func]*ir.Func{adapter: fn}}
+	p := pairing{name: "adapted", level: AllInstances}
+	l.useListedInstance(&demand{}, generic, p, adapter)
+	b, _ := l.blameOf(use{subst: subst}, newBlames())
+	if !subst.used || b.own || !slices.Equal(b.pairings, []pairing{p}) {
+		t.Fatalf("an entry's adapter must keep the instance it calls for its pairing: used=%v %+v", subst.used, b)
+	}
+}
+
 func TestBlameOfAnOuterCycleKeepsTheProgramsOwnUse(t *testing.T) {
 	p := pairing{name: "speculative", level: AllInstances}
 	class := &substitution{used: true}

@@ -164,6 +164,77 @@ func (l *lowerer) adapterFunc(name string, class *ir.Class, to []ir.Type, result
 	return fn
 }
 
+// fittedInstance is what an instance table's entry for a call of signature want calls for
+// fn, an instance whose parameters after its first skip (`this`) are params: fn itself if
+// the entry passes it the call's arguments as they are, or with flags (fitsInstance); else,
+// where fn adapts want's parameters only with conversions (adaptsParams: a default or an
+// optional parameter for an argument that may be undefined or is dynamic, a rest parameter
+// want doesn't declare), an adapter that passes it adaptedArguments (instanceAdapter);
+// else nil.
+func (l *lowerer) fittedInstance(fn *ir.Func, skip int, want *ir.FuncType, node *ast.Node) *ir.Func {
+	params := fn.Params[skip:]
+	switch {
+	case fitsInstance(params, fn.Result, want):
+		return fn
+	case adaptsParams(paramTypes(params), want.Params) && isCovariantResult(fn.Result, want.Result):
+		return l.instanceAdapter(fn, skip, want, node)
+	}
+	return nil
+}
+
+// instanceAdapter is a function that takes inst's first skip parameters and want's, and
+// calls inst with those and adaptedArguments of want's, returning its result as want's: an
+// instance table entry's for a call of signature want (fittedInstance). For an instance of
+// a generic arrow function or an object literal's method, it runs with the erased copy's
+// closure, as the instance does (D-190), and hands that closure on. It returns nil, having
+// taken back what it made, if the arguments don't adapt; a trial that fails takes it back.
+func (l *lowerer) instanceAdapter(inst *ir.Func, skip int, want *ir.FuncType, node *ast.Node) *ir.Func {
+	fn := &ir.Func{Name: inst.Name + "_adapted", Module: inst.Module, Pos: inst.Pos, Result: want.Result, JSName: inst.JSName}
+	if inst.Closure {
+		fn.Closure, fn.Outer, fn.Shares, fn.Captures = true, inst.Outer, inst.Shares, slices.Clone(inst.Captures)
+	}
+	from := &ir.FuncType{Params: paramTypes(inst.Params[skip:]), Result: inst.Result}
+	mark := l.tentatively()
+	l.inFunction(fn, func() {
+		var closure ir.Expr
+		if fn.Closure {
+			fn.Self = l.newLocal("closure", l.typeOfFunc(inst))
+			closure = &ir.LocalRef{Local: fn.Self}
+		}
+		args := make([]ir.Expr, 0, len(inst.Params))
+		for _, param := range inst.Params[:skip] {
+			local := l.newLocal(param.Name, param.Type)
+			fn.Params = append(fn.Params, local)
+			args = append(args, &ir.LocalRef{Local: local})
+		}
+		for i, t := range want.Params {
+			fn.Params = append(fn.Params, l.newLocal(fmt.Sprintf("arg%d", i+1), t))
+		}
+		adapted := l.adaptedArguments(fn.Params[skip:], from, want, node)
+		if adapted == nil {
+			return
+		}
+		x := ir.Expr(&ir.Call{Func: inst, Closure: closure, Args: append(args, adapted...)})
+		if want.Result == ir.Void {
+			fn.Body = &ir.Block{At: fn.Pos, Stmts: []ir.Stmt{&ir.ExprStmt{At: fn.Pos, X: x}}}
+			return
+		}
+		if class, ok := want.Result.(*ir.Class); ok && x.Type() != want.Result {
+			x = upcast(x, class) // a covariant result
+		}
+		fn.Body = &ir.Block{At: fn.Pos, Stmts: []ir.Stmt{&ir.Return{At: fn.Pos, Value: x}}}
+	})
+	if fn.Body == nil || l.failedSince(mark) {
+		l.takeBack(mark, fn)
+		return nil
+	}
+	if l.trial != nil {
+		l.trial.funcs[fn] = true // dropped with the instance if the trial fails
+	}
+	l.instanceAdapters[fn] = inst
+	return fn
+}
+
 // adaptLiteralMethod is adapt for an object literal's generic method fn (generic's erased
 // copy, whose instances demands list, D-191) whose parameters aren't its field's, ft: a
 // default or an optional parameter the field's method or function type takes as required

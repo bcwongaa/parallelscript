@@ -921,8 +921,11 @@ func (l *lowerer) specializeValue(d *demand, v *erasedValue) {
 	if d.name != "" {
 		params = 1 // after `this`
 	}
-	fits := func(fn *ir.Func) bool {
-		return (!fn.Closure || fn.Shares == v.fn) && fitsInstance(fn.Params[params:], fn.Result, d.want)
+	fits := func(fn *ir.Func) *ir.Func {
+		if fn.Closure && fn.Shares != v.fn {
+			return nil
+		}
+		return l.fittedInstance(fn, params, d.want, v.generic.node)
 	}
 	if fn := l.tryInstance(d, v.generic, arguments, p, fits); fn != nil {
 		v.fn.Instances = append(v.fn.Instances, &ir.Instance{Name: d.name, Signature: d.want, Key: d.key, Func: fn})
@@ -992,8 +995,9 @@ func (l *lowerer) classType(class *ir.Class) *checker.Type {
 	return nil
 }
 
-// tryInstance returns the instance of generic for a demand's type arguments if it fits
-// the demand (fits) and lowers, else nil. It makes it in a trial: the instance's body, and
+// tryInstance returns what the demand's table entry calls for the instance of generic for
+// its type arguments if the instance lowers and fits the demand (fits gives the instance, or
+// an adapter of it, else nil), else nil. It makes it in a trial: the instance's body, and
 // the bodies of the instances it calls, are lowered at once, and if they fail to lower,
 // or the instance doesn't fit, everything the trial made is dropped, so the call keeps
 // the erased copy (D-190). Pairing every demand with every erased value infers instances
@@ -1004,7 +1008,7 @@ func (l *lowerer) classType(class *ir.Class) *checker.Type {
 // lowered again without it, or falls back (Fallbacks, C176). What the trial left pending and
 // that stays (its class instances' erased copies) is lowered outside it, not in the next
 // trial, which would take back the instances that code makes with itself.
-func (l *lowerer) tryInstance(d *demand, generic *genericFunc, arguments []*checker.Type, p pairing, fits func(fn *ir.Func) bool) *ir.Func {
+func (l *lowerer) tryInstance(d *demand, generic *genericFunc, arguments []*checker.Type, p pairing, fits func(fn *ir.Func) *ir.Func) *ir.Func {
 	t := &trial{funcs: map[*ir.Func]bool{}, pairing: p}
 	reported := l.reportedSoFar() // report only appends to errors
 	reports := reported.reports
@@ -1014,10 +1018,13 @@ func (l *lowerer) tryInstance(d *demand, generic *genericFunc, arguments []*chec
 	if limit == pastTotal {
 		l.reportInstanceLimit(limit, generic.name, d.node)
 	}
-	if fn != nil && l.reports == reports && fits(fn) {
-		l.lowerPending()
+	if fn != nil && l.reports == reports {
+		fn = fits(fn)
 	} else {
 		fn = nil
+	}
+	if fn != nil {
+		l.lowerPending()
 	}
 	l.trial = nil
 	switch {
@@ -1161,7 +1168,7 @@ func (l *lowerer) specializeMethod(d *demand, g *genericFunc) {
 	if len(arguments) != len(g.parameters) || slices.ContainsFunc(arguments, l.mentionsErased) {
 		return
 	}
-	entry.Func = l.tryInstance(d, g, arguments, p, func(fn *ir.Func) bool { return fitsInstance(fn.Params[1:], fn.Result, d.want) })
+	entry.Func = l.tryInstance(d, g, arguments, p, func(fn *ir.Func) *ir.Func { return l.fittedInstance(fn, 1, d.want, g.node) })
 }
 
 // descendsFrom reports whether class is ancestor or one of its subclasses.

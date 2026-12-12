@@ -649,14 +649,7 @@ func (l *lowerer) functionAsMethod(value ir.Expr, field *ir.Field, node *ast.Nod
 	if isProperty && value.Type().(*ir.FuncType).Result == ir.Value && l.genericSignature(adaptedExpression(node)) != nil {
 		literal := l.checker.GetWidenedType(l.checker.GetTypeAtLocation(node.Parent))
 		forward = func(wrapped *ir.Local) *forwarder {
-			erased := wrapped.Type.(*ir.FuncType)
-			asIs, adapted := l.valueForward(wrapped, erased, adaptedExpression(node)), l.adaptedForward(wrapped, erased, adaptedExpression(node))
-			return &forwarder{name: field.Name, shape: field.Class, literal: literal, call: func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
-				if takesAs(erased.Params, d.want.Params) {
-					return asIs(d, fn, args)
-				}
-				return adapted(d, fn, args)
-			}}
+			return &forwarder{name: field.Name, shape: field.Class, literal: literal, call: l.valueForward(wrapped, wrapped.Type.(*ir.FuncType), adaptedExpression(node))}
 		}
 	}
 	return l.adaptSkipping(value, field.Type.(*ir.FuncType), 1, node, forward)

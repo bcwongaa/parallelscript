@@ -1,0 +1,162 @@
+// A generic method or a generic function value with a default, an optional or a rest
+// parameter finds its instance where an interface's, an abstract base's or a function
+// type's generic signature passes that argument as one that may be undefined
+// (`string | undefined`) or as `any`, or doesn't declare the rest parameter (H17b review
+// 2). The instance takes the argument converted, so the instance table's entry is an
+// adapter of it. The entry was empty, so typed calls took the erased copy, whose Box<any>
+// failed the result's check: `TypeError: Expected Box<number>, got Box<any>`; before H17b
+// the class forms were PTS1001. Also a literal's method whose interface names the type
+// parameter of the generic function that makes it.
+class Box<T> {
+  constructor(public value: T, public tag: string = "") {}
+}
+interface MaybeTag {
+  make<T>(x: T, tag: string | undefined): Box<T>;
+}
+interface AnyTag {
+  make<T>(x: T, tag: any): Box<T>;
+}
+interface Maker {
+  make<T>(x: T): Box<T>;
+}
+
+function check(name: string, f: () => Box<number>): void {
+  try {
+    const b = f();
+    console.log(name, b.value + 1, b.tag);
+  } catch (e) {
+    console.log(name, "threw", (e as Error).message);
+  }
+}
+
+function checkString(name: string, f: () => Box<string>): void {
+  try {
+    const b = f();
+    console.log(name, b.value.length, b.tag);
+  } catch (e) {
+    console.log(name, "threw", (e as Error).message);
+  }
+}
+
+const maybe: string | undefined = Math.random() < 2 ? undefined : "never";
+
+// a class's default and optional parameter, an object literal's default, a generic arrow's
+// default given for the method
+class Defaulted implements MaybeTag {
+  make<T>(x: T, tag: string = "class"): Box<T> {
+    return new Box(x, tag);
+  }
+}
+class Optional implements MaybeTag {
+  make<T>(x: T, tag?: string): Box<T> {
+    return new Box(x, "opt-" + tag);
+  }
+}
+const byClass: MaybeTag = new Defaulted();
+const byOptional: MaybeTag = new Optional();
+const byLiteral: MaybeTag = { make<T>(x: T, tag: string = "literal"): Box<T> { return new Box(x, tag); } };
+const byArrow: MaybeTag = { make: <T,>(x: T, tag: string = "arrow"): Box<T> => new Box(x, tag) };
+const makers: [string, MaybeTag][] = [["class", byClass], ["optional", byOptional], ["literal", byLiteral], ["arrow", byArrow]];
+for (const [name, m] of makers) {
+  check(name + " undefined", () => m.make(1, undefined));
+  check(name + " given", () => m.make(2, "given"));
+  check(name + " maybe", () => m.make(3, maybe));
+  checkString(name + " string", () => m.make("abc", maybe));
+}
+
+// an abstract base's method
+abstract class Base {
+  abstract make<T>(x: T, tag: string | undefined): Box<T>;
+}
+class Impl extends Base {
+  make<T>(x: T, tag: string = "impl"): Box<T> {
+    return new Box(x, tag);
+  }
+}
+const base: Base = new Impl();
+check("abstract undefined", () => base.make(4, undefined));
+check("abstract given", () => base.make(5, "g"));
+
+// generic function values where a generic function type goes
+function use(name: string, h: <T>(x: T, tag: string | undefined) => Box<T>): void {
+  check(name + " undefined", () => h(6, undefined));
+  check(name + " given", () => h(7, "q"));
+}
+use("value arrow", <T,>(x: T, tag: string = "varrow"): Box<T> => new Box(x, tag));
+function declared<T>(x: T, tag: string = "decl"): Box<T> {
+  return new Box(x, tag);
+}
+use("value function", declared);
+
+// an interface's `any` parameter
+class AnyDefault implements AnyTag {
+  make<T>(x: T, tag: string = "any"): Box<T> {
+    return new Box(x, tag);
+  }
+}
+const anyTag: AnyTag = new AnyDefault();
+check("any undefined", () => anyTag.make(8, undefined));
+check("any given", () => anyTag.make(9, "g"));
+
+// a rest parameter the interface or the abstract base doesn't declare
+class Rest implements Maker {
+  make<T>(x: T, ...rest: string[]): Box<T> {
+    return new Box(x, "rest" + rest.length);
+  }
+}
+const rest: Maker = new Rest();
+check("rest", () => rest.make(10));
+abstract class MakerBase {
+  abstract make<T>(x: T): Box<T>;
+}
+class RestImpl extends MakerBase {
+  make<T>(x: T, ...rest: number[]): Box<T> {
+    return new Box(x, "rest override" + rest.length);
+  }
+}
+const restBase: MakerBase = new RestImpl();
+check("rest override", () => restBase.make(11));
+
+// a literal's method whose interface names the outer function's type parameter
+class Pair<A, B> {
+  constructor(public a: A, public b: B, public tag: string) {}
+}
+interface PairMaker<U> {
+  make<T>(x: T, u: U): Pair<T, U>;
+}
+function pairMaker<U>(fallback: U): PairMaker<U> {
+  return { make<T>(x: T, u: U, tag: string = "pm" + String(fallback)): Pair<T, U> { return new Pair(x, u, tag); } };
+}
+const pair: Pair<string, number> = pairMaker<number>(1).make("s", 2);
+console.log("outer", pair.a, pair.b + 1, pair.tag);
+const pair2: Pair<number, string[]> = pairMaker<string[]>(["z"]).make(5, ["a", "b"]);
+console.log("outer2", pair2.a + 1, pair2.b.length, pair2.tag);
+// expect:
+// class undefined 2 class
+// class given 3 given
+// class maybe 4 class
+// class string 3 class
+// optional undefined 2 opt-undefined
+// optional given 3 opt-given
+// optional maybe 4 opt-undefined
+// optional string 3 opt-undefined
+// literal undefined 2 literal
+// literal given 3 given
+// literal maybe 4 literal
+// literal string 3 literal
+// arrow undefined 2 arrow
+// arrow given 3 given
+// arrow maybe 4 arrow
+// arrow string 3 arrow
+// abstract undefined 5 impl
+// abstract given 6 g
+// value arrow undefined 7 varrow
+// value arrow given 8 q
+// value function undefined 7 decl
+// value function given 8 q
+// any undefined 9 any
+// any given 10 g
+// rest 11 rest0
+// rest override 12 rest override0
+// outer s 3 pm1
+// outer2 6 2 pmz

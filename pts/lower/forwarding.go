@@ -119,11 +119,14 @@ func (l *lowerer) fromErasedTo(value ir.Expr, result ir.Type, node *ast.Node) ir
 // valueForward forwards a wrapper's calls to the function value it captures in wrapped, of
 // the function type erased (a generic function type's, whose values are erased copies,
 // D-078): a demand's call of the instance that value lists for the demand's signature, or
-// else of the value, its result converted to the demand's with a check.
+// else of the value, its result converted to the demand's with a check. A demand whose
+// signature takes other parameters than erased (an adapter's inner demand, which leaves out
+// a default, H17b) is adaptedForward's.
 func (l *lowerer) valueForward(wrapped *ir.Local, erased *ir.FuncType, source *ast.Node) func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
+	adapted := l.adaptedForward(wrapped, erased, source)
 	return func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
 		if !takesAs(erased.Params, d.want.Params) {
-			return nil
+			return adapted(d, fn, args)
 		}
 		otherwise := l.fromErasedTo(&ir.CallValue{Callee: &ir.LocalRef{Local: wrapped}, Args: l.erasedArguments(args, erased.Params, d.node)}, d.want.Result, d.node)
 		if otherwise == nil {
@@ -137,7 +140,7 @@ func (l *lowerer) valueForward(wrapped *ir.Local, erased *ir.FuncType, source *a
 // adaptedForward forwards an adapter's calls to the generic function value it captures in
 // wrapped, of the function type erased, which takes other parameters than the adapter (fewer,
 // or a default's flag, H17b): a demand's call of the instance that value lists for the
-// demand's signature (whose table entry adapts the arguments, fitsInstance), or else of the
+// demand's signature (whose table entry adapts the arguments, fittedInstance), or else of the
 // value with the arguments adapted to erased, its result converted to the demand's with a
 // check. A method's adapter (by name) passes the value its arguments after `this`.
 func (l *lowerer) adaptedForward(wrapped *ir.Local, erased *ir.FuncType, source *ast.Node) func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
@@ -160,7 +163,7 @@ func (l *lowerer) adaptedForward(wrapped *ir.Local, erased *ir.FuncType, source 
 // literal first, then other parameters than the adapter's (a default or an optional parameter
 // the method's field takes as required or doesn't declare). A demand's call is of the
 // instance that closure lists by name for the demand's signature (whose table entry adapts
-// the arguments, fitsInstance), on the adapter's `this`, or else of the closure with the
+// the arguments, fittedInstance), on the adapter's `this`, or else of the closure with the
 // arguments adapted to erased, its result converted to the demand's with a check.
 func (l *lowerer) literalMethodForward(wrapped *ir.Local, erased *ir.FuncType, name string) func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
 	return func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
@@ -183,7 +186,9 @@ func (l *lowerer) literalMethodForward(wrapped *ir.Local, erased *ir.FuncType, n
 // for the demand's signature (for a class's method generic, a dispatched demand of its
 // overrides', D-101), or that its object literal's method closure lists (by name, through
 // receiverType, or for a literal's own type, its shape, D-191), or else of m, its result
-// converted to the demand's with a check. source is the expression actually captured as
+// converted to the demand's with a check; m with the arguments adapted (adaptedArguments)
+// where the demand's signature takes other parameters than m (an adapter's inner demand,
+// which leaves out a default, H17b). source is the expression actually captured as
 // receiver, not the outer demand's callee or a synthetic pattern's name (D-207).
 func (l *lowerer) methodForward(receiver *ir.Local, m method, generic *genericFunc, shape *ir.Class, receiverType *checker.Type, source *ast.Node) func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
 	steps := maxValueFlowSteps
@@ -191,10 +196,13 @@ func (l *lowerer) methodForward(receiver *ir.Local, m method, generic *genericFu
 		source = nil // a shared generic creation site may capture different receivers
 	}
 	return func(d *demand, fn *ir.Func, args []ir.Expr) ir.Expr {
-		if !takesAs(m.params, d.want.Params) {
+		var erasedArgs []ir.Expr
+		if takesAs(m.params, d.want.Params) {
+			erasedArgs = l.erasedArguments(args, m.params, d.node)
+		} else if erasedArgs = l.adaptedArguments(fn.Params[len(fn.Params)-len(args):], &ir.FuncType{Params: m.params, Result: m.result}, d.want, d.node); erasedArgs == nil {
 			return nil
 		}
-		otherwise := l.fromErasedTo(m.call(&ir.LocalRef{Local: receiver}, l.erasedArguments(args, m.params, d.node)), d.want.Result, d.node)
+		otherwise := l.fromErasedTo(m.call(&ir.LocalRef{Local: receiver}, erasedArgs), d.want.Result, d.node)
 		if otherwise == nil {
 			return nil
 		}

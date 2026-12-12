@@ -1,0 +1,93 @@
+// Adaptations of H17b that no test covered (review 2's mutants survived them): a rest
+// parameter an interface doesn't declare, after a required, an optional or a defaulted
+// parameter; a default or an optional parameter behind an interface's `any` or
+// `number | undefined` parameter; and overrides with defaults whose result is a subclass
+// of the base method's (a slot of their own and an adapter for the base's).
+interface One {
+  m(a: number): string;
+}
+class Rest {
+  m(a: number, ...rest: string[]): string {
+    return "rest" + a + rest.length;
+  }
+}
+class OptionalRest {
+  m(a?: number, ...rest: string[]): string {
+    return "optional-rest" + a + "[" + rest.join(",") + "]";
+  }
+}
+class DefaultedRest {
+  m(a: number = 3, b: string = "b", ...rest: string[]): string {
+    return "defaulted-rest" + a + b + rest.length;
+  }
+}
+const restLiteral: One = { m(a: number, ...rest: string[]): string { return "literal-rest" + a + rest.length; } };
+const rests: One[] = [new Rest(), new OptionalRest(), new DefaultedRest(), restLiteral];
+for (const o of rests) console.log(o.m(1));
+
+interface AnyParam {
+  m(a: any): string;
+}
+interface MaybeParam {
+  m(a: number | undefined): string;
+}
+class Defaulted {
+  m(a: number = 5): string {
+    return "defaulted" + a;
+  }
+}
+class Optional {
+  m(a?: number): string {
+    return "optional" + a;
+  }
+}
+const anys: AnyParam[] = [new Defaulted(), new Optional()];
+for (const i of anys) console.log(i.m(1), i.m(undefined));
+const maybes: MaybeParam[] = [new Defaulted(), new Optional()];
+for (const u of maybes) console.log(u.m(2), u.m(undefined));
+
+class Animal {
+  name(): string {
+    return "animal";
+  }
+}
+class Dog extends Animal {
+  name(): string {
+    return "dog";
+  }
+  bark(): string {
+    return "woof";
+  }
+}
+class A {
+  get(n: number): Animal {
+    return new Animal();
+  }
+}
+class B extends A {
+  get(n: number = 1): Dog {
+    return new Dog();
+  }
+}
+class C extends B {
+  get(n: number = 2, s: string = "s"): Dog {
+    return new Dog();
+  }
+}
+const as: A[] = [new A(), new B(), new C()];
+for (const a of as) console.log(a.get(1).name());
+const b: B = new C();
+console.log(b.get().bark(), new B().get().name());
+// expect:
+// rest10
+// optional-rest1[]
+// defaulted-rest1b0
+// literal-rest10
+// defaulted1 defaulted5
+// optional1 optionalundefined
+// defaulted2 defaulted5
+// optional2 optionalundefined
+// animal
+// dog
+// dog
+// woof dog

@@ -1,0 +1,76 @@
+// A generic method or function with a default or an optional parameter, read as a value
+// (a closure bound to its object, D-044), moved into an interface-typed literal, or bound
+// with `bind`, where a generic function type or an interface's generic method doesn't
+// declare that parameter, finds its instances (H17b review 2). The wrapper forwards a
+// demand whose signature leaves the argument out with the arguments adapted; it forwarded
+// only demands of the same parameters, so typed calls took the wrapper's erased call, whose
+// Box<any> failed the result's check: `TypeError: Expected Box<number>, got Box<any>`.
+class Box<T> {
+  constructor(public value: T, public tag: string = "") {}
+}
+type Make = <T>(x: T) => Box<T>;
+type MakeTagged = <T>(x: T, tag?: string) => Box<T>;
+interface Maker {
+  make<T>(x: T): Box<T>;
+}
+
+function check(name: string, f: () => Box<number>): void {
+  try {
+    const b = f();
+    console.log(name, b.value + 1, b.tag);
+  } catch (e) {
+    console.log(name, "threw", (e as Error).message);
+  }
+}
+
+const literal = { make<T>(x: T, tag: string = "literal"): Box<T> { return new Box(x, tag); } };
+const optional = { make<T>(x: T, tag?: string): Box<T> { return new Box(x, "opt-" + tag); } };
+const plain = { make<T>(x: T): Box<T> { return new Box(x, "plain"); } };
+class Defaulted {
+  make<T>(x: T, tag: string = "class"): Box<T> {
+    return new Box(x, tag);
+  }
+}
+const instance = new Defaulted();
+
+// read as a value where a generic function type goes
+function use(name: string, f: Make): void {
+  check(name, () => f(1));
+}
+use("plain value", plain.make);
+use("literal value", literal.make);
+use("optional value", optional.make);
+use("class value", new Defaulted().make);
+const local: Make = instance.make;
+check("local value", () => local(2));
+
+// moved into an interface-typed literal
+const movedPlain: Maker = { make: plain.make };
+check("moved plain", () => movedPlain.make(3));
+const movedLiteral: Maker = { make: literal.make };
+check("moved literal", () => movedLiteral.make(4));
+const movedOptional: Maker = { make: optional.make };
+check("moved optional", () => movedOptional.make(5));
+const movedClass: Maker = { make: instance.make };
+check("moved class", () => movedClass.make(6));
+
+// bind
+const withDefault = <T,>(x: T, tag: string = "bound"): Box<T> => new Box(x, tag);
+const same: MakeTagged = withDefault.bind(null);
+check("bind same", () => same(7));
+const bound: Make = withDefault.bind(null);
+check("bind", () => bound(8));
+check("bind given", () => same(9, "tagged"));
+// expect:
+// plain value 2 plain
+// literal value 2 literal
+// optional value 2 opt-undefined
+// class value 2 class
+// local value 3 class
+// moved plain 4 plain
+// moved literal 5 literal
+// moved optional 6 opt-undefined
+// moved class 7 class
+// bind same 8 bound
+// bind 9 bound
+// bind given 10 tagged
