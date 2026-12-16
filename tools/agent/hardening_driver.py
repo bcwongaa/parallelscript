@@ -178,9 +178,16 @@ def windows(event: dict) -> dict | None:
     return out or None
 
 
+DAY = 24 * 3600
+
+
 def weekly_allowance(reset_at: float, now: float | None = None) -> float:
-    """Owner 2026-12-08: no pacing; the whole cap is available all week."""
-    return OPUS_WEEKLY_CAP
+    """Owner 2026-12-16: "do not one shot the usage". Daily-share pacing: on day d (1..7) of
+    the weekly window the run may have used d/7 of the cap, cumulative, so unused days roll forward."""
+    now = time.time() if now is None else now
+    elapsed = max(0.0, min(WEEK, now - (reset_at - WEEK)))
+    day = min(7, int(elapsed // DAY) + 1)
+    return OPUS_WEEKLY_CAP * day / 7
 
 
 def is_claude(model: str) -> bool:
@@ -226,8 +233,10 @@ def over_caps(win: dict | None) -> str | None:
     """Reason to stop a running Claude session, or None."""
     if not win:
         return None
-    if win.get("seven_day", (0, 0))[0] >= OPUS_HARD_STOP:
-        return f"weekly {win['seven_day'][0]:.0%} >= {OPUS_HARD_STOP:.0%}"
+    wk, wk_reset = win.get("seven_day", (0, 0))
+    allowed = min(OPUS_HARD_STOP, weekly_allowance(wk_reset)) if wk_reset else OPUS_HARD_STOP
+    if wk >= allowed:
+        return f"weekly {wk:.0%} >= today's share {allowed:.0%}"
     if win.get("five_hour", (0, 0))[0] >= OPUS_FIVE_HOUR_START:
         return f"5-hour {win['five_hour'][0]:.0%} >= {OPUS_FIVE_HOUR_START:.0%}"
     return None
@@ -245,8 +254,8 @@ def budget_ok(win: dict | None, now: float | None = None) -> tuple[bool, str, fl
         if wk >= OPUS_WEEKLY_CAP:
             retry = wk_reset + 60
         else:
-            need = (wk - OPUS_HEADSTART) / OPUS_WEEKLY_CAP  # elapsed fraction needed
-            retry = wk_reset - WEEK + need * WEEK + 60
+            need_day = min(7, int(wk / OPUS_WEEKLY_CAP * 7) + 1)  # first day whose share covers wk
+            retry = wk_reset - WEEK + (need_day - 1) * DAY + 60
         return False, f"weekly {wk:.0%} >= paced allowance {allowed:.0%}", max(retry, now + 900)
     fh = win.get("five_hour")
     if fh and fh[0] >= OPUS_FIVE_HOUR_START:
@@ -474,7 +483,7 @@ def main() -> None:
         current = None
         none_notified = False
         notify("Hardening driver started: " + " -> ".join(m for m, _ in CHAIN) + ", "
-               f"xhigh, {MAX_TURNS} turns/session; budget: Claude up to {OPUS_WEEKLY_CAP:.0%} weekly and "
+               f"xhigh, {MAX_TURNS} turns/session; budget: Claude up to {OPUS_WEEKLY_CAP:.0%} weekly paced by day (1/7 per day) and "
                f"{OPUS_FIVE_HOUR_START:.0%} of the 5-hour window, others {FALLBACK_SESSIONS_PER_DAY} sessions/day")
         while not complete():
             if (ROOT / "PAUSE").exists():

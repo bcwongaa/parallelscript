@@ -103,7 +103,7 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(driver.OPUS_WEEKLY_CAP, 0.80)
         self.assertEqual(driver.OPUS_FIVE_HOUR_START, 0.75)
         reset = 1_000_000_000.0
-        now = reset - driver.WEEK + 3600  # first hour of the week: no pacing
+        now = reset - 3600  # last day: full cap
         ok, _, _ = driver.budget_ok({"seven_day": (0.79, reset), "five_hour": (0.74, now + 600)}, now)
         self.assertTrue(ok)
         ok, why, retry = driver.budget_ok({"seven_day": (0.80, reset), "five_hour": (0.1, now + 600)}, now)
@@ -113,8 +113,26 @@ class BudgetTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("5-hour", why)
 
+    def test_daily_share_pacing_2026_12_16(self):
+        """Owner: "do not one shot the usage": day d of the week allows d/7 of the 80% cap."""
+        reset = 1_000_000_000.0
+        start = reset - driver.WEEK
+        self.assertAlmostEqual(driver.weekly_allowance(reset, start + 3600), 0.80 / 7)
+        self.assertAlmostEqual(driver.weekly_allowance(reset, start + 2 * driver.DAY + 60), 0.80 * 3 / 7)
+        self.assertAlmostEqual(driver.weekly_allowance(reset, reset - 60), 0.80)
+        now = start + 3600  # day 1: 11.4% allowed
+        ok, why, retry = driver.budget_ok({"seven_day": (0.12, reset), "five_hour": (0.1, now)}, now)
+        self.assertFalse(ok)
+        self.assertEqual(retry, start + driver.DAY + 60)  # day 2's share (22.9%) covers 12%
+        ok, _, _ = driver.budget_ok({"seven_day": (0.10, reset), "five_hour": (0.1, now)}, now)
+        self.assertTrue(ok)
+
     def test_running_session_stop_reasons(self):
         self.assertIsNone(driver.over_caps({"seven_day": (0.5, 0), "five_hour": (0.5, 0)}))
+        import time as _t
+        day1_reset = _t.time() + driver.WEEK - 3600  # first day of the window
+        self.assertIn("today's share", driver.over_caps({"seven_day": (0.2, day1_reset), "five_hour": (0.1, 0)}))
+        self.assertIsNone(driver.over_caps({"seven_day": (0.05, day1_reset), "five_hour": (0.1, 0)}))
         self.assertIn("weekly", driver.over_caps({"seven_day": (0.81, 0), "five_hour": (0.1, 0)}))
         self.assertIn("5-hour", driver.over_caps({"seven_day": (0.1, 0), "five_hour": (0.76, 0)}))
         self.assertIsNone(driver.over_caps(None))
