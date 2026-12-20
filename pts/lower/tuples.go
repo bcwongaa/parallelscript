@@ -206,10 +206,11 @@ func (l *lowerer) tupleAsArray(x ir.Expr, array *ir.Array, node *ast.Node) ir.Ex
 }
 
 // tupleCopyMethods are the array methods a tuple has as an array of its elements: the
-// ones that don't change the array.
+// ones that don't change the tuple. with and toSpliced are copies, as toSorted and
+// toReversed are (H19b).
 var tupleCopyMethods = map[string]bool{
 	"map": true, "forEach": true, "filter": true, "reduce": true, "reduceRight": true, "some": true, "every": true,
 	"find": true, "findIndex": true, "findLast": true, "findLastIndex": true, "flat": true, "flatMap": true, "join": true,
 	"slice": true, "includes": true, "indexOf": true, "lastIndexOf": true, "concat": true, "toString": true, "at": true,
-	"toSorted": true, "toReversed": true,
+	"toSorted": true, "toReversed": true, "toSpliced": true, "with": true,
 }

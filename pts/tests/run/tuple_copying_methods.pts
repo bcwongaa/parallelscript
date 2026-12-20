@@ -1,0 +1,49 @@
+// with and toSpliced on a tuple are the array copying methods (D-244): the tuple is
+// copied into an array, the method runs on the copy, and the tuple is unchanged.
+// An optional element left out is absent. An index Node rejects is a RangeError.
+// The arguments are evaluated before the copy is changed, in source order.
+class JoinHint {
+  valueOf(): number { return 7; }
+  toString(): string { return "S"; }
+}
+
+{
+  const t: [JoinHint, string] = [new JoinHint(), "a"];
+  console.log("hint", t.join(","), t.with(0, new JoinHint()).join("|"), t.toSpliced(1, 1, "z").join("|"), t.join(","));
+}
+{
+  const t: [string, number?] = ["a"];
+  console.log("opt", t.length, t.with(0, "b").join(","), t.toSpliced(0, 0, "z").join("|"), t.join(","));
+}
+{
+  const full: [string, number?] = ["a", 2];
+  console.log("full", full.length, full.with(-1, 9).join("|"), full.toSpliced(1, 1).join("|"), full.join(","));
+}
+{
+  const nums: [number, number, number] = [1, 10, 2];
+  console.log("nums", nums.toSorted().join(","), nums.with(-1, 9).join("|"), nums.toSpliced(-1, 1, 4).join("|"), nums.join(","));
+  try {
+    nums.with(3, 0);
+  } catch (e) {
+    console.log("bad", (e as Error).name, (e as Error).message);
+  }
+}
+
+let log = "";
+function id<T>(label: string, value: T): T {
+  log += label;
+  return value;
+}
+const pair: [string, number] = ["a", 1];
+console.log("with", pair.with(id("i", 0), id("v", "Z")).join("|"), log, pair.join(","));
+log = "";
+console.log("splice", pair.toSpliced(id("s", 1), id("d", 1), id("x", "Q")).join("|"), log, pair.join(","));
+
+// expect:
+// hint S,a S|a S|z S,a
+// opt 1 b z|a a
+// full 2 a|9 a a,2
+// nums 1,10,2 1|10|9 1|10|4 1,10,2
+// bad RangeError Invalid index : 3
+// with Z|1 iv a,1
+// splice a|Q sdx a,1
