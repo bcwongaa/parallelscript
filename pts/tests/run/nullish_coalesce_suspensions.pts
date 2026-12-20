@@ -1,7 +1,9 @@
 // `??` and `||` whose left is null or undefined, including where tsc narrowed a
 // `string | null` const to null, take the right side. A yield or await there
 // suspends, and the left is still evaluated. `&&` keeps that left and does not
-// suspend. A left that isn't nullish does not evaluate the right of `??` or `||` (H19c).
+// suspend. A left that isn't nullish does not evaluate the right of `??` or `||`.
+// A missing array, string, typed-array or record element, and an unset object
+// field, are undefined, so the right runs, as they do without a yield (H19c).
 const trace: string[] = [];
 const note = (s: string): null => {
   trace.push(s);
@@ -85,6 +87,152 @@ function* andString(): Generator<number, string, number> {
 }
 drive("and string", andString());
 
+const digits: number[] = [1, 2];
+function* arrayHole(): Generator<number, string, number> {
+  const r = digits[5] ?? (yield 4);
+  return String(r);
+}
+drive("array hole", arrayHole());
+function* arrayHit(): Generator<number, string, number> {
+  const r = digits[1] ?? (yield 4);
+  return String(r);
+}
+drive("array hit", arrayHit());
+function* arrayString(): Generator<number, string, number> {
+  const xs: number[] = [10];
+  return String(xs[1] ?? "p" + (yield 4));
+}
+drive("array string", arrayString());
+function* arrayStringHit(): Generator<number, string, number> {
+  const xs: number[] = [10];
+  return String(xs[0] ?? "p" + (yield 4));
+}
+drive("array string hit", arrayStringHit());
+function* indexThenHole(): Generator<number, string, number> {
+  trace.length = 0;
+  const xs: number[] = [10];
+  const r = xs[(note("i"), 1)] ?? (yield 4);
+  return trace.join(",") + ":" + String(r);
+}
+drive("index then hole", indexThenHole());
+
+const names: Record<string, string> = { ann: "Ann", blank: "" };
+function* recordMiss(): Generator<number, string, number> {
+  const r = names["bob"] ?? "p" + (yield 4);
+  return r;
+}
+drive("record miss", recordMiss());
+function* recordHit(): Generator<number, string, number> {
+  const r = names["ann"] ?? "p" + (yield 4);
+  return r;
+}
+drive("record hit", recordHit());
+function* recordOrMiss(): Generator<number, string, number> {
+  const r = names["bob"] || "p" + (yield 4);
+  return r;
+}
+drive("record or miss", recordOrMiss());
+function* recordOrHit(): Generator<number, string, number> {
+  const r = names["ann"] || "p" + (yield 4);
+  return r;
+}
+drive("record or hit", recordOrHit());
+function* recordOrBlank(): Generator<number, string, number> {
+  const r = names["blank"] || "p" + (yield 4);
+  return r;
+}
+drive("record or blank", recordOrBlank());
+function* recordNullishBlank(): Generator<number, string, number> {
+  const r = names["blank"] ?? "p" + (yield 4);
+  return r;
+}
+drive("record nullish blank", recordNullishBlank());
+
+const text = "ab";
+// A number on the right of a string element is the same checked conversion as without
+// a yield (`Expected string, got number`). The right here is a string, as `text[3] ?? "-"`.
+function* stringHole(): Generator<number, string, number> {
+  const r = text[3] ?? "p" + (yield 4);
+  return r;
+}
+drive("string hole", stringHole());
+function* stringHit(): Generator<number, string, number> {
+  const r = text[0] ?? "p" + (yield 4);
+  return r;
+}
+drive("string hit", stringHit());
+
+const nums = new Int32Array([1, 2]);
+function* typedHole(): Generator<number, string, number> {
+  const r = nums[5] ?? (yield 4);
+  return String(r);
+}
+drive("typed hole", typedHole());
+function* typedHit(): Generator<number, string, number> {
+  const r = nums[0] ?? (yield 4);
+  return String(r);
+}
+drive("typed hit", typedHit());
+
+const nullable: (number | null)[] = [null];
+function* nullElem(): Generator<number, string, number> {
+  const r = nullable[0] ?? (yield 4);
+  return String(r);
+}
+drive("null elem", nullElem());
+function* nullHole(): Generator<number, string, number> {
+  const r = nullable[1] ?? (yield 4);
+  return String(r);
+}
+drive("null hole", nullHole());
+
+function* bare(v: string | null): Generator<number, string, number> {
+  const r = v ?? (yield 4);
+  return String(r);
+}
+drive("str null bare", bare(null));
+drive("str kept bare", bare("kept"));
+function* mixedOr(v: number | null): Generator<number, string, number> {
+  const r = v || "p" + (yield 4);
+  return String(r);
+}
+drive("or null bare", mixedOr(null));
+drive("or 8 bare", mixedOr(8));
+drive("or 0 bare", mixedOr(0));
+
+class Leaf {
+  constructor(public tag: string) {}
+}
+class Tree {
+  a!: Leaf;
+}
+interface HasA {
+  a: Leaf;
+}
+function driveLeaf(label: string, steps: Generator<number, string, Leaf>): void {
+  const yielded: string[] = [];
+  let step = steps.next();
+  while (!step.done) {
+    yielded.push(String(step.value));
+    step = steps.next(new Leaf("sent"));
+  }
+  console.log(label + ": " + yielded.join(",") + " => " + step.value);
+}
+function* fieldMiss(t: Tree): Generator<number, string, Leaf> {
+  const r = t.a ?? (yield 1);
+  return r.tag;
+}
+function* fieldVia(t: Tree): Generator<number, string, Leaf> {
+  const via: HasA = t;
+  const r = via.a ?? (yield 1);
+  return r.tag;
+}
+const held = new Tree();
+held.a = new Leaf("kept");
+driveLeaf("field set", fieldMiss(held));
+driveLeaf("field miss", fieldMiss(new Tree()));
+driveLeaf("field iface", fieldVia(new Tree()));
+
 async function awaited(): Promise<void> {
   trace.length = 0;
   const missing: string | null = null;
@@ -98,3 +246,20 @@ async function awaited(): Promise<void> {
   console.log("await", a, b, c, d, trace.join(","));
 }
 await awaited();
+
+async function awaitHoles(): Promise<void> {
+  const xs: number[] = [10];
+  const hole = String(xs[1] ?? (await 4));
+  const hit = String(xs[0] ?? (await 4));
+  const rec: Record<string, string> = { ann: "Ann" };
+  const miss = rec["bob"] ?? "p" + (await 4);
+  const got = rec["ann"] ?? "p" + (await 4);
+  const orMiss = rec["bob"] || "p" + (await 4);
+  const ch = "ab"[3] ?? "p" + (await 4);
+  const v: string | null = null;
+  const dyn = String(v ?? (await 4));
+  const n: number | null = 0;
+  const orZero = String(n || "p" + (await 4));
+  console.log("await holes", hole, hit, miss, got, orMiss, ch, dyn, orZero);
+}
+await awaitHoles();

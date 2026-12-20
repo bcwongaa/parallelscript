@@ -196,18 +196,29 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 // hoistShortCircuit lowers `a && b`, `a || b` or `a ?? b` whose right operand holds
 // yields to a, kept in a local, and an if statement whose branches give the expression's
 // value: b, evaluated where JS does, or a. A left that is null or undefined makes
-// `??` and `||` take b (hoistNullishRight), as they do without a yield.
+// `??` and `||` take b (hoistNullishRight), as they do without a yield. A missing array,
+// string, typed-array or record element, and a class field the constructor hasn't set,
+// are read the way the same operator is without a yield (nullishCoalescing,
+// recordElementFallback, unsetFieldFallback): undefined, so b runs.
 func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	expr := node.AsBinaryExpression()
 	stmts, ok := l.hoistYields(expr.Left)
 	if !ok {
 		return nil, false
 	}
-	keptLeft, ok := l.keep(expr.Left)
+	keptLeft, unset, ok := l.keepShortCircuitLeft(expr)
 	if !ok {
 		return nil, false
 	}
-	t := l.irType(l.typeAt(node), node)
+	required := l.typeAt(node)
+	wide := required
+	// tsc types `digits[i] ?? "none"` as the element's type when it isn't optional. The
+	// element may still be missing, so the right's type is part of the value, as
+	// nullishCoalescing widens it, and a context that wants the narrower type checks.
+	if l.softNullishLeft(expr) && expr.OperatorToken.Kind == ast.KindQuestionQuestionToken && !mayHoldUndefined(l.typeAt(ast.SkipParentheses(expr.Left))) {
+		wide = l.checker.GetUnionType([]*checker.Type{wide, l.typeAt(expr.Right)})
+	}
+	t := l.irType(wide, node)
 	if t == nil {
 		return nil, false
 	}
@@ -225,9 +236,13 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 			test = &ir.Unary{Op: ir.Not, X: test}
 		}
 	default: // ??
-		test = &ir.BoolConst{Value: false} // never null or undefined
-		if isDynamic(left.Type()) {
+		switch {
+		case unset:
+			test = &ir.Unary{Op: ir.Not, X: &ir.Truthy{X: left}} // NULL until the constructor sets it (D-141)
+		case isDynamic(left.Type()):
 			test = &ir.IsNullish{X: left}
+		default:
+			test = &ir.BoolConst{Value: false} // never null or undefined
 		}
 	}
 	chosen := l.newLocal("chosen", t)
@@ -236,15 +251,115 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 		return nil, false
 	}
 	var result ir.Expr
-	if isDynamic(left.Type()) && !isDynamic(t) {
-		result = fromUnion(left, t) // the test found it to be of the result's type: `name || "?"` is a string
+	if isDynamic(left.Type()) {
+		result = fromUnion(left, t) // a union too (`string | null ?? yield` is `string | number`): the same pts_value
 	} else if result = l.convert(left, t, expr.Left); result == nil {
 		return nil, false
 	}
 	at := l.pos(node)
 	otherwise := &ir.Block{At: at, Stmts: []ir.Stmt{&ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: result}}}}
-	l.keepAs(node, chosen)
-	return append(append(stmts, keptLeft...), &ir.LocalDecl{At: at, Local: chosen}, &ir.If{At: at, Cond: test, Then: then, Else: otherwise}), true
+	value := chosen
+	var narrowed *ir.Local
+	var conv ir.Expr
+	if wide != required && !l.takesUndefined(node) {
+		if requiredType := l.irType(required, node); requiredType != nil && requiredType != t {
+			narrowed = l.newLocal("chosen", requiredType)
+			if conv = l.checkedConversion(&ir.LocalRef{Local: chosen}, requiredType, node); conv == nil {
+				return nil, false
+			}
+			value = narrowed
+		}
+	}
+	l.keepAs(node, value)
+	out := append(append(stmts, keptLeft...), &ir.LocalDecl{At: at, Local: chosen})
+	if narrowed != nil {
+		out = append(out, &ir.LocalDecl{At: at, Local: narrowed})
+	}
+	out = append(out, &ir.If{At: at, Cond: test, Then: then, Else: otherwise})
+	if narrowed != nil {
+		out = append(out, &ir.ExprStmt{At: at, X: &ir.Assign{Local: narrowed, Value: conv}})
+	}
+	return out, true
+}
+
+// keepShortCircuitLeft keeps the left of expr the way that operator reads it without a
+// yield. unset reports that the kept value is an object field read as unset (Raw), so
+// `??` takes the right while it is NULL.
+func (l *lowerer) keepShortCircuitLeft(expr *ast.BinaryExpression) (stmts []ir.Stmt, unset bool, ok bool) {
+	if l.softNullishLeft(expr) {
+		stmts, ok = l.keepEvaluated(expr.Left, func() ir.Expr { return l.valueExpression(expr.Left) })
+		return stmts, false, ok
+	}
+	if expr.OperatorToken.Kind == ast.KindQuestionQuestionToken && l.mayReadUnsetField(expr.Left, expr.Right) {
+		var raw bool
+		stmts, ok = l.keepEvaluated(expr.Left, func() ir.Expr {
+			x := l.expression(expr.Left)
+			if ref, isRef := x.(*ir.FieldRef); isRef && !ref.Field.Optional && isPure(ref.X) {
+				ref.Raw = true
+				raw = true
+			}
+			return x
+		})
+		return stmts, raw, ok
+	}
+	stmts, ok = l.keep(expr.Left)
+	return stmts, false, ok
+}
+
+// softNullishLeft reports whether expr's left is an element `??` reads as undefined when
+// it isn't there, or a record key `??` and `||` read that way (D-089, D-059). `&&`, and
+// `||` of an array or string hole, keep the checked read: that read throws without a
+// yield too.
+func (l *lowerer) softNullishLeft(expr *ast.BinaryExpression) bool {
+	inner := ast.SkipParentheses(expr.Left)
+	switch expr.OperatorToken.Kind {
+	case ast.KindBarBarToken:
+		return l.isRecordElement(inner)
+	case ast.KindQuestionQuestionToken:
+		return l.isRecordElement(inner) || l.isArrayElement(inner) || l.isTypedArrayElement(inner) || l.isStringElement(inner) ||
+			ast.IsAccessExpression(inner) && l.isNarrowedDynamic(inner.Expression())
+	}
+	return false
+}
+
+// mayReadUnsetField reports whether `left ?? right` stands in the right while left, an
+// object field, is still unset (unsetFieldFallback, D-141). A field whose type isn't an
+// object, or a right that isn't that type, doesn't: the checked read throws, as it does
+// without a yield.
+func (l *lowerer) mayReadUnsetField(left *ast.Node, right *ast.Node) bool {
+	inner := ast.SkipParentheses(left)
+	if inner.Kind != ast.KindPropertyAccessExpression || ast.IsOptionalChain(inner) {
+		return false
+	}
+	if !l.checker.IsTypeAssignableTo(l.typeAt(right), l.typeAt(left)) {
+		return false
+	}
+	t := l.irType(l.typeAt(left), left)
+	return t != nil && (isObject(t) || isFunction(t) || isMap(t))
+}
+
+// keepEvaluated keeps read's value in a local under node, after a C<any, …> root inside
+// it (keepAnyInstanceRoot), the way keep does for expression.
+func (l *lowerer) keepEvaluated(node *ast.Node, read func() ir.Expr) ([]ir.Stmt, bool) {
+	var stmts []ir.Stmt
+	if isMemberCallee(node) {
+		stmts = l.keepAnyInstanceRoot(node.Expression())
+	} else {
+		stmts = l.keepAnyInstanceRoot(node)
+	}
+	x := read()
+	if x == nil {
+		return nil, false
+	}
+	at := l.pos(node)
+	if x.Type() == ir.Void {
+		l.hoisted(node)
+		l.kept[node] = &ir.UndefinedConst{}
+		return append(stmts, &ir.ExprStmt{At: at, X: x}), true
+	}
+	local := l.newLocal("kept", x.Type())
+	l.keepAs(node, local)
+	return append(stmts, &ir.LocalDecl{At: at, Local: local, Init: x}), true
 }
 
 // hoistNullishRight lowers `a ?? b` or `a || b` whose a is null or undefined, as tsc
