@@ -764,6 +764,14 @@ func (l *lowerer) isSettled(node *ast.Node) bool {
 	case ast.KindYieldExpression, ast.KindAwaitExpression:
 		return l.yielded[node] != nil
 	case ast.KindIdentifier:
+		// A name this function assigns is read now, not again after a later operand.
+		// That operand can assign it before it yields (`n + (n = 9, yield 4)`), which
+		// is this function's own code, so isUnchangedWhileSuspended still says the
+		// name can't change while the function is suspended.
+		symbol := l.followAliases(l.valueSymbolAt(node))
+		if symbol != nil && l.assignedAnywhere[symbol] {
+			return false
+		}
 		return l.isUnchangedWhileSuspended(node)
 	case ast.KindThisKeyword, ast.KindSuperKeyword, ast.KindNumericLiteral, ast.KindBigIntLiteral, ast.KindStringLiteral,
 		ast.KindNoSubstitutionTemplateLiteral, ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
@@ -943,17 +951,17 @@ func (l *lowerer) readsTargetFirst(node *ast.Node) bool {
 	return ast.IsAssignmentOperator(expr.OperatorToken.Kind) && l.hasYield(expr.Right)
 }
 
-// keepCurrent keeps the value of a compound assignment's target before its right side's
-// yields, for the assignment's lowering (l.keptCurrent), which then stores without reading
-// it again: a name's, a field's, an element's, a getter's or a property's through `any`.
+// keepCurrent keeps the value of a compound assignment's target before its right side
+// is evaluated, for the assignment's lowering (l.keptCurrent), which then stores without
+// reading it again: a name's, a field's, an element's, a getter's or a property's through
+// `any`. A local nothing else assigns is still read now. The right side can assign it
+// before it yields (`x += (x = 5, yield 4)`), and a read after that write is a different
+// value. isUnchangedWhileSuspended only says that no other function assigns it while this
+// one is suspended.
 func (l *lowerer) keepCurrent(node *ast.Node) ([]ir.Stmt, bool) {
 	target := ast.SkipParentheses(node.AsBinaryExpression().Left)
 	switch target.Kind {
-	case ast.KindIdentifier:
-		if l.isUnchangedWhileSuspended(target) {
-			return nil, true
-		}
-	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+	case ast.KindIdentifier, ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 	default:
 		return nil, true
 	}

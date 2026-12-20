@@ -1,0 +1,90 @@
+// An operand before a yield is the value it has then, even when a later operand
+// assigns that name before it yields. The assignment is in the same function, so
+// nothing else has to assign the name. Node is 1 + 7 = 8; reading the name again
+// after the assignment saw 9.
+const log: string[] = [];
+
+function drive(label: string, steps: Generator<number, number, number>): void {
+  let step = steps.next();
+  log.push(label + ":y" + step.value);
+  step = steps.next(7);
+  log.push(label + ":" + step.value);
+}
+
+function* added(): Generator<number, number, number> {
+  let n = 1;
+  return n + (n = 9, yield 4);
+}
+drive("add", added());
+
+function* multiplied(): Generator<number, number, number> {
+  let n = 4;
+  return n * (n = 10, yield 4);
+}
+drive("mul", multiplied());
+
+function* compared(): Generator<number, number, number> {
+  let n = 1;
+  return (n < (n = 9, yield 4)) ? 1 : 0;
+}
+drive("cmp", compared());
+
+function* called(): Generator<number, number, number> {
+  let f = (k: number): number => k + 100;
+  return f((f = (k: number): number => k + 1, yield 4));
+}
+drive("call", called());
+
+function* shorthand(): Generator<number, number, number> {
+  let cell = 1;
+  const made = { cell, c: (cell = 9, yield 4) };
+  return made.cell * 10 + made.c;
+}
+drive("short", shorthand());
+
+function* templated(): Generator<number, number, number> {
+  let n = 1;
+  const text = `${n}-${(n = 9, yield 4)}`;
+  return text === "1-7" ? 1 : 0;
+}
+drive("temp", templated());
+
+function* listed(): Generator<number, number, number> {
+  let n = 1;
+  const xs = [n, (n = 9, yield 4)];
+  return xs[0] * 10 + xs[1];
+}
+drive("list", listed());
+
+function* incremented(): Generator<number, number, number> {
+  let n = 1;
+  return n + (n++, yield 4);
+}
+drive("post", incremented());
+
+function* preIncremented(): Generator<number, number, number> {
+  let n = 1;
+  return n + (++n, yield 4);
+}
+drive("pre", preIncremented());
+
+function* destructured(): Generator<number, number, number> {
+  let n = 1;
+  return n + ([n] = [9], yield 4);
+}
+drive("dest", destructured());
+
+function* writtenAfter(): Generator<number, number, number> {
+  let n = 1;
+  return n + (yield 4, n = 9);
+}
+drive("after", writtenAfter());
+
+async function awaited(): Promise<void> {
+  let n = 1;
+  const r = n + (n = 9, await Promise.resolve(7));
+  log.push("await:" + r);
+}
+await awaited();
+
+console.log(log.join(" "));

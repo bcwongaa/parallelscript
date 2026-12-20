@@ -128,6 +128,8 @@ var suspensionFixedBodies = []string{
 	`const xs = [10, 20]; const r = xs[tick("I") - 1] + (SUS 4); log.push("r:" + show(r));`,
 	`const box = { get p(): number { return tick("G"); } }; const r = box.p + (SUS 4); log.push("r:" + show(r));`,
 	`const before = place; place += SUS 4; log.push("r:" + before + "," + place);`,
+	`let x = 1; x += (x = 5, SUS 4); log.push("r:" + show(x));`,
+	`let n = 1; const r = n + (n = 9, SUS 4); log.push("r:" + show(r));`,
 	`place = 0; place ||= SUS 4; log.push("r:" + place);`,
 	`const r = (tick("L") - 1) && (SUS 4); log.push("r:" + show(r));`,
 	`const r = tick("L") && (SUS 4); log.push("r:" + show(r));`,

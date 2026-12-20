@@ -1,0 +1,86 @@
+// A compound assignment reads its target before the right side runs, including the
+// part of the right side that runs before it yields. `x += (x = 5, yield 4)` adds
+// the 1 from before that assignment, not the 5 it stored, and the resume value
+// (D-145). A local nothing else assigns was re-read after the right side. A field
+// was already read first; it stays that way.
+const log: string[] = [];
+
+function* localAdd(): Generator<number, number, number> {
+  let x = 1;
+  x += (x = 5, yield 4);
+  return x;
+}
+const added = localAdd();
+log.push("y:" + added.next().value);
+log.push("add:" + added.next(7).value);
+
+function* localSubtract(): Generator<number, number, number> {
+  let x = 10;
+  x -= (x = 1, yield 4);
+  return x;
+}
+const subtracted = localSubtract();
+log.push("y:" + subtracted.next().value);
+log.push("sub:" + subtracted.next(7).value);
+
+function* localMultiply(): Generator<number, number, number> {
+  let x = 3;
+  x *= (x = 10, yield 4);
+  return x;
+}
+const multiplied = localMultiply();
+log.push("y:" + multiplied.next().value);
+log.push("mul:" + multiplied.next(7).value);
+
+function* parenthesized(): Generator<number, number, number> {
+  let x = 1;
+  (x) += (x = 5, yield 4);
+  return x;
+}
+const paren = parenthesized();
+log.push("y:" + paren.next().value);
+log.push("paren:" + paren.next(7).value);
+
+function* parameterAdd(x: number): Generator<number, number, number> {
+  x += (x = 5, yield 4);
+  return x;
+}
+const param = parameterAdd(1);
+log.push("y:" + param.next().value);
+log.push("param:" + param.next(7).value);
+
+function* writeAfterResume(): Generator<number, number, number> {
+  let x = 1;
+  x += (yield 4, x = 5);
+  return x;
+}
+const after = writeAfterResume();
+log.push("y:" + after.next().value);
+log.push("after:" + after.next(7).value);
+
+function* localConcat(): Generator<string, string, string> {
+  let s = "a";
+  s += (s = "b", yield "c");
+  return s;
+}
+const concat = localConcat();
+log.push("y:" + concat.next().value);
+log.push("concat:" + concat.next("Z").value);
+
+const box = { a: 1 };
+function* fieldAdd(): Generator<number, number, number> {
+  box.a += (box.a = 5, yield 4);
+  return box.a;
+}
+const field = fieldAdd();
+log.push("y:" + field.next().value);
+log.push("field:" + field.next(7).value);
+
+async function awaited(): Promise<void> {
+  let x = 1;
+  x += (x = 5, await Promise.resolve(7));
+  log.push("await:" + x);
+}
+await awaited();
+
+console.log(log.join(" "));
