@@ -3281,7 +3281,7 @@ func (l *lowerer) compoundAssignment(node *ast.Node) ir.Expr {
 					return nil
 				}
 			}
-			if y := l.valueExpression(expr.Right); y != nil && hasValueOf(y.Type()) { // `s += c` is `s + c.valueOf()`, as for `+` (D-089)
+			if y := l.valueExpression(expr.Right); y != nil && l.operandNeedsToPrimitive(expr.Right, y) { // `s += c` is `s + c.valueOf()`, as for `+` (D-089, C40)
 				value = l.checkedConversion(&ir.CallBuiltin{Builtin: ir.ValueAdd, Args: []ir.Expr{box(current), box(y)}}, ir.String, node)
 			} else if y != nil {
 				if y = l.toString(y, expr.Right); y != nil {
@@ -4014,7 +4014,7 @@ func (l *lowerer) concatenation(node *ast.Node) ir.Expr {
 	if x == nil || y == nil {
 		return nil
 	}
-	if hasValueOf(x.Type()) || hasValueOf(y.Type()) { // `c + ""` is `c.valueOf() + ""`, as ToPrimitive says (D-089)
+	if l.operandNeedsToPrimitive(expr.Left, x) || l.operandNeedsToPrimitive(expr.Right, y) { // `c + ""` is `c.valueOf() + ""`, as ToPrimitive says (D-089, C40)
 		return l.checkedConversion(&ir.CallBuiltin{Builtin: ir.ValueAdd, Args: []ir.Expr{box(x), box(y)}}, ir.String, node)
 	}
 	x, y = l.toString(x, expr.Left), l.toString(y, expr.Right)
@@ -4102,10 +4102,53 @@ func (l *lowerer) concatenatesAsString(t *checker.Type, node *ast.Node) bool {
 	return false
 }
 
-// hasValueOf reports whether t is a class with a valueOf method, which `+` calls.
-func hasValueOf(t ir.Type) bool {
-	class, ok := t.(*ir.Class)
-	return ok && class.Method("valueOf", ir.Plain) != nil
+// operandNeedsToPrimitive reports whether this side of a string-result `+` converts
+// with ToPrimitive's default hint. A missing element lowers as ir.Value even when
+// tsc says string; that string stays on ToString, which agrees and is what the
+// element tests pin. any, unknown, object and never are values that may hold an
+// object with valueOf, so they take the hint (C40).
+func (l *lowerer) operandNeedsToPrimitive(node *ast.Node, lowered ir.Expr) bool {
+	if lowered == nil {
+		return false
+	}
+	if lowered.Type() != ir.Value {
+		return needsToPrimitive(lowered.Type())
+	}
+	if t := l.irType(l.typeAt(node), node); t != nil {
+		return needsToPrimitive(t)
+	}
+	return true
+}
+
+// needsToPrimitive reports whether `+` must convert t with ToPrimitive's default
+// hint (valueOf, then toString) rather than ToString. A class method, a function
+// field named valueOf (its own or an inherited one: Field walks parents, Fields
+// does not), an object literal's valueOf, `any`, a union that may hold one of
+// those, or any interface: the instance is kept, so a class valueOf the interface
+// does not declare still runs (C40). A class with only toString stays on ToString,
+// which agrees.
+func needsToPrimitive(t ir.Type) bool {
+	switch t := t.(type) {
+	case *ir.Class:
+		if t.Method("valueOf", ir.Plain) != nil {
+			return true
+		}
+		if field := t.Field("valueOf"); field != nil && (field.Method || isFunction(field.Type)) {
+			return true
+		}
+		return false
+	case *ir.Interface:
+		return true
+	case *ir.Union:
+		for _, member := range t.Members {
+			if needsToPrimitive(member) {
+				return true
+			}
+		}
+		return false
+	default:
+		return t == ir.Value
+	}
 }
 
 // acceptsOperands reports whether the IR can apply op to operands of these types.

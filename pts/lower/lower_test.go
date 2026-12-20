@@ -1783,7 +1783,7 @@ func main() void {
   19: console.log(box(plain("s", (object1{w: "w"} as {w: string}))))
 }
 func assertNever(x: value) void {
-  2: throw box(new Error(("unexpected " ++ str(x)), given(true), left-out {cause?: value}, given(false)))
+  2: throw box(new Error(string(+(box("unexpected "), x)), given(true), left-out {cause?: value}, given(false)))
 }
 func num(n: number) number {
   5: return (n + 1)

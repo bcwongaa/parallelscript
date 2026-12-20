@@ -1,0 +1,197 @@
+// String-result `+` and `+=` use ToPrimitive's default hint (valueOf, then
+// toString), including when the object is held as `any`, a union, an interface
+// or an object literal (C40). A class with only toString, and a valueOf that
+// returns a non-primitive, still fall through to toString.
+class V {
+  constructor(public n: number) {}
+  valueOf(): number {
+    return this.n;
+  }
+  toString(): string {
+    return "T";
+  }
+}
+class Child extends V {
+  constructor() {
+    super(8);
+  }
+}
+class FieldParent {
+  constructor(public n: number) {}
+  valueOf: () => number = () => this.n;
+  toString(): string {
+    return "P";
+  }
+}
+class FieldChild extends FieldParent {
+  constructor() {
+    super(3);
+  }
+}
+class Grand extends FieldChild {}
+class StrVal {
+  valueOf(): string {
+    return "sv";
+  }
+  toString(): string {
+    return "T";
+  }
+}
+class NonPrim {
+  valueOf(): object {
+    return {};
+  }
+  toString(): string {
+    return "np";
+  }
+}
+class OnlyToString {
+  toString(): string {
+    return "S";
+  }
+}
+interface HasVal {
+  valueOf(): number;
+}
+interface NoVal {
+  toString(): string;
+}
+interface FnVal {
+  valueOf: () => number;
+}
+
+const av: any = new V(1);
+console.log("s+any", "s" + av);
+console.log("any+s", av + "s");
+const vu: V | null = new V(2);
+console.log("s+union", "u" + vu);
+const absent: V | null = null;
+console.log("s+null", "z" + absent);
+const hv: HasVal = new V(5);
+console.log("s+iface", "h" + hv);
+const nv: NoVal = new V(6);
+console.log("s+ifaceNo", "n" + nv);
+let s = "s";
+s += av;
+console.log("+=any", s);
+let t = "t";
+t += vu;
+console.log("+=union", t);
+let i = "i";
+i += hv;
+console.log("+=iface", i);
+let u: string | number = "u";
+u += av;
+console.log("+=unionAny", u);
+console.log("s+class", "k" + new V(7));
+console.log("s+child", "c" + new Child());
+console.log("s+fieldOwn", "c" + new FieldParent(3));
+console.log("s+fieldChild", "s" + new FieldChild());
+console.log("fieldChild+s", new FieldChild() + "s");
+let fc = "s";
+fc += new FieldChild();
+console.log("+=fieldChild", fc);
+console.log("s+grand", "g" + new Grand());
+const fcu: string | FieldChild = new FieldChild();
+console.log("s+fieldUnion", "u" + fcu, fcu + "s");
+console.log("s+toString", "p" + new OnlyToString());
+const onlyAny: any = new OnlyToString();
+console.log("s+toStringAny", "q" + onlyAny);
+const lit = {
+  valueOf(): number {
+    return 9;
+  },
+  toString(): string {
+    return "L";
+  },
+};
+console.log("s+lit", "L" + lit);
+const litAny: any = lit;
+console.log("s+litAny", "A" + litAny);
+const litThis = {
+  n: 9,
+  valueOf(): number {
+    return this.n;
+  },
+  toString(): string {
+    return "L";
+  },
+};
+console.log("s+litThis", "T" + litThis);
+const fn = { valueOf: () => 4, toString: () => "F" };
+console.log("s+fnfield", "f" + fn);
+const fv: FnVal = { valueOf: () => 3 };
+console.log("s+fniface", "g" + fv);
+const inherit: any = new Child();
+console.log("s+inherit", "d" + inherit);
+const sv: any = new StrVal();
+console.log("s+strVal", "v" + sv);
+const np: any = new NonPrim();
+console.log("s+nonprim", "o" + np);
+const bothL: any = new V(2);
+const bothR: any = new V(3);
+console.log("any+any", bothL + bothR, typeof (bothL + bothR));
+const us: string | V = new V(4);
+console.log("s+strUnion", "x" + us);
+console.log("strUnion+s", us + "y");
+const sn: string | number = 3;
+console.log("s+primUnion", "n" + sn);
+
+class Side {
+  constructor(public label: string) {}
+  valueOf(): number {
+    console.log("v:" + this.label);
+    return 1;
+  }
+  toString(): string {
+    console.log("t:" + this.label);
+    return "T";
+  }
+}
+function word(): string {
+  console.log("eval:s");
+  return "s";
+}
+function tag(label: string): any {
+  console.log("eval:" + label);
+  return new Side(label);
+}
+console.log("ord", word() + tag("L"));
+
+// expect:
+// s+any s1
+// any+s 1s
+// s+union u2
+// s+null znull
+// s+iface h5
+// s+ifaceNo n6
+// +=any s1
+// +=union t2
+// +=iface i5
+// +=unionAny u1
+// s+class k7
+// s+child c8
+// s+fieldOwn c3
+// s+fieldChild s3
+// fieldChild+s 3s
+// +=fieldChild s3
+// s+grand g3
+// s+fieldUnion u3 3s
+// s+toString pS
+// s+toStringAny qS
+// s+lit L9
+// s+litAny A9
+// s+litThis T9
+// s+fnfield f4
+// s+fniface g3
+// s+inherit d8
+// s+strVal vsv
+// s+nonprim onp
+// any+any 5 number
+// s+strUnion x4
+// strUnion+s 4y
+// s+primUnion n3
+// eval:s
+// eval:L
+// v:L
+// ord s1
