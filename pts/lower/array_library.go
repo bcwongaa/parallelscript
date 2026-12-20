@@ -16,6 +16,127 @@ import (
 // copyingMethods are the array methods that return a changed copy.
 var copyingMethods = map[string]bool{"toSorted": true, "toReversed": true, "toSpliced": true, "with": true}
 
+// tupleCopyingMethodCall lowers t.toSorted(…), t.toReversed(), t.toSpliced(…) and
+// t.with(…) for a tuple t. The receiver expression is evaluated first, then the
+// arguments, and only then are the elements copied: an argument may assign a slot
+// (`t.with(0, (t[1] = 9, 5))`, and the same for toSpliced and toSorted's comparator).
+// toSorted's comparator function runs after that copy, as it does for an array.
+func (l *lowerer) tupleCopyingMethodCall(call *ast.CallExpression, name string, tuple ir.Expr, callee *ast.Node) ir.Expr {
+	shape, ok := tuple.Type().(*ir.Class)
+	if !ok || !shape.Tuple {
+		return nil
+	}
+	held := l.newLocal("tuple", shape)
+	snapshot := l.tupleArray(&ir.LocalRef{Local: held}, l.typeAt(callee.Expression()), callee.Expression())
+	if snapshot == nil {
+		return nil
+	}
+	var inner ir.Expr
+	switch name {
+	case "toSorted":
+		if len(call.Arguments.Nodes) == 0 {
+			inner = l.copyingMethodCall(call, name, snapshot)
+		} else {
+			inner = l.tupleToSorted(snapshot, call.Arguments.Nodes[0])
+		}
+	case "toReversed":
+		inner = l.copyingMethodCall(call, name, snapshot)
+	case "toSpliced":
+		inner = published(l.tupleToSpliced(snapshot, call.Arguments.Nodes))
+	case "with":
+		inner = l.tupleWith(snapshot, call)
+	default:
+		return nil
+	}
+	if inner == nil {
+		return nil
+	}
+	return &ir.Bind{Local: held, Value: tuple, In: inner}
+}
+
+// tupleToSorted lowers t.toSorted(compare) once compare is known. compare is evaluated
+// before the snapshot, then the snapshot is sorted. An undefined compare is the default
+// order, as sortWithExpr does for an array.
+func (l *lowerer) tupleToSorted(snapshot ir.Expr, arg *ast.Node) ir.Expr {
+	array, ok := snapshot.Type().(*ir.Array)
+	if !ok {
+		return nil
+	}
+	compare := l.expression(arg)
+	if compare == nil {
+		return nil
+	}
+	local := l.newLocal("compare", compare.Type())
+	sorted := l.sortWithExpr(snapshot, &ir.LocalRef{Local: local}, arg, l.arraySortSteps(array, false))
+	if sorted == nil {
+		return nil
+	}
+	return published(&ir.Bind{Local: local, Value: compare, In: sorted})
+}
+
+// tupleWith lowers t.with(index, value). The arguments are bound before the snapshot,
+// which ArrayWith then copies.
+func (l *lowerer) tupleWith(snapshot ir.Expr, call *ast.CallExpression) ir.Expr {
+	array, ok := snapshot.Type().(*ir.Array)
+	if !ok {
+		return nil
+	}
+	operands := l.arrayOperands(call.Arguments.Nodes, []arrayParam{{ir.Number, nil}, elementParam}, array)
+	if operands == nil {
+		return nil
+	}
+	refs := make([]ir.Expr, len(operands))
+	binds := make([]*ir.Bind, len(operands))
+	for i, operand := range operands {
+		if operand == nil {
+			return nil
+		}
+		local := l.newLocal("operand", operand.Type())
+		refs[i] = &ir.LocalRef{Local: local}
+		binds[i] = &ir.Bind{Local: local, Value: operand}
+	}
+	var inner ir.Expr = &ir.ArrayCall{Op: ir.ArrayWith, Args: append([]ir.Expr{snapshot}, refs...)}
+	for i := len(binds) - 1; i >= 0; i-- {
+		binds[i].In = inner
+		inner = binds[i]
+	}
+	return inner
+}
+
+// tupleToSpliced lowers t.toSpliced(…). Non-constant operands are bound, then the tuple
+// is snapshotted, then splice runs on that fresh array (it is already the copy).
+func (l *lowerer) tupleToSpliced(snapshot ir.Expr, args []*ast.Node) ir.Expr {
+	array, ok := snapshot.Type().(*ir.Array)
+	if !ok {
+		return nil
+	}
+	copy := l.newLocal("copy", array)
+	splice, ok := l.splice(&ir.LocalRef{Local: copy}, args).(*ir.ArrayCall)
+	if !ok || splice == nil {
+		return nil
+	}
+	var held []*ir.Bind
+	for i, operand := range splice.Args[1:] {
+		switch operand.(type) {
+		case *ir.NumberConst, *ir.IntConst, *ir.StringConst, *ir.BoolConst, *ir.NullConst, *ir.UndefinedConst:
+			continue
+		}
+		local := l.newLocal("operand", operand.Type())
+		held = append(held, &ir.Bind{Local: local, Value: operand})
+		splice.Args[i+1] = &ir.LocalRef{Local: local}
+	}
+	result := ir.Expr(&ir.Bind{
+		Local: copy,
+		Value: snapshot,
+		In:    &ir.Sequence{X: splice, Y: &ir.LocalRef{Local: copy}},
+	})
+	for i := len(held) - 1; i >= 0; i-- {
+		held[i].In = result
+		result = held[i]
+	}
+	return result
+}
+
 // copyingMethodCall lowers a.toSorted(compare?), a.toReversed(), a.toSpliced(…) and
 // a.with(i, v): the method that changes an array in place, on a copy.
 func (l *lowerer) copyingMethodCall(call *ast.CallExpression, name string, array ir.Expr) ir.Expr {

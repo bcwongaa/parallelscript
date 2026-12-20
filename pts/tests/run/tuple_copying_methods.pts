@@ -1,7 +1,9 @@
 // with and toSpliced on a tuple are the array copying methods (D-244): the tuple is
 // copied into an array, the method runs on the copy, and the tuple is unchanged.
 // An optional element left out is absent. An index Node rejects is a RangeError.
-// The arguments are evaluated before the copy is changed, in source order.
+// The arguments are evaluated before the copy reads the tuple, in source order.
+// An argument that assigns an element is visible to with, toSpliced and toSorted.
+// The receiver expression runs before those arguments. A comparator runs after the copy.
 class JoinHint {
   valueOf(): number { return 7; }
   toString(): string { return "S"; }
@@ -39,6 +41,73 @@ console.log("with", pair.with(id("i", 0), id("v", "Z")).join("|"), log, pair.joi
 log = "";
 console.log("splice", pair.toSpliced(id("s", 1), id("d", 1), id("x", "Q")).join("|"), log, pair.join(","));
 
+{
+  let t: [number, number] = [1, 2];
+  const r = t.with(0, (t[1] = 9, 5));
+  console.log("mutwith", r.join("|"), t.join(","));
+}
+{
+  let t: [number, number] = [1, 2];
+  const r = t.toSpliced(0, 0, (t[1] = 9, 7));
+  console.log("mutsplice", r.join("|"), t.join(","));
+}
+{
+  let t: [number, number?] = [1];
+  const r = t.toSpliced(0, 0, (t[1] = 2, 9));
+  console.log("optlen", r.join("|"), t.length, t[0], t[1]);
+}
+{
+  let t: [number, number?] = [1];
+  try {
+    const r = t.with(1, (t[1] = 2, 9));
+    console.log("withlen", r.join("|"), t.length, t[0], t[1]);
+  } catch (e) {
+    console.log("withlen", "bad", (e as Error).name, (e as Error).message);
+  }
+}
+{
+  let t: [number, number] = [10, 2];
+  const r = t.toSorted((t[0] = 1, (x: number, y: number) => x - y));
+  console.log("sort", r.join("|"), t.join(","));
+}
+{
+  let t: [{ n: number }, number] = [{ n: 1 }, 2];
+  const old = t[0];
+  const r = t.with(1, (t[0] = { n: 9 }, 5));
+  console.log("repl", JSON.stringify(r), JSON.stringify(t), old.n, t[0] === old);
+}
+{
+  let t: [number, number] = [1, 2];
+  console.log("idx", t.with((t[1] = 9, 0), 5).join("|"), t.join(","));
+}
+{
+  let t: [number, number] = [1, 2];
+  function take(): [number, number] {
+    t[1] = 4;
+    return t;
+  }
+  console.log("recv", take().with(0, (t[1] = 9, 5)).join("|"), t.join(","));
+}
+{
+  let t: [number, number] = [1, 3];
+  let n = 0;
+  const r = t.toSorted((a: number, b: number) => {
+    t[0] = 9;
+    n++;
+    return a - b;
+  });
+  console.log("during", r.join("|"), t.join(","), n);
+}
+{
+  let a: number[] = [1, 2];
+  console.log("arr", a.with(0, (a[1] = 9, 5)).join("|"), a.join(","));
+  console.log("arrsplice", a.toSpliced(0, 0, (a[1] = 8, 7)).join("|"), a.join(","));
+}
+{
+  const t: [number, number, number] = [1, 10, 2];
+  console.log("undef", t.toSorted(undefined).join(","));
+}
+
 // expect:
 // hint S,a S|a S|z S,a
 // opt 1 b z|a a
@@ -47,3 +116,15 @@ console.log("splice", pair.toSpliced(id("s", 1), id("d", 1), id("x", "Q")).join(
 // bad RangeError Invalid index : 3
 // with Z|1 iv a,1
 // splice a|Q sdx a,1
+// mutwith 5|9 1,9
+// mutsplice 7|1|9 1,9
+// optlen 9|1|2 2 1 2
+// withlen 1|9 2 1 2
+// sort 1|2 1,2
+// repl [{"n":9},5] [{"n":9},2] 1 false
+// idx 5|9 1,9
+// recv 5|9 1,9
+// during 1|3 9,3 1
+// arr 5|9 1,9
+// arrsplice 7|1|8 1,8
+// undef 1,10,2

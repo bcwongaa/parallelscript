@@ -100,7 +100,9 @@ func shrinkBuiltin(t *testing.T, node string, lines []exprLine, got, want runRes
 // arrayBuiltinLines emits count statements. The first ones always cover a union
 // array, a tuple (an optional element, with, toSpliced, flat and a number tuple's
 // default sort), a string[] | number[], a nested union, a class whose toString and
-// valueOf disagree, and the copying methods. A literal hole is not among them.
+// valueOf disagree, and the copying methods. Two lines assign a tuple element inside
+// an argument of with, toSpliced or toSorted, which must see the new element. A
+// literal hole is not among them.
 func arrayBuiltinLines(rng *rand.Rand, count int) []exprLine {
 	lines := []exprLine{
 		{`{ const a: (string | number)[] = ["a", 1, "bb", 2, "a"]; console.log(a.length, a.at(-1), a.at(9), a.slice(1, 3).join("|"), a.concat([0, "z"]).join("|")); }`, nil},
@@ -123,6 +125,8 @@ func arrayBuiltinLines(rng *rand.Rand, count int) []exprLine {
 		{`{ const a: (string | number)[] = ["b", 1, "a", 10]; console.log(a.findLast(x => typeof x === "string"), a.findLastIndex(x => typeof x === "number"), a.reduceRight((s: string, x) => s + String(x), "")); }`, nil},
 		{`{ const t: [string, number?] = ["a"]; console.log(t.length, t.with(0, "b").join(","), t.toSpliced(0, 0, "z").join("|"), t.toSorted().join(","), t.join(",")); }`, nil},
 		{`{ const t: [number, number, number] = [1, 10, 2]; console.log(t.toSorted().join(","), t.with(-1, 9).join("|"), t.toSpliced(1, 0, 7).join("|"), t.toSpliced(-1, 1, 4).join("|"), t.join(",")); }`, nil},
+		{`{ let t: [number, number] = [1, 2]; console.log(t.with(0, (t[1] = 9, 5)).join("|"), t.join(",")); }`, nil},
+		{`{ let t: [number, number] = [10, 2]; console.log(t.toSpliced(0, 0, (t[1] = 9, 7)).join("|"), t.toSorted((t[0] = 1, (x: number, y: number) => x - y)).join("|"), t.join(",")); }`, nil},
 		{`{ const a: (string | number)[] = ["a", 1, "b"]; console.log(a.toSpliced(1, 1, "W").join("|"), a.toSpliced(0, 0, 0).join("|"), a.join(",")); }`, nil},
 		{`{ const a: (string | number)[] = ["a", 1, "a", 1]; console.log(a.indexOf("a", 1), a.lastIndexOf(1, 2), a.includes("a", 2)); }`, nil},
 		{`{ const t: [number, number] = [3, 4]; console.log(t.reduce((n, x) => n + x), t.map(x => typeof x).join(",")); }`, nil},

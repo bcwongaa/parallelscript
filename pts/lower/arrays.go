@@ -354,7 +354,26 @@ func (l *lowerer) arrayMethodCall(call *ast.CallExpression, checked bool) ir.Exp
 			return nil
 		}
 	}
-	array := l.arrayObject(callee)
+	// A tuple's copying methods read its elements after the arguments. arrayObject
+	// would copy them while lowering the receiver, so an argument that assigns a
+	// slot would be invisible (t.with(0, (t[1] = 9, 5))). A rest tuple is already
+	// an array; that value is the receiver, lowered once.
+	var array ir.Expr
+	switch {
+	case l.isUnloweredOptionalChain(callee):
+		array = l.arrayObject(callee)
+	case copyingMethods[name] && checker.IsTupleType(l.typeAt(callee.Expression())):
+		tuple := l.expression(callee.Expression())
+		if tuple == nil {
+			return nil
+		}
+		if isTuple(tuple.Type()) {
+			return l.tupleCopyingMethodCall(call, name, tuple, callee)
+		}
+		array = tuple
+	default:
+		array = l.arrayObject(callee)
+	}
 	if array == nil {
 		return nil
 	}
@@ -452,6 +471,12 @@ func (l *lowerer) sortWith(receiver ir.Expr, arg *ast.Node, steps sortSteps) ir.
 	if compare == nil {
 		return nil
 	}
+	return l.sortWithExpr(receiver, compare, arg, steps)
+}
+
+// sortWithExpr is sortWith once compare has been lowered. The caller decides when that
+// value is evaluated relative to receiver.
+func (l *lowerer) sortWithExpr(receiver, compare ir.Expr, arg *ast.Node, steps sortSteps) ir.Expr {
 	if _, ok := compare.(*ir.UndefinedConst); ok {
 		return steps.byDefault(withCopy(receiver, steps))
 	}
