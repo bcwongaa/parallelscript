@@ -19,18 +19,28 @@ import time
 
 from driver import REPO, session_env
 
-CHAIN = [  # (model id, via CLIProxyAPI) in priority order
-    # Owner 2026-12-08: Claude runs through CLIProxyAPI's Claude accounts (the CLI's own login is gone).
+DEFAULT_CHAIN = [  # (model id, via CLIProxyAPI) in priority order
     ("claude-opus-5-5", True),
     ("gpt-6.2-sol", True),
     ("grok-4.7", True),
 ]
-# Owner override: PTS_HARDENING_MODELS="grok-4.7" (comma list) restricts the run to those models,
-# in CHAIN order. Owner directive 2026-11-30: "Continue the work on grok 4.7. use subagent."
-_ONLY = [m.strip() for m in os.environ.get("PTS_HARDENING_MODELS", "").split(",") if m.strip()]
-if _ONLY:
-    CHAIN = [c for c in CHAIN if c[0] in _ONLY]
-    assert CHAIN, f"PTS_HARDENING_MODELS={_ONLY} matches no known model"
+
+
+def model_chain(override: str) -> list[tuple[str, bool]]:
+    requested = [m.strip() for m in override.split(",") if m.strip()]
+    if not requested:
+        return DEFAULT_CHAIN.copy()
+    known = dict(DEFAULT_CHAIN)
+    for model in requested:
+        account, separator, base = model.rpartition("/")
+        if base not in known or (separator and not (
+                base == "grok-4.7" and re.fullmatch(r"grok-[a-z0-9-]+", account))):
+            raise ValueError(f"Unknown hardening model: {model}")
+    return [(model, proxy) for base, proxy in DEFAULT_CHAIN for model in dict.fromkeys(requested)
+            if model.rsplit("/", 1)[-1] == base]
+
+
+CHAIN = model_chain(os.environ.get("PTS_HARDENING_MODELS", ""))
 MODEL = CHAIN[0][0]
 VIA_PROXY = CHAIN[0][1]
 MAX_TURNS = 500
@@ -47,6 +57,8 @@ CLAUDE_AUTH_DIR = Path.home() / ".cli-proxy-api"
 USAGE_POLL = 300            # seconds between Claude account usage checks during a session
 # gpt-6.2-sol / grok-4.7 give no utilization signal, so cap their sessions per day.
 FALLBACK_SESSIONS_PER_DAY = int(os.environ.get("PTS_PROXY_SESSIONS_PER_DAY", "3"))
+RUN_UNTIL = float(os.environ.get("PTS_HARDENING_UNTIL", "0")) or None
+TASK_SCOPE = tuple(os.environ.get("PTS_HARDENING_TASKS", "").split())
 LIMIT_RE = re.compile(r"usage limit|rate.?limit|limit reached|hit your limit|quota|429|overloaded|"
                       r"insufficient|exhausted|credit balance|too many requests", re.I)
 ROOT = Path.home() / ".local/state/pts-hardening"
@@ -82,25 +94,33 @@ SPLIT AND TIME-BOX RULES (owner, 2026-10-22; these override "no scope dropped" w
 Before ending, checkpoint and end with SESSION_RESULT: done=<ids> next=<id> green=<yes|no>.
 If the model's usage limit is hit, checkpoint and exit; the driver switches models.
 No asking the owner for routine decisions: act within the supplied plan and locked constraints.
-If a task is refused by the model provider, record it as blocked with the exact error, do not
-rephrase it to get around the refusal, and move to the next independent task.
+If a task is refused by the model provider, record it as blocked with the exact error and move to
+an independent permitted task. Do not retry provider-refused work, rephrase it, or delegate or
+switch providers to complete it. Do not develop exploits, reproduce security vulnerabilities,
+conduct offensive testing or cryptanalysis, or ask another agent to do so. Ordinary language
+correctness, defensive fixes without exploit development, and functional tests are allowed.
 SUBAGENTS: the Agent tool's model field accepts only aliases; omit it or use "opus", which the
 driver maps to {model}. Never pass "fable" or any other alias (that selects a different model).
-OWNER DIRECTIVE 2026-12-08: the work and the code reviews run on claude-opus-5-5 (the owner's Claude
-accounts) while they are within budget; grok-4.7 takes over when Claude is paused for budget.
-OWNER DIRECTIVE 2026-11-30 (grok-only run): the owner moved all remaining work to grok-4.7. As with
-H01b when the owner switched models, gates refused by the gpt-6.1-sol provider (H09b5b review, H13b
-reproduction, H14b1 review, H14b2 review, H36 whole-port review) are ordinary tasks for grok-4.7:
-run each fresh with its original scope and unchanged wording, in plan order, on whichever of
-claude-opus-5-5 / grok-4.7 you are running as (Claude preferred). If that model also refuses, record
-it and leave it blocked. First check git status: uncommitted H14 TLS-fixture work
-from session 92 (its reviewer had not returned) must be reviewed and committed or archived before new work.
+First check git status. Review and verify interrupted changes; commit green work or preserve it
+with a checkpoint note. Do not silently discard it.
 """
+
+
+def work_prompt(model: str, scope: tuple[str, ...] = TASK_SCOPE) -> str:
+    prompt = PROMPT.format(model=model)
+    if not scope:
+        return prompt
+    return (f"This session is limited to {', '.join(scope)} in that order. This scope takes precedence "
+            "over the plan order and historical repository instructions. Do not work on other tasks, "
+            "including unrelated CI failures. Stop after the scoped tasks or at a checkpoint if blocked.\n\n"
+            + prompt)
+
+
 AGENT_PROMPTS = {
-    "reproducer": ("Reproduce a current ParallelScript defect and design a failing regression",
-                   "Follow the parent's hardening task scope and plan. Reproduce before implementation; report commands, exit codes and exact evidence. Never tick tasks or commit the parent's dirty work. Writing requires an isolated worktree explicitly assigned by parent. Do not inspect secrets."),
+    "reproducer": ("Design a regression for an ordinary language or toolchain correctness defect",
+                   "Follow the parent's permitted task scope. Use ordinary functional tests, not exploit or vulnerability reproduction. Do not revisit refused work. Report commands, exit codes and exact evidence. Never tick tasks or commit the parent's dirty work. Writing requires an isolated worktree explicitly assigned by parent. Do not inspect secrets."),
     "reviewer": ("Independent read-only review of the current hardening slice",
-                 "Review only the supplied slice for correctness, race/GC safety, JS semantics, regressions and test quality. Read-only; never edit/commit/tick tasks. Return findings with file/line and runnable repro; distinguish verified evidence from suspicions. No secret access."),
+                 "Review only the supplied permitted slice for compiler correctness, JS semantics, regressions and test quality. Report defensive findings without exploit development or vulnerability reproduction. Do not revisit refused work. Read-only; never edit, commit or tick tasks. Return findings with file and line, distinguishing verified evidence from suspicions. No secret access."),
 }
 
 
@@ -129,7 +149,7 @@ def env(model: str = MODEL) -> dict:
 
 
 def cmd(model: str = MODEL) -> list[str]:
-    return ["claude", "-p", PROMPT.format(model=model), "--model", model, "--effort", "xhigh",
+    return ["claude", "-p", work_prompt(model), "--model", model, "--effort", "xhigh",
             "--dangerously-skip-permissions", "--settings", str(REPO / "tools/agent/claude-settings.json"),
             "--agents", json.dumps(agents(model)), "--max-turns", str(MAX_TURNS),
             "--output-format", "stream-json", "--verbose"]
@@ -152,8 +172,9 @@ def unapproved_model(event: dict, expected: str = MODEL) -> str | None:
     # It is not an inference provider or an alternative selected model.
     if not isinstance(model, str) or model in (expected, "<synthetic>"):
         return None
-    # The proxy may report a provider build/variant of the requested model (grok-4.7 -> grok-4.7-build).
-    if model.startswith(expected + "-"):
+    # The proxy may return the upstream ID without its account prefix or with a build suffix.
+    upstream = expected.rsplit("/", 1)[-1]
+    if model == upstream or model.startswith((upstream + "-", expected + "-")):
         return None
     return model
 
@@ -277,7 +298,25 @@ def has_open_tasks(plan: str) -> bool:
     return bool(re.search(r"^\s*- \[ \]", plan, re.M))
 
 
+def seconds_left(deadline: float | None, now: float | None = None) -> float:
+    if deadline is None:
+        return float("inf")
+    return max(0, deadline - (time.time() if now is None else now))
+
+
+def scoped_tasks_open(plan: str, scope: tuple[str, ...]) -> bool:
+    open_tasks = re.findall(r"(?m)^\s*- \[ \] \*\*(H\d+[a-z0-9]*)\b", plan)
+    return any(task == root or (task.startswith(root) and task[len(root)].isalpha())
+               for task in open_tasks for root in scope)
+
+
+def pause_for(seconds: float) -> None:
+    time.sleep(min(seconds, seconds_left(RUN_UNTIL)))
+
+
 def complete() -> bool:
+    if TASK_SCOPE:
+        return not scoped_tasks_open(PLAN.read_text(), TASK_SCOPE)
     return DONE.is_file() and not has_open_tasks(PLAN.read_text())
 
 
@@ -386,7 +425,10 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
                     refusal = {"session": n, "event": d}
                     with (ROOT / "content-refusals.jsonl").open("a") as rf:
                         rf.write(json.dumps(refusal) + "\n")
-                    log("Upstream content refusal recorded; not a model switch. Block the refused subtask, no evasion.")
+                    (ROOT / "PAUSE").touch()
+                    log("Upstream content refusal recorded. Pausing to preserve the checkpoint; do not retry the refused scope.")
+                    stop_group(p)
+                    break
         p.wait()
     finally:
         timer.cancel()
@@ -416,12 +458,15 @@ def probe(model: str) -> tuple[bool, str]:
         p = subprocess.run(["claude", "-p", "Reply exactly ok", "--model", model,
                             "--effort", "low", "--max-turns", "1", "--output-format", "stream-json",
                             "--verbose"],
-                           cwd=REPO, env=env(model), capture_output=True, text=True, timeout=180)
+                           cwd=REPO, env=env(model), capture_output=True, text=True,
+                           timeout=min(180, seconds_left(RUN_UNTIL)))
         result = None
         for line in p.stdout.splitlines():
             d = parse_event(line)
             if not d:
                 continue
+            if unapproved_model(d, model):
+                return False, "probe reported an unapproved model"
             if d.get("type") == "result":
                 result = d
             w = windows(d)
@@ -447,7 +492,8 @@ def pick_model(cooldown: dict, notes: list | None = None) -> str | None:
     for model, _ in CHAIN:
         if cooldown.get(model, 0) > time.time():
             continue
-        if not is_claude(model) and fallback_sessions_today(model) >= FALLBACK_SESSIONS_PER_DAY:
+        if (not is_claude(model) and FALLBACK_SESSIONS_PER_DAY > 0
+                and fallback_sessions_today(model) >= FALLBACK_SESSIONS_PER_DAY):
             if notes is not None:
                 notes.append(f"{model}: {FALLBACK_SESSIONS_PER_DAY} sessions today already")
             continue
@@ -482,21 +528,25 @@ def main() -> None:
         cooldown: dict[str, float] = {}
         current = None
         none_notified = False
+        proxy_budget = (f"{FALLBACK_SESSIONS_PER_DAY} sessions/day" if FALLBACK_SESSIONS_PER_DAY > 0
+                        else "no local session cap")
         notify("Hardening driver started: " + " -> ".join(m for m, _ in CHAIN) + ", "
-               f"xhigh, {MAX_TURNS} turns/session; budget: Claude up to {OPUS_WEEKLY_CAP:.0%} weekly paced by day (1/7 per day) and "
-               f"{OPUS_FIVE_HOUR_START:.0%} of the 5-hour window, others {FALLBACK_SESSIONS_PER_DAY} sessions/day")
-        while not complete():
+               f"xhigh, {MAX_TURNS} turns/session; proxy budget: {proxy_budget}")
+        while seconds_left(RUN_UNTIL) and not complete():
             if (ROOT / "PAUSE").exists():
-                time.sleep(60)
+                pause_for(60)
                 continue
             notes: list = []
             model = pick_model(cooldown, notes)
+            remaining = seconds_left(RUN_UNTIL)
+            if not remaining:
+                break
             if not model:
                 if not none_notified:
                     notify("Paused for budget/limits: " + "; ".join(notes or ["all models limited"]) +
-                           ". Checkpoint kept; rechecking every 30 minutes.")
+                           ". Checkpoint kept; rechecking in up to 30 minutes.")
                     none_notified = True
-                time.sleep(1800)
+                pause_for(1800)
                 continue
             none_notified = False
             if model != current:
@@ -505,7 +555,9 @@ def main() -> None:
                 current = model
             n += 1
             state.write_text(json.dumps({"sessions": n, "model": model}))
-            r = run_once(n, model)
+            r = run_once(n, model, timeout=min(SESSION_TIMEOUT, remaining))
+            if not seconds_left(RUN_UNTIL):
+                break
             if r["model_mismatch"]:
                 (ROOT / "PAUSE").touch()
                 notify("Paused: a model outside the approved chain was reported. No further inference started.")
@@ -525,13 +577,18 @@ def main() -> None:
             idle = 0 if r["progressed"] else idle + 1
             if idle >= 3:
                 notify("Three sessions without commits; checkpoint retained, retrying in one hour.")
-                time.sleep(3600)
+                pause_for(3600)
                 idle = 0
             elif r["rc"] and not r["progressed"] and (r["result"] or {}).get("subtype") != "error_max_turns":
-                time.sleep(900)
+                pause_for(900)
             else:
-                time.sleep(20)
-        notify("All hardening tasks checked and HARDENING_DONE present; driver exiting.")
+                pause_for(20)
+        if not seconds_left(RUN_UNTIL):
+            notify("Authorized run window ended. Checkpoint kept; driver exiting.")
+        elif TASK_SCOPE:
+            notify("Scoped work complete (" + ", ".join(TASK_SCOPE) + "); driver exiting.")
+        else:
+            notify("All hardening tasks checked and HARDENING_DONE present; driver exiting.")
 
 
 if __name__ == "__main__":

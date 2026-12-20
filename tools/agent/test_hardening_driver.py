@@ -97,6 +97,37 @@ class OverrideTests(unittest.TestCase):
         self.assertEqual(out, "grok-4.7 ['grok-4.7'] True")
         self.assertIn("never pass \"fable\"", driver.PROMPT.lower())
 
+    def test_grok_account_override_pins_the_work_and_review(self):
+        chain = driver.model_chain("grok-bryan/grok-4.7")
+        self.assertEqual(chain, [("grok-bryan/grok-4.7", True)])
+        model = chain[0][0]
+        self.assertTrue(all(a["model"] == model for a in driver.agents(model).values()))
+        event = lambda model: {"message": {"model": model}}
+        self.assertIsNone(driver.unapproved_model(event("grok-4.7-build"), model))
+        self.assertIsNone(driver.unapproved_model(event(model), model))
+        self.assertEqual(driver.unapproved_model(event("another/grok-4.7"), model), "another/grok-4.7")
+        self.assertEqual(driver.unapproved_model(event("claude-opus-5-5"), model), "claude-opus-5-5")
+        with self.assertRaises(ValueError):
+            driver.model_chain("grok-bryan/gpt-6.2-sol")
+
+    def test_zero_session_cap_means_uncapped(self):
+        from unittest.mock import patch
+        with patch.object(driver, "CHAIN", [("grok-bryan/grok-4.7", True)]), \
+                patch.object(driver, "FALLBACK_SESSIONS_PER_DAY", 0), \
+                patch.object(driver, "fallback_sessions_today", return_value=3), \
+                patch.object(driver, "probe", return_value=(True, "ok")):
+            self.assertEqual(driver.pick_model({}), "grok-bryan/grok-4.7")
+
+    def test_bounded_run_ends_at_deadline_or_when_scope_is_done(self):
+        self.assertEqual(driver.seconds_left(101, now=100), 1)
+        self.assertEqual(driver.seconds_left(99, now=100), 0)
+        self.assertFalse(driver.scoped_tasks_open("- [x] **H18.**\n- [ ] **H20.**", ("H18",)))
+        self.assertTrue(driver.scoped_tasks_open("- [ ] **H18 Corpus.**", ("H18",)))
+        prompt = driver.work_prompt("grok-bryan/grok-4.7", ("H18", "H19"))
+        self.assertIn("H18, H19", prompt)
+        self.assertIn("Do not retry provider-refused work", prompt)
+        self.assertNotIn("run each fresh", prompt)
+
 
 class BudgetTests(unittest.TestCase):
     def test_owner_caps_2026_12_08(self):
