@@ -195,7 +195,8 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 
 // hoistShortCircuit lowers `a && b`, `a || b` or `a ?? b` whose right operand holds
 // yields to a, kept in a local, and an if statement whose branches give the expression's
-// value: b, evaluated where JS does, or a.
+// value: b, evaluated where JS does, or a. A left that is null or undefined makes
+// `??` and `||` take b (hoistNullishRight), as they do without a yield.
 func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	expr := node.AsBinaryExpression()
 	stmts, ok := l.hoistYields(expr.Left)
@@ -211,6 +212,10 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 		return nil, false
 	}
 	left := l.kept[expr.Left]
+	// Null and undefined are falsy, so `||` takes the right side too. `&&` keeps the left.
+	if isNullish(left.Type()) && expr.OperatorToken.Kind != ast.KindAmpersandAmpersandToken {
+		return l.hoistNullishRight(node, stmts, keptLeft, t)
+	}
 	var test ir.Expr
 	switch expr.OperatorToken.Kind {
 	case ast.KindAmpersandAmpersandToken:
@@ -240,6 +245,24 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	otherwise := &ir.Block{At: at, Stmts: []ir.Stmt{&ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: result}}}}
 	l.keepAs(node, chosen)
 	return append(append(stmts, keptLeft...), &ir.LocalDecl{At: at, Local: chosen}, &ir.If{At: at, Cond: test, Then: then, Else: otherwise}), true
+}
+
+// hoistNullishRight lowers `a ?? b` or `a || b` whose a is null or undefined, as tsc
+// narrowed it (`const missing: string | null = null`). b is the value; a is only
+// evaluated. Converting a to the result type is the PTS1001 the other arm reported
+// (`converting null to string`), and that arm treated a as never nullish, so b would
+// not have run.
+func (l *lowerer) hoistNullishRight(node *ast.Node, stmts []ir.Stmt, keptLeft []ir.Stmt, t ir.Type) ([]ir.Stmt, bool) {
+	chosen := l.newLocal("chosen", t)
+	branch, ok := l.hoistedBranch(node.AsBinaryExpression().Right, chosen)
+	if !ok {
+		return nil, false
+	}
+	at := l.pos(node)
+	l.keepAs(node, chosen)
+	out := append(stmts, keptLeft...)
+	out = append(out, &ir.LocalDecl{At: at, Local: chosen})
+	return append(out, branch.Stmts...), true
 }
 
 // hoistLogicalAssignment lowers `x ??= v`, `x ||= v` or `x &&= v` whose right side holds

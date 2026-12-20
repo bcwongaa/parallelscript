@@ -1,0 +1,100 @@
+// `??` and `||` whose left is null or undefined, including where tsc narrowed a
+// `string | null` const to null, take the right side. A yield or await there
+// suspends, and the left is still evaluated. `&&` keeps that left and does not
+// suspend. A left that isn't nullish does not evaluate the right of `??` or `||` (H19c).
+const trace: string[] = [];
+const note = (s: string): null => {
+  trace.push(s);
+  return null;
+};
+
+function drive(label: string, steps: Generator<number, string, number>): void {
+  const yielded: string[] = [];
+  let step = steps.next();
+  while (!step.done) {
+    yielded.push(String(step.value));
+    step = steps.next(7);
+  }
+  console.log(label + ": " + yielded.join(",") + " => " + step.value);
+}
+
+function* narrowedNull(): Generator<number, string, number> {
+  const missing: string | null = null;
+  const r = missing ?? "p" + (yield 4);
+  return r;
+}
+drive("narrowed null", narrowedNull());
+
+function* narrowedString(): Generator<number, string, number> {
+  const present: string | null = "kept";
+  const r = present ?? "p" + (yield 4);
+  return r;
+}
+drive("narrowed string", narrowedString());
+
+function* narrowedUndefined(): Generator<number, string, number> {
+  const gone: number | undefined = undefined;
+  const r = String(gone ?? (yield 4));
+  return r;
+}
+drive("narrowed undefined", narrowedUndefined());
+
+function* leftThenNull(): Generator<number, string, number> {
+  const missing: string | null = note("init");
+  const r = (note("left"), missing) ?? "p" + (yield 4);
+  return trace.join(",") + ":" + r;
+}
+drive("left then null", leftThenNull());
+
+function* unionNull(flag: boolean): Generator<number, string, number> {
+  const pick: string | null = flag ? null : "kept";
+  note("before");
+  const r = pick ?? "p" + (yield 4);
+  return trace.join(",") + ":" + r;
+}
+trace.length = 0;
+drive("union null", unionNull(true));
+trace.length = 0;
+drive("union string", unionNull(false));
+
+function* orNull(): Generator<number, string, number> {
+  const missing: string | null = null;
+  const r = missing || "p" + (yield 4);
+  return r;
+}
+drive("or null", orNull());
+
+function* orString(): Generator<number, string, number> {
+  const present: string | null = "kept";
+  const r = present || "p" + (yield 4);
+  return r;
+}
+drive("or string", orString());
+
+function* andNull(): Generator<number, string, number> {
+  const missing: string | null = null;
+  const r = missing && (yield 4);
+  return String(r);
+}
+drive("and null", andNull());
+
+function* andString(): Generator<number, string, number> {
+  const present: string | null = "kept";
+  const r = present && (yield 4);
+  return String(r);
+}
+drive("and string", andString());
+
+async function awaited(): Promise<void> {
+  trace.length = 0;
+  const missing: string | null = null;
+  const a = missing ?? "p" + (await 4);
+  const present: string | null = "kept";
+  const b = present ?? "p" + (await 4);
+  const gone: number | undefined = undefined;
+  const c = gone ?? (await 4);
+  const pick: string | null = null;
+  const d = (note("await-left"), pick) ?? "p" + (await 4);
+  console.log("await", a, b, c, d, trace.join(","));
+}
+await awaited();
