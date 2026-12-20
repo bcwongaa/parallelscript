@@ -1,4 +1,5 @@
 // skip: unsupported: PTS1001: an object literal's `headers: {}` (a fixed shape) used as a Record<string, string> (SPEC §3.4: using an object of another type as one; its copy `{ ...o }` is one)
+// error: PTS1001: using a `{body: string; headers: {}; status: number}` as a `{body: string; headers: Record<string, string>; status: number}`
 // super calls through a multi-level hierarchy: HTTP-like middleware handlers with layered behaviour.
 
 interface Req {

@@ -1,4 +1,5 @@
 // skip: unsupported: PTS1001: values of type Math (`Math[fn](a)` with a key of literal types)
+// error: PTS1001: values of type Math are not supported yet
 // An expression tree with a generic fold (catamorphism) reused for evaluation, printing and simplification.
 
 type Expr =

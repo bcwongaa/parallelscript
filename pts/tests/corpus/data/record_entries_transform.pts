@@ -1,4 +1,5 @@
 // skip: unsupported: PTS1001: spreading a Record<string, number> into an object
+// error: PTS1001: spreading a Record<string, number> into an object is not supported yet
 type Currency = "USD" | "EUR" | "GBP" | "JPY";
 
 const priceList: Record<string, number> = {

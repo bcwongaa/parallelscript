@@ -1,4 +1,5 @@
 // skip: unsupported: PTS1001: `err.constructor`
+// error: PTS1001: `err.constructor` is not supported yet
 // A thermostat whose setters validate input and throw; getters derive
 // values. Shows that a failed setter leaves the old state intact.
 

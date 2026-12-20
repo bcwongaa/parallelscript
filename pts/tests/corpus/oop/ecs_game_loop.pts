@@ -1,4 +1,5 @@
 // skip: unsupported: PTS1001: values of type ComponentClass<Position>
+// error: PTS1001: values of type ComponentClass<Position> are not supported yet
 // Tiny entity-component-system game loop: movement, collisions, health and a scoring system.
 
 class Position {

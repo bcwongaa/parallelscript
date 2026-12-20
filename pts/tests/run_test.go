@@ -9,18 +9,17 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/scanner"
 	"github.com/microsoft/typescript-go/pts/diagnostic"
 	"github.com/microsoft/typescript-go/pts/driver"
 	"github.com/microsoft/typescript-go/pts/toolchain"
@@ -106,72 +105,29 @@ func runTestFiles(t *testing.T) []string {
 	return append(testFiles(t, "run"), testFiles(t, docExamples)...)
 }
 
-// TestCorpusMatchesNode is the differential test over the corpus of realistic
-// programs, corpus/<theme>/*.pts (M3.7), which expect only what Node prints.
-func TestCorpusMatchesNode(t *testing.T) {
-	t.Parallel()
-	node := findNode(t)
-	for _, path := range testFiles(t, filepath.Join("corpus", "*")) {
-		t.Run(filepath.Base(filepath.Dir(path))+"/"+testName(path), func(t *testing.T) {
-			t.Parallel()
-			assertMatchesNode(t, node, path)
-		})
-	}
-}
-
-// skipCategories are the kinds of cause a skipped corpus program's `// skip:` line starts
-// with (M6.0b5): a documented difference from Node (SPEC §8), a feature that isn't built
-// yet (PTS1001), or a bug, which the corpus report counts as intentional differences,
-// unsupported and failing.
-var skipCategories = []string{"by design", "unsupported", "bug"}
-
-// skipCategory is the category a corpus program's skip cause starts with (`by design:
-// D-038: …`), or "" if it starts with none.
-func skipCategory(skip string) string {
-	category, _, ok := strings.Cut(skip, ": ")
-	if !ok || !slices.Contains(skipCategories, category) {
-		return ""
-	}
-	return category
-}
-
-// TestCorpusSkipsAreClassified requires every skipped corpus program's cause to start
-// with its category, and logs the corpus report's counts (`corpus/report.sh` lists the
-// programs): the others are the programs TestCorpusMatchesNode requires to print what
-// Node prints.
-func TestCorpusSkipsAreClassified(t *testing.T) {
-	t.Parallel()
-	paths := testFiles(t, filepath.Join("corpus", "*"))
-	counts := map[string]int{}
-	for _, path := range paths {
-		spec, err := readSpec(path)
-		assert.NilError(t, err, "malformed test directives in %s", path)
-		if spec.skip == "" {
-			continue
-		}
-		category := skipCategory(spec.skip)
-		if category == "" {
-			t.Errorf("%s: the cause of a corpus skip starts with one of %q and a colon: %q", path, skipCategories, spec.skip)
-		}
-		counts[category]++
-	}
-	skipped := counts["by design"] + counts["unsupported"] + counts["bug"] + counts[""]
-	t.Logf("corpus: %d programs: %d Node-identical, %d intentional differences, %d unsupported, %d failing",
-		len(paths), len(paths)-skipped, counts["by design"], counts["unsupported"], counts["bug"])
-}
-
 func assertMatchesNode(t *testing.T, node string, path string) {
 	t.Helper()
 	spec := ensureSpec(t, path)
 	modules, err := testModules(path)
 	assert.NilError(t, err)
-	switch {
-	case spec.noDiff != "":
+	if spec.noDiff != "" {
 		t.Skip("no-diff: " + spec.noDiff)
-	case !isPlainTypeScript(strings.Join(slices.Collect(maps.Values(modules)), "\n")):
-		t.Skip("uses ParallelScript features")
 	}
+	features, err := programFeatures(filepath.Base(path), modules)
+	assert.NilError(t, err)
+	if len(features) > 0 {
+		t.Skipf("uses ParallelScript features: %s", strings.Join(features, "; "))
+	}
+	assertSameAsNode(t, node, path, modules)
+}
+
+// assertSameAsNode runs the program at path, of the given modules, under pts and Node and
+// requires the same stdout and exit code, with Node's run ended by itself (a program both
+// hang in isn't the same as Node).
+func assertSameAsNode(t *testing.T, node string, path string, modules map[string]string) {
+	t.Helper()
 	want := runNode(t, node, modules, filepath.Base(path))
+	assert.Assert(t, want.exitCode >= 0, "Node was killed by a signal or the timeout, so there is nothing to compare; stderr:\n%s", want.stderr)
 	got := runPts(t, path)
 	assert.Equal(t, got.stdout, want.stdout, "pts and Node print different output")
 	assert.Equal(t, got.exitCode, want.exitCode, "pts and Node exit differently; pts stderr:\n%s\nNode stderr:\n%s", got.stderr, want.stderr)
@@ -271,10 +227,18 @@ type programBuild struct {
 	err  error
 }
 
-// runPts builds the program at path (once per test run, shared by the tests that need it)
-// and runs it, with env's "NAME=value" settings added to its environment.
+// runPts builds the program at path (buildProgram) and runs it, with env's "NAME=value"
+// settings added to its environment.
 func runPts(t *testing.T, path string, env ...string) runResult {
 	t.Helper()
+	exe, err := buildProgram(path)
+	assert.NilError(t, err)
+	return execute(t, filepath.Dir(path), env, exe)
+}
+
+// buildProgram builds the program at path once per test run, shared by the tests that need
+// it, and returns its executable.
+func buildProgram(path string) (string, error) {
 	entry, _ := builds.LoadOrStore(path, &programBuild{})
 	build := entry.(*programBuild)
 	build.once.Do(func() {
@@ -283,8 +247,7 @@ func runPts(t *testing.T, path string, env ...string) runResult {
 		build.exe = filepath.Join(buildDir, filepath.Base(filepath.Dir(path))+"_"+filepath.Base(path)) // corpus themes reuse names
 		build.err = driver.Build(context.Background(), path, build.exe)
 	})
-	assert.NilError(t, build.err)
-	return execute(t, filepath.Dir(path), env, build.exe)
+	return build.exe, build.err
 }
 
 // runNode runs a program under Node with TypeScript support (D-O04, D-009). modules maps
@@ -301,26 +264,51 @@ func runNode(t *testing.T, node string, modules map[string]string, entry string)
 	return execute(t, dir, nil, node, "--no-warnings", "--experimental-transform-types", filepath.Join(dir, nodeModulePath(entry)))
 }
 
-// relativeSpecifierPattern finds a relative module specifier after `from` or `import`.
-var relativeSpecifierPattern = regexp.MustCompile(`(\b(?:from|import)\s*\(?\s*["'])(\.\.?/[^"'\n]*)(["'])`)
-
-// nodeModuleSource renames the relative imports of a module to the .mts files runNode
-// writes (Node needs explicit extensions and doesn't know .pts), and its pts: imports
-// to Node's modules (nodeModules).
-func nodeModuleSource(source string) string {
-	source = relativeSpecifierPattern.ReplaceAllStringFunc(source, func(match string) string {
-		parts := relativeSpecifierPattern.FindStringSubmatch(match)
-		return parts[1] + nodeModulePath(parts[2]) + parts[3]
-	})
-	return ptsModulePattern.ReplaceAllStringFunc(source, func(specifier string) string {
-		parts := ptsModulePattern.FindStringSubmatch(specifier)
-		return parts[1] + "node:" + nodeModules[parts[2]] + parts[3]
-	})
-}
-
 // nodeModulePath is the .mts path runNode writes a module (or its specifier, extension optional) to.
 func nodeModulePath(path string) string {
 	return strings.TrimSuffix(path, ".pts") + ".mts"
+}
+
+// nodeModuleSource is a module's source for runNode's copy: the specifiers of its imports,
+// exports, import types and dynamic imports renamed, a relative one to the .mts file
+// runNode writes (Node needs explicit extensions and doesn't know .pts) and a Node pts:
+// module to Node's (D-116). Strings elsewhere stay as they are.
+func nodeModuleSource(source string) string {
+	file := parseModule(source)
+	type edit struct {
+		start, end int
+		text       string
+	}
+	var edits []edit
+	var visit func(node *ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		switch node.Kind {
+		case ast.KindImportDeclaration, ast.KindExportDeclaration, ast.KindImportEqualsDeclaration, ast.KindImportType, ast.KindCallExpression:
+			if node.Kind == ast.KindCallExpression && !ast.IsImportCall(node) {
+				break
+			}
+			if specifier := ast.GetExternalModuleName(node); specifier != nil && ast.IsStringLiteralLike(specifier) {
+				name := specifier.Text()
+				renamed := name
+				if module, ok := strings.CutPrefix(name, "pts:"); ok && nodeModules[module] != "" {
+					renamed = "node:" + nodeModules[module]
+				} else if strings.HasPrefix(name, "./") || strings.HasPrefix(name, "../") {
+					renamed = nodeModulePath(name)
+				}
+				if renamed != name {
+					start := scanner.GetTokenPosOfNode(specifier, file, false)
+					quote := source[start : start+1]
+					edits = append(edits, edit{start, specifier.End(), quote + renamed + quote})
+				}
+			}
+		}
+		return node.ForEachChild(visit)
+	}
+	file.AsNode().ForEachChild(visit)
+	for i := len(edits) - 1; i >= 0; i-- {
+		source = source[:edits[i].start] + edits[i].text + source[edits[i].end:]
+	}
+	return source
 }
 
 // testTimeZone is the local time zone of every program the tests run, under pts and

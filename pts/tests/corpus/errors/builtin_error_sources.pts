@@ -1,4 +1,5 @@
 // skip: unsupported: PTS1001: values of type ErrorConstructor
+// error: PTS1001: values of type ErrorConstructor are not supported yet
 // Collects the built-in exceptions JavaScript itself throws from ordinary
 // library calls and reports their constructor names.
 

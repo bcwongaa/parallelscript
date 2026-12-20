@@ -1,0 +1,25 @@
+GET    /items  => 500 internal: Object has no property 'authorization'; if it may be missing, read it with `?? fallback`, give the value type `| undefined`, or check `key in object` first
+POST   /items  => 500 internal: Object has no property 'authorization'; if it may be missing, read it with `?? fallback`, give the value type `| undefined`, or check `key in object` first
+POST   /items  => 403 guest is not an admin
+POST   /items  => 201 created 3
+POST   /items  => 400 empty item name
+DELETE /items  => 500 internal: bulk delete is not implemented
+GET    /nope   => 404 not found
+GET    /items  => 500 internal: Object has no property 'authorization'; if it may be missing, read it with `?? fallback`, give the value type `| undefined`, or check `key in object` first
+[
+  '-> GET /items',
+  'error handler 1 saw RangeError',
+  '-> POST /items',
+  'error handler 1 saw RangeError',
+  '-> POST /items',
+  'error handler 1 saw HttpError',
+  '-> POST /items',
+  '-> POST /items',
+  'error handler 1 saw HttpError',
+  '-> DELETE /items',
+  'error handler 1 saw TypeError',
+  '-> GET /nope',
+  '-> GET /items',
+  'error handler 1 saw RangeError'
+]
+Map(3) { 1 => 'apple', 2 => 'pear', 3 => 'plum' }

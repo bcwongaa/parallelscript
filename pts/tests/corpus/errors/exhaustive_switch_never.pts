@@ -1,4 +1,6 @@
 // skip: by design: D-L09: `JSON.parse(…) as Shape[]` is checked, so an object outside the declared union (which a `never` check would report) throws TypeError: Expected …
+// exit: 1
+// stderr: Uncaught TypeError: Expected ({a: number; b: number; c: number; kind: string} | {h: number; kind: string; w: number} | {kind: string; r: number})[], got Array
 // Exhaustive switches over discriminated unions, with a `never` check that
 // throws when an unexpected value slips through at run time.
 

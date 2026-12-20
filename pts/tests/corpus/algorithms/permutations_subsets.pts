@@ -1,4 +1,5 @@
 // skip: unsupported: PTS1001: spread arguments of `splice`
+// error: PTS1001: spread arguments of `splice` are not supported yet
 // Backtracking enumerations: permutations (with duplicates), subsets, combinations and combination sum.
 
 function permutations<T>(items: T[]): T[][] {

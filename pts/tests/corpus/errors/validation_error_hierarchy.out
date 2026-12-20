@@ -1,0 +1,19 @@
+registered { id: 1, email: 'alice@example.com', age: 31 }
+invalid email ("bob.example.com"): 'bob.example.com' is not an email address
+  -> [E_VALIDATION] ValidationError: 'bob.example.com' is not an email address
+invalid age (12.5): age must be an integer in [13, 130], got 12.5
+  -> [E_VALIDATION] ValidationError: age must be an integer in [13, 130], got 12.5
+conflict on alice@example.com
+  -> [E_CONFLICT] ConflictError: duplicate key 'alice@example.com'
+invalid age (131): age must be an integer in [13, 130], got 131
+  -> [E_VALIDATION] ValidationError: age must be an integer in [13, 130], got 131
+registered { id: 2, email: 'erin@example.com', age: 45 }
+invalid email ("@nobody"): '@nobody' is not an email address
+  -> [E_VALIDATION] ValidationError: '@nobody' is not an email address
+ok: 2 failures: { E_VALIDATION: 4, E_CONFLICT: 1 }
+alice@example.com is 31 years old
+erin@example.com is 45 years old
+NotFoundError | user #7 does not exist | E_NOT_FOUND
+is AppError: true is Error: true
+[ 'code', 'field', 'value' ]
+ValidationError E_VALIDATION zip ValidationError: zip must be numeric

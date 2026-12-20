@@ -1,0 +1,19 @@
+ok   "%d|%5d|%-5d|%05d"             "42|   42|42   |00042"
+ok   "%+d|% d|%+.3d"                "+7| 7|-007"
+ok   "%.2f|%8.3f|%-8.1f|%08.2f"     "3.14|  -2.500|10.0    |-0001.50"
+ok   "%e|%.2e|%E|%+.1e"             "1.234568e+04|1.23e-04|1.000000E+00|-5.0e-01"
+ok   "%x|%X|%#x|%#o|%b|%#b"         "ff|FF|0xff|010|101|0b101"
+ok   "%08X|%#010x"                  "0000BEEF|0x0000beef"
+ok   "[%s]|[%10s]|[%-10s]|[%.3s]"   "[hi]|[     right]|[left      ]|[tru]"
+ok   "%c%c%c|%5c"                   "PTS|    z"
+ok   "%*d|%-*d|%.*f"                "    12|12    |2.2"
+ok   "100%% done, %u items"         "100% done, 4294967295 items"
+ok   "%d %s"                        "1 a [2 unused]"
+11/11 cases match
+false Array index 1 is out of range (length 1); if it may be missing, read it with `?? fallback`, give the element type `| undefined`, or check the length first
+true unknown conversion %q
+true format ends inside a conversion
+item          qty     total
+Widget          3     13.50
+Gadget         12    239.88
+Thingamaji      1    250.00

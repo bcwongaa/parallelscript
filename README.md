@@ -627,7 +627,7 @@ Not built yet:
 
 Known issues ([PROGRESS.md](PROGRESS.md#known-issues) has them all):
 
-- The 300-program corpus inventory classifies 269 as compatible, 23 as unsupported, 8 as intentional differences and none as a bug (H10a fixed the last one, `algorithms/lru_cache_map.pts`, D-218). The default suite compares 264 of the compatible programs with Node: feature detection falsely skips five ordinary programs (H01a verified them by hand). The [executed corpus baseline](pts/tests/corpus/REPORT.md) separates these counts; H18 will fix enforcement and execute the other classifications.
+- The 300-program corpus classifies 270 programs as compatible, 22 as unsupported, 8 as intentional differences and none as a bug. The suite runs every one against its classification (H18, D-242): the compatible ones print what Node prints, the intentional differences print the output they pin, and the unsupported ones stop at the PTS1001 error they name. See the [corpus report](pts/tests/corpus/REPORT.md).
 - Overrides must keep the overridden method's parameter types.
 - RegExp: no `indices` for the `d` flag, no `v` flag, and without `u`, `.` and character classes match an astral character whole.
 - Indexing a long non-ASCII string at a large index is O(n); ASCII strings are O(1).

@@ -1,0 +1,23 @@
+ 1| HttpError: bad gateway {status=502}
+ 1|   Error: timed out after 3000ms {ms=3000}
+ 2| Error: timed out after 250ms {ms=250}
+ 3| Error: who am I
+ 4| Quiet
+ 5| Error
+ 6| HttpError: upstream {status=500}
+ 6|   HttpError: missing {status=404}
+ 6|     <thrown string> "config key"
+ 7| RangeError: index 9
+ 8| <thrown object> {"message":"not an error"}
+--- string conversions ---
+["HttpError: bad gateway","HttpError: bad gateway","HttpError: bad gateway","HttpError","bad gateway"]
+["Error: timed out after 250ms","Error: timed out after 250ms","Error: timed out after 250ms","Error","timed out after 250ms"]
+["Error: who am I","Error: who am I","Error: who am I","Error","who am I"]
+["Quiet","Quiet","Quiet","Quiet",""]
+["Error","Error","Error","Error",""]
+["HttpError: upstream","HttpError: upstream","HttpError: upstream","HttpError","upstream"]
+["RangeError: index 9","RangeError: index 9","RangeError: index 9","RangeError","index 9"]
+true Error true 0
+HttpError [ 'status' ] 418
+TimeoutError [ 'ms' ] true false
+Map(3) { 'error' => 6, 'warn' => 1, 'fatal' => 1 }

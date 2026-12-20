@@ -1,0 +1,23 @@
+listeners: 2 1 1
+delivered: 2
+delivered: 2
+listeners after once: 2
+Map(2) {
+  'lee' => [ 'kim: hi', 'kim: lunch?' ],
+  'kim' => [ 'lee: hello!' ]
+}
+offMsg: false again: false
+delivered after off: 1
+delivered: 2
+[
+  'login kim @100',
+  'first login was kim',
+  'login lee @140',
+  'first login was lee',
+  'logout kim (manual)',
+  'login max @300',
+  'first login was max',
+  'logout lee (timeout)'
+]
+total emitted: 9
+[ 'a1', 'b1', 'c1', 'a2', 'b2', 'c2' ] 3

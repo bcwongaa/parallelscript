@@ -1,0 +1,25 @@
+metric  | Mon  | Tue  | Wed | Thu  | Fri 
+visits  | 1203 | 1350 | 990 | 1422 | 1710
+signups |   34 |   41 |  22 |   39 |   57
+churn   |    3 |    5 |   2 |    6 |    4
+
+metric | visits | signups | churn
+Mon    |   1203 |      34 |     3
+Tue    |   1350 |      41 |     5
+Wed    |    990 |      22 |     2
+Thu    |   1422 |      39 |     6
+Fri    |   1710 |      57 |     4
+
+true
+[
+  { metric: 'Mon', visits: 1203, signups: 34, churn: 3 },
+  { metric: 'Tue', visits: 1350, signups: 41, churn: 5 },
+  { metric: 'Wed', visits: 990, signups: 22, churn: 2 },
+  { metric: 'Thu', visits: 1422, signups: 39, churn: 6 },
+  { metric: 'Fri', visits: 1710, signups: 57, churn: 4 }
+]
+column sums: [ 1240, 1396, 1014, 1467, 1771 ]
+row sums: [ 6675, 193, 20 ]
+[ [ 58, 64 ], [ 139, 154 ] ]
+[ [ 1, 4 ], [ 2, 5 ], [ 3, 6 ] ]
+[]

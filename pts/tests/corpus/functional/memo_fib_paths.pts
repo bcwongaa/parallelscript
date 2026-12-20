@@ -1,4 +1,5 @@
 // skip: unsupported: PTS1001: calling a {hits: () => number; size: () => number}
+// error: PTS1001: calling a {hits: () => number; size: () => number} is not supported yet
 // Memoization with Map caches: fibonacci, grid path counting, and a generic memoize wrapper.
 
 function memoize<A extends unknown[], R>(fn: (...args: A) => R, keyOf: (...args: A) => string): ((...args: A) => R) & { hits: () => number; size: () => number } {

@@ -498,7 +498,7 @@ These are git submodules, pinned in `.gitmodules` and listed in `docs/FORK.md`. 
   - `errors/*.pts` (about 80) must fail to compile with the `// error:` texts they name (`TestErrors`).
   - `http/*.pts` are servers and clients that Go tests drive over TCP (`http_test.go`): `TestHTTPServer`, `TestHTTPServerEveryLoop`, `TestHTTPServerLifecycle` (disconnects, slow readers, `stop()`), `TestFetchFromGoServer`, and `TestFetchUnderSanitizers` (ASan and UBSan). Simpler fetch and server cases are run tests (`run/fetch_*.pts`, `run/http_values.pts`).
   - `examples_test.go` builds each program in `examples/` and checks it under 1 and 4 threads against an independent answer (Go's `crypto/sha256`, Go's PNG decoder, a Go HTTP client, a Go log generator's counts).
-  - `corpus/<theme>/*.pts`: 300 realistic plain-TypeScript programs in six themes, compared with Node (`TestCorpusMatchesNode`).
+  - `corpus/<theme>/*.pts`: 300 realistic plain-TypeScript programs in six themes, each compared with Node or run against its classification (`TestCorpusMatchesNode`, `corpus_test.go`, D-242).
   - `stress/*.pts`: 13 parallel programs that race on the scheduler, the pool, the collector and shared data (`TestStress`). A nightly CI job runs them 100 times.
   - Generated corpora (`numbers_test.go`, `strings_test.go`): programs written at test time, with thousands of number literals and operations, String methods on random strings, and the case mapping and normalization of planes 0 and 1, compared with Node line by line.
   - `docs/examples/*.pts`: the docs' samples, run as run tests (named `docs/<name>`).
