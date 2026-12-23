@@ -129,6 +129,198 @@ class OverrideTests(unittest.TestCase):
         self.assertNotIn("run each fresh", prompt)
 
 
+class ClaudeAccountAndAgyTests(unittest.TestCase):
+    """Owner 2026-12-24: claude-bryan Opus 5.6 via CLIProxyAPI and agy Opus 5.5 High until 25 Dec 15:00 HKT."""
+    CHAIN = "claude-bryan/claude-opus-5-6,agy/claude-opus-5-5-high"
+
+    def test_chain_keeps_requested_order_and_pins_accounts(self):
+        chain = driver.model_chain(self.CHAIN)
+        self.assertEqual(chain, [("claude-bryan/claude-opus-5-6", True), ("agy/claude-opus-5-5-high", False)])
+        for bad in ("claude-bryan/grok-4.7", "agy/claude-opus-9", "evil/claude-opus-5-6", "agy/grok-4.7"):
+            with self.assertRaises(ValueError):
+                driver.model_chain(bad)
+        self.assertTrue(driver.is_claude("claude-bryan/claude-opus-5-6"))
+        self.assertFalse(driver.is_claude("agy/claude-opus-5-5-high"))
+        self.assertIsNone(driver.unapproved_model({"message": {"model": "claude-opus-5-6"}}, "claude-bryan/claude-opus-5-6"))
+        self.assertEqual(driver.unapproved_model({"message": {"model": "claude-opus-5-5"}}, "claude-bryan/claude-opus-5-6"),
+                         "claude-opus-5-5")
+
+    def test_agy_runs_sandboxed_without_ai_credits(self):
+        from unittest.mock import patch
+        with patch.object(driver, "CHAIN", driver.model_chain(self.CHAIN)):
+            args = driver.cmd("agy/claude-opus-5-5-high")
+        home = str(Path.home())
+        self.assertTrue(args[0].endswith("/pasta"))  # own network namespace
+        fw = args[args.index("-c") + 1]
+        self.assertIn("192.168.0.0/16", fw)
+        self.assertIn("127.0.0.0/8", fw)
+        i = args.index("agy")
+        self.assertEqual(args[args.index("--model") + 1], "claude-opus-5-5-high")
+        self.assertNotIn("--effort", args)  # the -high model fixes the effort
+        self.assertEqual(json.loads(args[args.index("--settings") + 1]), {"useG1Credits": False})
+        sandbox = args[args.index("bwrap"):i]
+        self.assertEqual(sandbox[sandbox.index("--ro-bind") + 1:sandbox.index("--ro-bind") + 3], ["/", "/"])
+        writable = [sandbox[k + 1] for k, a in enumerate(sandbox) if a == "--bind"]
+        self.assertNotIn(str(driver.REPO), writable)           # never the owner's checkout
+        self.assertNotIn(str(driver.AGY_HOME), writable)       # parent never mounted: children can't be swapped
+        for src in (driver.AGY_REPO, driver.AGY_CACHE, driver.AGY_TMP):
+            self.assertIn(str(src), writable)
+        for src, dst in driver.AGY_STATE_MOUNTS.items():       # private agy state, not the host's ~/.gemini
+            k = sandbox.index(str(driver.AGY_STATE / src))
+            self.assertEqual(sandbox[k + 1], f"{home}/{dst}")
+        for never in (home, f"{home}/.local", f"{home}/.cache/go-build", f"{home}/go", f"{home}/.config",
+                      f"{home}/projects", f"{home}/.gemini"):
+            self.assertNotIn(never, writable)
+        tmpfs = [sandbox[k + 1] for k, a in enumerate(sandbox) if a == "--tmpfs"]
+        self.assertIn("/run", tmpfs)
+        self.assertIn(home, tmpfs)                             # empty home: no projects, keys or dotfiles
+        self.assertLess(sandbox.index(home), sandbox.index(str(driver.AGY_REPO)))  # tmpfs before rebinds
+        ro = [sandbox[k + 1] for k, a in enumerate(sandbox) if a == "--ro-bind"]
+        self.assertFalse([r for r in ro if r.startswith((f"{home}/.hermes", f"{home}/.cli-proxy-api",
+                                                         f"{home}/.ssh", f"{home}/projects", f"{home}/.claude"))])
+        self.assertEqual(args[args.index("--chdir") + 1], str(driver.AGY_REPO))
+        self.assertIn("-t", args[:args.index("--")])           # no inbound port forwarding from the host
+        self.assertIn("--unshare-user", sandbox)
+        self.assertIn("ALL", sandbox[sandbox.index("--cap-drop"):])
+        prompt = args[args.index("-p") + 1]
+        self.assertIn("ask_question", prompt)
+        self.assertIn("running as agy/claude-opus-5-5-high", prompt)
+        import os
+        from unittest.mock import patch as p2
+        with patch.object(driver, "CHAIN", driver.model_chain(self.CHAIN)), \
+                p2.dict(os.environ, {"TMPDIR": "/home/x/.hermes/cache", "CLIPROXY_API_KEY": "k", "GH_TOKEN": "t",
+                                     "FOO_AUTH": "a", "GOOGLE_APPLICATION_CREDENTIALS": "/x"}):
+            e = driver.env("agy/claude-opus-5-5-high")
+        self.assertFalse({"TMPDIR", "CLIPROXY_API_KEY", "GH_TOKEN", "ANTHROPIC_BASE_URL", "FOO_AUTH",
+                          "GOOGLE_APPLICATION_CREDENTIALS"} & set(e))
+        self.assertEqual(e["GOMAXPROCS"], "4")
+        for k in ("GOCACHE", "GOMODCACHE", "GOPATH", "PTS_CACHE_DIR"):
+            self.assertTrue(e[k].startswith(str(driver.AGY_CACHE)))
+
+    def test_protected_paths_and_credits_fail_closed(self):
+        import subprocess as sp
+        from unittest.mock import patch
+        out = lambda s: sp.CompletedProcess([], 0, s, "")
+        calls = []
+        def fake(argv, **kw):
+            calls.append(argv)
+            return out("pts/a.go\0tools/agent/x.py\0CLAUDE.md\0docs/sub/AGENTS.md\0.github/workflows/ci.yml\0"
+                       if "diff" in argv else "")
+        with patch.object(driver.subprocess, "run", side_effect=fake):
+            self.assertEqual(driver.protected_changes("abc"),
+                             [".github/workflows/ci.yml", "CLAUDE.md", "docs/sub/AGENTS.md", "tools/agent/x.py"])
+        diff = next(c for c in calls if "diff" in c)
+        self.assertIn("--no-renames", diff)
+        self.assertIn("origin/main", diff)
+        self.assertIn("core.fsmonitor=false", diff)
+        self.assertIn("core.hooksPath=/dev/null", diff)
+        with patch.object(driver.subprocess, "run", side_effect=lambda a, **k: out("pts/a.go\0" if "diff" in a else "")):
+            self.assertEqual(driver.protected_changes("abc"), [])
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "state"
+            f = state / "gemini" / "antigravity-cli" / "settings.json"
+            f.parent.mkdir(parents=True)
+            f.write_text('{"model": "x", "useG1Credits": false}')
+            with patch.object(driver, "AGY_STATE", state):
+                self.assertFalse(driver.credits_enabled())
+                for on in ('{"useG1Credits":  true}', '{"useG1Credits": "true"}', '{"useG1Credits": 1}',
+                           '{"useG1Cred\\u0069ts": true}', '{"a": [{"useG1Credits": true}]}', '{"useG1Credits": tru'):
+                    f.write_text(on)
+                    self.assertTrue(driver.credits_enabled(), on)
+                f.write_text('{"useG1Credits": false}')
+                other = state / "antigravity-config" / "x.json"
+                other.parent.mkdir(parents=True)
+                other.write_text('{"nested": {"useG1Credits": true}}')   # any private-state file counts
+                self.assertTrue(driver.credits_enabled())
+                other.unlink()
+                f.unlink()
+                f.symlink_to("/dev/zero")                      # planted link: fail closed, never read it
+                self.assertTrue(driver.credits_enabled())
+
+    def test_bind_sources_must_be_real_directories(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d) / "pts-agy"
+            (home / "tmp").mkdir(parents=True)
+            with patch.object(driver, "AGY_HOME", home):
+                self.assertEqual(driver.checked_dir(home / "tmp"), str(home / "tmp"))
+                (home / "tmp").rmdir()
+                (home / "tmp").symlink_to(d)                   # the jail swapped tmp for a link to $HOME
+                with self.assertRaises(RuntimeError):
+                    driver.checked_dir(home / "tmp")
+
+    def test_old_chains_keep_eight_hour_sessions_and_caps(self):
+        from unittest.mock import patch
+        with patch.object(driver, "CHAIN", driver.model_chain("claude-opus-5-5,grok-4.7")):
+            self.assertEqual(driver.session_timeout("grok-4.7"), driver.SESSION_TIMEOUT)
+            with patch.object(driver, "FALLBACK_SESSIONS_PER_DAY", 3), \
+                    patch.object(driver, "fallback_sessions_today", return_value=3):
+                self.assertTrue(driver.fallback_capped("grok-4.7"))
+                self.assertFalse(driver.fallback_capped("agy/claude-opus-5-5-high"))
+
+    def test_agy_events_normalise_to_driver_results(self):
+        model = "agy/claude-opus-5-5-high"
+        init = {"event": "init", "init": {"model": "claude-opus-5-5-high"}}
+        self.assertEqual(driver.agy_event(init, model, False), "init")
+        self.assertIn("before model confirmation", driver.agy_event({"event": "step_update"}, model, False))
+        self.assertIn("before model confirmation", driver.agy_event({"event": "whatever"}, model, False))
+        self.assertEqual(driver.agy_event({"event": "step_update"}, model, True), "")
+        self.assertEqual(driver.agy_event({"event": "result", "result": {}}, model, True), "result")
+        self.assertIn("unapproved", driver.agy_event({"event": "init", "init": "x"}, model, False))
+        for junk in ({"event": "result", "result": "x"}, {"event": "result", "result": [1]}, {"event": "result"}):
+            r = driver.agy_result(junk)                        # jail-injectable lines never raise
+            self.assertTrue(r["is_error"])
+        for t in ("x", None, [1], 10 ** 400, float("nan"), float("inf")):
+            self.assertIsNone(driver.clamp_reset(t))
+        self.assertEqual(driver.clamp_reset(1e30, now=1000.0), 1000.0 + 8 * driver.DAY)
+        self.assertEqual(driver.clamp_reset(0, now=1000.0), 1900.0)
+        self.assertIsNone(driver.agy_mismatch(init, "agy/claude-opus-5-5-high"))
+        self.assertEqual(driver.agy_mismatch({"event": "init", "init": {}}, "agy/claude-opus-5-5-high"), "<missing>")
+        self.assertEqual(driver.agy_mismatch({"event": "init", "init": {"model": "gemini-4-neon-high"}},
+                                             "agy/claude-opus-5-5-high"), "gemini-4-neon-high")
+        ok = driver.agy_result({"event": "result", "result": {"status": "SUCCESS", "response": "SESSION_RESULT: x"}})
+        self.assertEqual((ok["subtype"], ok["is_error"]), ("success", False))
+        err = driver.agy_result({"event": "result", "result": {"status": "ERROR", "error": "429 RESOURCE_EXHAUSTED"}})
+        self.assertTrue(err["is_error"])
+        self.assertTrue(driver.LIMIT_RE.search(err["result"]))
+        self.assertFalse(driver.is_content_refusal(err))
+        refused = driver.agy_result({"event": "result", "result": {
+            "status": "ERROR", "error": "This content was flagged for possible cybersecurity risk."}})
+        self.assertTrue(driver.is_content_refusal(refused))
+        self.assertFalse(driver.is_content_refusal(ok))
+        self.assertIsNone(driver.agy_result({"event": "step_update"}))
+
+    def test_agy_reset_comes_from_its_exhausted_claude_bucket(self):
+        usage = {"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [{"remaining_fraction": 0.0, "reset_time": "2026-12-27T15:00:16Z"}]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-27T15:05:40Z"},
+                {"window": "5h", "remaining_fraction": 0.0, "reset_time": "2026-12-24T05:00:00Z"}]}]}}}
+        self.assertEqual(driver.agy_exhausted_reset(usage, now=1798080000.0), 1798088400.0 + 60)
+        self.assertEqual(driver.agy_exhausted_reset(usage, now=1798090000.0), 1798090000.0 + 900)  # stale reset
+        for bad in (None, [], {"command": None}, {"command": {"data": {"groups": [None, {"name": "claude",
+                    "buckets": [None, {"remaining_fraction": None}, "x"]}]}}}):
+            self.assertIsNone(driver.agy_exhausted_reset(bad))
+        usage["command"]["data"]["groups"][1]["buckets"][1]["remaining_fraction"] = 0.2
+        self.assertIsNone(driver.agy_exhausted_reset(usage))
+
+    def test_agy_is_not_paced_and_fallback_sessions_are_shorter(self):
+        from unittest.mock import patch
+        chain = driver.model_chain(self.CHAIN)
+        with patch.object(driver, "CHAIN", chain), patch.object(driver, "FALLBACK_SESSIONS_PER_DAY", 0), \
+                patch.object(driver, "claude_usage", return_value={"seven_day": (0.9, 2e9)}), \
+                patch.object(driver, "agy_usage", return_value=None), \
+                patch.object(driver, "probe", return_value=(True, "ok")) as probe:
+            cooldown: dict = {}
+            self.assertEqual(driver.pick_model(cooldown), "agy/claude-opus-5-5-high")
+            self.assertIn("claude-bryan/claude-opus-5-6", cooldown)
+            probe.assert_called_once_with("agy/claude-opus-5-5-high")  # no Claude probe over its share
+            self.assertEqual(driver.session_timeout("claude-bryan/claude-opus-5-6"), driver.SESSION_TIMEOUT)
+            self.assertEqual(driver.session_timeout("agy/claude-opus-5-5-high"), driver.FALLBACK_SESSION_TIMEOUT)
+
+
 class BudgetTests(unittest.TestCase):
     def test_owner_caps_2026_12_08(self):
         self.assertEqual(driver.OPUS_WEEKLY_CAP, 0.80)

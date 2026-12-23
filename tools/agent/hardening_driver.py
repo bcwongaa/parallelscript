@@ -24,19 +24,29 @@ DEFAULT_CHAIN = [  # (model id, via CLIProxyAPI) in priority order
     ("gpt-6.2-sol", True),
     ("grok-4.7", True),
 ]
+# Owner 2026-12-24: "use agy and also the claude account in cliproxyapi. continue until 25dec 3pm hkt."
+# Account-pinned models are accepted only in these exact forms (account prefix -> upstream model).
+PINNED = {
+    "claude-bryan/claude-opus-5-6": True,   # Claude Code through CLIProxyAPI, claude-bryan account only
+    "agy/claude-opus-5-5-high": False,      # Antigravity CLI (agy) with its own Google login
+}
 
 
 def model_chain(override: str) -> list[tuple[str, bool]]:
-    requested = [m.strip() for m in override.split(",") if m.strip()]
+    requested = list(dict.fromkeys(m.strip() for m in override.split(",") if m.strip()))
     if not requested:
         return DEFAULT_CHAIN.copy()
     known = dict(DEFAULT_CHAIN)
     for model in requested:
         account, separator, base = model.rpartition("/")
+        if model in PINNED:
+            continue
         if base not in known or (separator and not (
                 base == "grok-4.7" and re.fullmatch(r"grok-[a-z0-9-]+", account))):
             raise ValueError(f"Unknown hardening model: {model}")
-    return [(model, proxy) for base, proxy in DEFAULT_CHAIN for model in dict.fromkeys(requested)
+    if any(m in PINNED for m in requested):  # an explicit owner chain keeps the owner's order
+        return [(m, PINNED.get(m, known.get(m.rsplit("/", 1)[-1], True))) for m in requested]
+    return [(model, proxy) for base, proxy in DEFAULT_CHAIN for model in requested
             if model.rsplit("/", 1)[-1] == base]
 
 
@@ -45,6 +55,9 @@ MODEL = CHAIN[0][0]
 VIA_PROXY = CHAIN[0][1]
 MAX_TURNS = 500
 SESSION_TIMEOUT = 8 * 3600
+# A later chain entry (agy) runs shorter sessions so the driver returns to the first entry once its
+# paced allowance reopens; work is committed slice by slice, so a cut session loses nothing pushed.
+FALLBACK_SESSION_TIMEOUT = 2 * 3600
 # Usage budget (owner, 2026-10-26: "be more reasonable in using the limit weekly and stop when we
 # are using too much"). Claude plan utilization comes from Claude Code's rate_limit_event.
 WEEK = 7 * 24 * 3600
@@ -65,8 +78,8 @@ ROOT = Path.home() / ".local/state/pts-hardening"
 PLAN = REPO / "docs/agent/HARDENING_PLAN.md"
 DONE = REPO / "docs/agent/HARDENING_DONE"
 PROMPT = """CURRENT OWNER TASK: continue the post-M7 hardening phase, not the old M0-M7 build.
-You are running as {model} at xhigh effort. Owner directive 2026-10-18: claude-opus-5-5 is the
-primary model; gpt-6.2-sol and then grok-4.7 are approved fallbacks when it is limited. Subagents
+You are running as {model} at {effort} effort. The driver picks among the owner's approved models
+for this run ({chain}) and switches when one is limited. Subagents
 use the same model as you ({model}); specify it explicitly for any additional Agent call.
 Read docs/agent/HARDENING_PLAN.md FIRST; it overrides the historical phase/stop rule in CLAUDE.md.
 Then read PROGRESS.md, decisions and the relevant spec/review evidence. Historical docs/agent/DONE
@@ -107,13 +120,36 @@ with a checkpoint note. Do not silently discard it.
 
 
 def work_prompt(model: str, scope: tuple[str, ...] = TASK_SCOPE) -> str:
-    prompt = PROMPT.format(model=model)
+    prompt = PROMPT.format(model=model, effort=effort(model), chain=", ".join(m for m, _ in CHAIN))
+    if is_agy(model):
+        prompt += AGY_NOTE
     if not scope:
         return prompt
     return (f"This session is limited to {', '.join(scope)} in that order. This scope takes precedence "
             "over the plan order and historical repository instructions. Do not work on other tasks, "
             "including unrelated CI failures. Stop after the scoped tasks or at a checkpoint if blocked.\n\n"
             + prompt)
+
+
+AGY_NOTE = """ANTIGRAVITY CLI SESSION: you run in agy inside a sandbox, in your own clone of the repository
+(same origin; push to origin main as usual). Nobody can answer ask_question, ask_permission or
+ask_custom_permission, so never call them. The reproducer and reviewer roles are subagents you create
+with define_subagent and run with invoke_subagent, leaving any model field unset so they use your model;
+give each writing subagent its own git worktree under /tmp/agy-worktrees and remove it when done.
+The Agent-tool and Claude Code alias notes above do not apply here. Do not use browser, image
+generation, schedule, send_message, manage_inbox, run_workflow, remote agent, plugin or MCP tools.
+Only your clone, /tmp and your caches are writable; the rest of the machine and local network services
+are deliberately unavailable. Do not change tools/agent/, .claude/, .github/, CLAUDE.md, AGENTS.md,
+.mcp.json or .gitmodules: the owner reviews those, and the driver pauses the run if a push touches them.
+"""
+
+
+def is_agy(model: str) -> bool:
+    return model.startswith("agy/")
+
+
+def effort(model: str) -> str:
+    return "high" if is_agy(model) else "xhigh"  # the agy model id fixes its effort (-high)
 
 
 AGENT_PROMPTS = {
@@ -132,11 +168,16 @@ AGENTS = agents()
 
 
 def via_proxy(model: str) -> bool:
-    return dict(CHAIN)[model]
+    return False if is_agy(model) else dict(CHAIN)[model]
 
 
 def env(model: str = MODEL) -> dict:
     e = session_env(via_proxy(model))
+    if is_agy(model):  # allow-listed environment only: no proxy or API credentials, no host TMPDIR
+        e = {k: v for k, v in e.items() if k in AGY_ENV_KEEP}
+        e.update({"HOME": str(Path.home()), "GOMAXPROCS": "4"})
+        e.update({k: str(AGY_CACHE / sub) for k, sub in AGY_CACHE_ENV.items()})
+        return e
     e.update({
         "CLAUDE_CODE_EFFORT_LEVEL": "xhigh",
         "CLAUDE_CODE_SUBAGENT_MODEL": model,
@@ -149,10 +190,319 @@ def env(model: str = MODEL) -> dict:
 
 
 def cmd(model: str = MODEL) -> list[str]:
+    if is_agy(model):
+        return jail(["agy", "-p", work_prompt(model), *agy_args(model), "--dangerously-skip-permissions"])
     return ["claude", "-p", work_prompt(model), "--model", model, "--effort", "xhigh",
             "--dangerously-skip-permissions", "--settings", str(REPO / "tools/agent/claude-settings.json"),
             "--agents", json.dumps(agents(model)), "--max-turns", str(MAX_TURNS),
             "--output-format", "stream-json", "--verbose"]
+
+
+BUS = ROOT / "agy-bus"  # filtered D-Bus socket: agy reaches only its own login and gh's token in the keyring
+_bus_proc: subprocess.Popen | None = None
+PASTA = Path.home() / ".local/opt/passt/usr/bin/pasta"
+# agy never sees the owner's checkout or $HOME: it works in its own clone (pushing to the same origin)
+# inside an otherwise empty home, with its own copy of agy's state. AGY_HOME itself is never mounted:
+# each bind source is a direct child of it, so the jail can write inside them but cannot replace them
+# (e.g. with a symlink to $HOME) — and every source is lstat-checked before each mount.
+AGY_HOME = Path.home() / ".local/share/pts-agy"
+AGY_REPO = AGY_HOME / "repo"
+AGY_TMP = AGY_HOME / "tmp"
+AGY_CACHE = AGY_HOME / "cache"
+AGY_STATE = AGY_HOME / "state"   # private agy state; host agy (owner, Hermes skill, cron) never reads it
+AGY_STATE_MOUNTS = {"gemini": ".gemini", "antigravity-config": ".config/antigravity",
+                    "antigravity-cache": ".cache/antigravity"}
+AGY_CACHE_ENV = {"GOCACHE": "go-build", "GOMODCACHE": "gomod", "GOPATH": "gopath", "PTS_CACHE_DIR": "pts",
+                 "npm_config_cache": "npm", "XDG_CACHE_HOME": "xdg"}
+AGY_ENV_KEEP = ("PATH", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "SHELL")
+RESOLV = ROOT / "agy-resolv.conf"
+SECRET_ITEMS = ("antigravity-unified", "gh:github.com")  # keyring items agy may read: its own login, gh
+# Owner-only harness paths: an agy push touching these pauses the run (they steer unsandboxed sessions).
+PROTECTED = ("tools/agent/", ".claude/", ".mcp.json", "CLAUDE.md", "AGENTS.md", "CLAUDE.local.md", ".gitmodules",
+             ".githooks/", ".github/")
+PRIVATE_NETS = ("10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, "
+                "127.0.0.0/8, 224.0.0.0/4")
+GIT_SAFE = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+
+
+def agy_args(model: str) -> list[str]:
+    # useG1Credits false: plan quota only, never paid AI-credit overage.
+    return ["--model", model.split("/", 1)[1], "--no-server", "--settings", json.dumps({"useG1Credits": False}),
+            "--output-format", "stream-json"]
+
+
+def sandbox() -> list[str]:
+    """bubblewrap jail for agy, which has no deny rules like claude-settings.json. System dirs read-only;
+    $HOME is an empty tmpfs with only agy's clone, agy's own state, its build caches and the toolchains
+    (read-only) mounted back. /run (docker, system bus) is hidden; the session bus is the filtered proxy."""
+    home, run = Path.home(), f"/run/user/{os.getuid()}"
+    args = ["bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-user",
+            "--uid", str(os.getuid()), "--gid", str(os.getgid()), "--cap-drop", "ALL",
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run",
+            "--dir", "/run/systemd/resolve", "--ro-bind", str(RESOLV), "/run/systemd/resolve/stub-resolv.conf",
+            "--dir", run, "--bind", str(BUS), f"{run}/bus",
+            "--setenv", "DBUS_SESSION_BUS_ADDRESS", f"unix:path={run}/bus", "--setenv", "TMPDIR", "/tmp",
+            "--setenv", "HOME", str(home), "--tmpfs", str(home), "--bind", checked_dir(AGY_TMP), "/tmp"]
+    for ro in (home / ".local/go", home / ".local/node", home / ".local/bin/agy", home / ".local/bin/gh",
+               home / ".gitconfig", home / ".config/gh"):
+        if ro.exists():
+            args += ["--ro-bind", str(ro), str(ro)]
+    mounts = [(AGY_REPO, AGY_REPO), (AGY_CACHE, AGY_CACHE)]
+    mounts += [(AGY_STATE / src, home / dst) for src, dst in AGY_STATE_MOUNTS.items()]
+    for src, dst in mounts:
+        args += ["--bind", checked_dir(src), str(dst)]
+    return args
+
+
+def checked_dir(path: Path) -> str:
+    """A bind source must be a real directory we own, never a symlink: bwrap would follow a link the jail
+    planted and mount the target (e.g. the real $HOME) writable. Parents up to AGY_HOME are checked too."""
+    import stat
+    for p in [path, *path.parents]:
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise RuntimeError(f"unsafe agy bind source {p}")
+        if p == AGY_HOME:
+            break
+    return str(path)
+
+
+def jail(argv: list[str]) -> list[str]:
+    """Own network namespace (pasta): internet only; LAN, WireGuard, docker and the host's loopback
+    services (CLIProxyAPI, Hermes) are unreachable. The firewall is set before dropping privileges."""
+    nft = "/usr/sbin/nft"
+    fw = (f"{nft} add table inet jail && {nft} add chain inet jail out '{{ type filter hook output priority 0; "
+          f"policy accept; }}' && {nft} add rule inet jail out oifname lo accept && {nft} add rule inet jail out "
+          f"ip daddr '{{ {PRIVATE_NETS} }}' reject && {nft} add rule inet jail out meta nfproto ipv6 reject")
+    return [str(PASTA), "--config-net", "--quiet", "-t", "none", "-u", "none", "-T", "none", "-U", "none",
+            "--no-map-gw", "--", "sh", "-c", fw + ' && exec "$@"', "jail", *sandbox(), "--chdir", str(AGY_REPO),
+            *argv]
+
+
+
+def ensure_bus() -> None:
+    """Start the filtered bus proxy (and the sandbox's resolver/tmp) if not running."""
+    global _bus_proc
+    for d in (AGY_HOME, AGY_TMP, AGY_CACHE, AGY_STATE, *(AGY_STATE / s for s in AGY_STATE_MOUNTS)):
+        d.mkdir(mode=0o700, exist_ok=True)  # direct children of jail-invisible dirs: never jail-replaced
+        checked_dir(d)
+    RESOLV.write_text("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+    if _bus_proc and _bus_proc.poll() is None and BUS.exists():
+        return
+    stop_bus()
+    BUS.unlink(missing_ok=True)
+    src = os.environ.get("DBUS_SESSION_BUS_ADDRESS") or f"unix:path=/run/user/{os.getuid()}/bus"
+    items = [i for i in secret_item_paths() if i]
+    if not items:
+        raise RuntimeError("agy keyring items not found")
+    s, f = "org.freedesktop.secrets", "org.freedesktop.Secret"
+    rules = [f"{s}=org.freedesktop.DBus.Properties.Get@/org/freedesktop/secrets",
+             f"{s}={f}.Service.OpenSession@/org/freedesktop/secrets",
+             f"{s}={f}.Service.Unlock@/org/freedesktop/secrets",
+             f"{s}={f}.Collection.SearchItems@/org/freedesktop/secrets/collection/login",
+             f"{s}={f}.Session.Close@/org/freedesktop/secrets/session/*"]
+    rules += [f"{s}={f}.Item.GetSecret@{p}" for p in items]
+    rules += [f"{s}=org.freedesktop.DBus.Properties.Get@{p}" for p in items]
+    _bus_proc = subprocess.Popen(["xdg-dbus-proxy", src, str(BUS), "--filter", *[f"--call={r}" for r in rules]])
+    for _ in range(50):
+        if BUS.exists():
+            return
+        time.sleep(0.1)
+    stop_bus()
+    raise RuntimeError("xdg-dbus-proxy did not create the agy bus socket")
+
+
+def secret_item_paths() -> list[str]:
+    """Object paths of the keyring items agy may read (its login and gh's token), by label."""
+    def call(path: str, iface: str, prop: str) -> str:
+        return subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path",
+                               path, "--method", "org.freedesktop.DBus.Properties.Get", iface, prop],
+                              capture_output=True, text=True, timeout=20).stdout
+    login = "/org/freedesktop/secrets/collection/login"
+    out = []
+    for p in re.findall(re.escape(login) + r"/\d+", call(login, "org.freedesktop.Secret.Collection", "Items")):
+        label = call(p, "org.freedesktop.Secret.Item", "Label")
+        if any(f"on '{name}'" in label for name in SECRET_ITEMS):
+            out.append(p)
+    return out
+
+
+def stop_bus() -> None:
+    global _bus_proc
+    if _bus_proc and _bus_proc.poll() is None:
+        _bus_proc.terminate()
+        try:
+            _bus_proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _bus_proc.kill()
+            _bus_proc.wait()
+    _bus_proc = None
+
+
+def credits_enabled() -> bool:
+    """Fail closed if agy's private state turns paid AI-credit overage on. The files are jail-writable,
+    so read them without following links, regular files only, size-capped, and parse them as JSON (so
+    escaped keys count); anything other than a literal false, or an unreadable settings file, counts as on."""
+    import stat
+
+    def on(x: object) -> bool:
+        if isinstance(x, dict):
+            return any((k == "useG1Credits" and v is not False) or on(v) for k, v in x.items())
+        return isinstance(x, list) and any(on(v) for v in x)
+
+    for dirpath, dirnames, filenames in os.walk(AGY_STATE, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in ("brain", "conversations", "log", "media_cas", "builtin")]
+        for name in filenames:
+            if not name.endswith(".json"):
+                continue
+            try:
+                fd = os.open(os.path.join(dirpath, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                return True
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return True
+                raw = os.read(fd, 1 << 20)
+            finally:
+                os.close(fd)
+            try:
+                if on(json.loads(raw.decode("utf-8", "replace"))):
+                    return True
+            except ValueError:
+                if name.startswith("settings") or b"G1" in raw:
+                    return True
+    return False
+
+
+def fetch_origin(timeout: float = 180) -> bool:
+    try:
+        return subprocess.run([*GIT_SAFE, "fetch", "-q", "origin", "main"], cwd=REPO, capture_output=True,
+                              timeout=max(10, timeout)).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def protected_changes(before: str) -> list[str] | None:
+    """Owner-only harness paths changed between `before` and origin/main (what agy pushed), both sides of
+    renames included. Runs against the host checkout's object store with hooks and fsmonitor disabled.
+    None when origin could not be fetched (callers fail closed)."""
+    if not fetch_origin():
+        return None
+    p = subprocess.run([*GIT_SAFE, "diff", "--name-only", "--no-renames", "-z", before, "origin/main"],
+                       cwd=REPO, capture_output=True, text=True)
+    if p.returncode:
+        return None
+    names = [n for n in p.stdout.split("\0") if n]
+    return sorted({n for n in names if n.startswith(PROTECTED) or n in PROTECTED or
+                   n.rsplit("/", 1)[-1] in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")})
+
+
+def origin_head() -> str:
+    """origin/main after a successful fetch, else '' (callers treat that as 'cannot verify')."""
+    if not fetch_origin():
+        return ""
+    return subprocess.run([*GIT_SAFE, "rev-parse", "origin/main"], cwd=REPO, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def sync_agy_clone() -> bool:
+    """Fast-forward agy's clone to origin/main before a session (it keeps its own dirty work otherwise)."""
+    try:
+        return subprocess.run(jail(["sh", "-c", "git fetch -q origin && git merge -q --ff-only origin/main && "
+                                                "git submodule update -q --init -- pts/third_party"]),
+                              cwd=AGY_HOME, env=env("agy/sync"), capture_output=True,
+                              timeout=max(1, min(600, seconds_left(RUN_UNTIL)))).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def agy_mismatch(event: dict, model: str) -> str | None:
+    if event.get("event") != "init":
+        return None
+    init = event.get("init")
+    got = init.get("model") if isinstance(init, dict) else None
+    return None if got == model.split("/", 1)[1] else str(got or "<missing>")[:80]
+
+
+def agy_event(event: dict, model: str, saw_init: bool) -> str:
+    """Classify one agy stream event: 'init' (model confirmed), 'result', '' (ignore) or a failure
+    reason. Any event before a matching init is a failure: the model must be confirmed first."""
+    kind = event.get("event")
+    if kind == "init":
+        m = agy_mismatch(event, model)
+        return f"unapproved model {m}" if m else "init"
+    if not saw_init:
+        return f"{str(kind)[:40]} event before model confirmation"
+    return "result" if kind == "result" else ""
+
+
+def agy_result(event: dict) -> dict | None:
+    """agy's final event in the shape the driver uses for Claude Code results."""
+    if event.get("event") != "result":
+        return None
+    r = event.get("result")
+    r = r if isinstance(r, dict) else {"status": "ERROR", "error": f"malformed result: {str(r)[:200]}"}
+    ok = r.get("status") == "SUCCESS"
+    text = r.get("response") if ok else (r.get("error") or r.get("response") or r.get("status") or "")
+    return {"type": "result", "subtype": "success" if ok else "error", "is_error": not ok,
+            "result": str(text or "")[:4000], "agy": {k: r.get(k) for k in ("status", "conversation_id",
+                                                                          "num_turns", "finished_reason")}}
+
+
+def agy_usage() -> dict | None:
+    """agy's provider quota, read inside the jail (agy state under ~/.gemini is agent-writable)."""
+    try:
+        ensure_bus()
+        p = subprocess.run(jail(["agy", "usage", "--json"]), cwd=AGY_HOME, env=env("agy/usage"), capture_output=True,
+                           text=True, timeout=max(1, min(60, seconds_left(RUN_UNTIL))))
+        d = json.loads(p.stdout)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        return None
+
+
+def agy_credits() -> int | None:
+    """AI-credit balance from `agy -p /credits` (no inference), or None if unreadable."""
+    try:
+        ensure_bus()
+        p = subprocess.run(jail(["agy", "-p", "/credits"]), cwd=AGY_HOME, env=env("agy/credits"),
+                           capture_output=True, text=True, timeout=max(1, min(60, seconds_left(RUN_UNTIL))))
+        m = re.search(r"Remaining credits\s+(\d+)", p.stdout)
+        return int(m.group(1)) if m else None
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return None
+
+
+def agy_exhausted_reset(usage: dict | None, now: float | None = None) -> float | None:
+    """Reset time (+60 s, at least 15 min ahead) when agy's Claude quota group has an exhausted window.
+    Owner 2026-12-21/24: no local weekly/5-hour pacing for this model; only the provider's own limits.
+    Malformed data counts as no information."""
+    from datetime import datetime
+    now = time.time() if now is None else now
+    d = lambda x: x if isinstance(x, dict) else {}
+    groups = d(d(d(usage).get("command")).get("data")).get("groups")
+    resets = []
+    for g in groups if isinstance(groups, list) else []:
+        if "claude" not in str(d(g).get("name", "")).lower():
+            continue
+        buckets = d(g).get("buckets")
+        for b in buckets if isinstance(buckets, list) else []:
+            try:
+                left = float(d(b).get("remaining_fraction"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if left > 0.001:
+                continue
+            try:
+                resets.append(datetime.fromisoformat(str(d(b).get("reset_time")).replace("Z", "+00:00")).timestamp())
+            except (ValueError, OverflowError, OSError):
+                resets.append(now + 3600)
+    return clamp_reset(max(resets) + 60, now) if resets else None
+
+
+def session_timeout(model: str) -> float:
+    """Shorter agy sessions when a Claude account leads the chain, so the driver returns to it."""
+    return FALLBACK_SESSION_TIMEOUT if is_agy(model) and is_claude(CHAIN[0][0]) else SESSION_TIMEOUT
 
 
 def parse_event(line: str) -> dict | None:
@@ -285,6 +635,9 @@ def budget_ok(win: dict | None, now: float | None = None) -> tuple[bool, str, fl
 
 
 def is_content_refusal(event: dict) -> bool:
+    if "agy" in event and event.get("is_error"):  # normalised agy result (agy_result)
+        text = str(event.get("result", "")).lower()
+        return any(s in text for s in ("flagged for possible", "content policy", "safety policy", "policy violation"))
     message = event.get("message")
     if not isinstance(message, dict) or message.get("model") != "<synthetic>":
         return False
@@ -315,9 +668,17 @@ def pause_for(seconds: float) -> None:
 
 
 def complete() -> bool:
+    plan, done = PLAN.read_text(), DONE.is_file()
+    if any(is_agy(m) for m, _ in CHAIN):  # agy pushes from its own clone: read progress from origin/main
+        show = lambda f: subprocess.run([*GIT_SAFE, "show", f"origin/main:{f}"], cwd=REPO, capture_output=True,
+                                        text=True)
+        p = show(str(PLAN.relative_to(REPO)))
+        if p.returncode == 0:
+            plan = p.stdout
+            done = show(str(DONE.relative_to(REPO))).returncode == 0
     if TASK_SCOPE:
-        return not scoped_tasks_open(PLAN.read_text(), TASK_SCOPE)
-    return DONE.is_file() and not has_open_tasks(PLAN.read_text())
+        return not scoped_tasks_open(plan, TASK_SCOPE)
+    return done and not has_open_tasks(plan)
 
 
 def log(text: str) -> None:
@@ -355,17 +716,72 @@ def stop_group(p: subprocess.Popen) -> None:
         pass
 
 
+def stopped(n: int, model: str, reason: str) -> dict:
+    """A run_once report for a session the driver refused to start or must pause after."""
+    return {"session": n, "rc": None, "model": model, "model_mismatch": False, "limited": False, "reset_at": None,
+            "over_budget": False, "progressed": False, "result": None, "log": "", "pause": reason}
+
+
+VERIFIED = ROOT / "agy-verified-origin"   # last origin/main commit whose harness paths were checked
+
+
+def verify_origin(n: int, model: str) -> tuple[str, dict | None]:
+    """Before any session in a chain that includes agy: origin/main must be fetchable, and every change to
+    it since the last verified commit must leave the owner-only harness paths alone. Returns
+    (origin_head, None) when fine, else ('', report-to-return). Runs before Claude sessions too, because
+    they pull agy's pushes into the owner checkout and execute them unsandboxed."""
+    head = origin_head()
+    if not head:
+        log("agy: cannot fetch origin; cooling down 15 min")
+        return "", {**stopped(n, model, ""), "limited": True, "reset_at": time.time() + 900}
+    verified = VERIFIED.read_text().strip() if VERIFIED.exists() else head
+    if verified != head:
+        touched = protected_changes(verified)
+        if touched is None:
+            return "", {**stopped(n, model, ""), "limited": True, "reset_at": time.time() + 900}
+        if touched:  # fail closed: whoever pushed it, the owner reviews harness changes
+            (ROOT / "PAUSE").touch()
+            return "", stopped(n, model, f"origin/main changed owner-only harness paths {touched} since "
+                                         f"{verified[:10]}; review, then write the new commit to {VERIFIED}")
+    VERIFIED.write_text(head + "\n")
+    return head, None
+
+
 def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> dict:
     ROOT.mkdir(parents=True, exist_ok=True)
     path = ROOT / f"session-{n:04d}-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
-    before = git_head()
+    deadline = time.time() + timeout
     result = None
     last = ""
     mismatch = False
+    saw_init = False
+    credits_before = None
     reset_at = None
     over_budget = False
-    p = subprocess.Popen(cmd(model), cwd=REPO, env=env(model), stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, start_new_session=True)
+    if any(is_agy(m) for m, _ in CHAIN):
+        head, stop = verify_origin(n, model)
+        if stop:
+            return stop
+    if is_agy(model):
+        before = head
+        if credits_enabled():
+            (ROOT / "PAUSE").touch()
+            return stopped(n, model, "agy settings enable useG1Credits (paid AI-credit overage)")
+        credits_before = agy_credits()
+        try:
+            ensure_bus()
+            if not sync_agy_clone():
+                log("agy: clone could not fast-forward to origin/main; continuing on its current branch")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            log(f"agy sandbox setup failed: {type(exc).__name__}: {exc}")
+            return {**stopped(n, model, ""), "limited": True, "reset_at": time.time() + 900}
+    else:
+        before = git_head()
+    if not seconds_left(RUN_UNTIL):  # setup ran past the authorised window: start no inference
+        return stopped(n, model, "")
+    timeout = max(1, min(deadline, time.time() + seconds_left(RUN_UNTIL)) - time.time())
+    p = subprocess.Popen(cmd(model), cwd=AGY_HOME if is_agy(model) else REPO, env=env(model),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     assert p.stdout is not None
     timer = threading.Timer(timeout, lambda: stop_group(p))
     timer.daemon = True
@@ -388,7 +804,7 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
 
     if is_claude(model):
         threading.Thread(target=watch_budget, daemon=True).start()
-    log(f"session {n} started {model} xhigh max_turns={MAX_TURNS}; log={path.name}")
+    log(f"session {n} started {model} {effort(model)} max_turns={MAX_TURNS}; log={path.name}")
     try:
         with path.open("wb") as f:
             for raw in iter(p.stdout.readline, b""):
@@ -397,6 +813,24 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
                 d = parse_event(raw.decode("utf-8", "replace"))
                 if not d:
                     continue
+                if is_agy(model):
+                    verdict = agy_event(d, model, saw_init)
+                    if verdict == "init":
+                        saw_init = True
+                    elif verdict == "result":
+                        result = agy_result(d)
+                        if is_content_refusal(result):
+                            with (ROOT / "content-refusals.jsonl").open("a") as rf:
+                                rf.write(json.dumps({"session": n, "event": result}) + "\n")
+                            (ROOT / "PAUSE").touch()
+                            log("Upstream content refusal recorded. Pausing to preserve the checkpoint; "
+                                "do not retry the refused scope.")
+                    elif verdict:
+                        mismatch = True
+                        log(f"STOP: agy model check failed: {verdict!r}")
+                        stop_group(p)
+                        break
+                    continue  # Claude-format handlers never see agy output
                 if d.get("type") == "result":
                     result = d
                 if d.get("type") == "assistant" and isinstance(d.get("message"), dict):
@@ -418,7 +852,7 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
                 m = unapproved_model(d, model)
                 if m:
                     mismatch = True
-                    log(f"STOP: unapproved model reported: {m}")
+                    log(f"STOP: unapproved model reported: {m!r}")
                     stop_group(p)
                     break
                 if is_content_refusal(d):
@@ -436,13 +870,33 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
         if p.poll() is None:
             stop_group(p)
     over_budget = over_budget or bool(budget_hit)
+    pause = ""
+    after = before
+    if is_agy(model):
+        after = origin_head()
+        touched = protected_changes(before) if after else None
+        if touched is None:  # can't verify the push now; the next session re-checks from VERIFIED
+            log("agy: post-session origin check failed; it will be re-run from the last verified commit")
+            after = before
+        elif touched:
+            (ROOT / "PAUSE").touch()
+            pause = f"agy pushed changes to owner-only harness paths {touched}; review before resuming"
+        else:
+            VERIFIED.write_text(after + "\n")
+        credits_after = agy_credits()
+        if credits_before is not None and credits_after is not None and credits_after < credits_before:
+            (ROOT / "PAUSE").touch()
+            pause = pause or f"agy AI-credit balance fell {credits_before} -> {credits_after}; paid overage was used"
     text = str((result or {}).get("result", "")) + " " + last
     limited = bool(reset_at) or bool(result and result.get("is_error") and LIMIT_RE.search(text))
+    if is_agy(model) and not reset_at and (limited or (result or {}).get("is_error")):
+        reset_at = agy_exhausted_reset(agy_usage())
+        limited = limited or bool(reset_at)
     report = {
-        "session": n, "rc": p.returncode, "model": model, "model_mismatch": mismatch,
-        "limited": limited, "reset_at": reset_at, "over_budget": over_budget,
-        "progressed": git_head() != before, "result": result,
-        "duration_hint": "see result.duration_ms", "log": str(path),
+        "session": n, "rc": p.returncode, "model": model, "model_mismatch": mismatch or (is_agy(model) and not saw_init),
+        "limited": limited, "reset_at": clamp_reset(reset_at), "over_budget": over_budget,
+        "progressed": (after != before) if is_agy(model) else git_head() != before, "result": result,
+        "duration_hint": "see result.duration_ms", "log": str(path), "pause": pause,
     }
     log(f"session {n} ended model={model} rc={p.returncode} progressed={report['progressed']} "
         f"limited={limited} result={result.get('subtype') if result else 'missing'}")
@@ -453,7 +907,21 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
 LAST_WINDOWS: dict = {}
 
 
+def clamp_reset(t: object, now: float | None = None) -> float | None:
+    """A provider reset time as a sane epoch (15 min .. 8 days ahead), or None if absent/unusable."""
+    now = time.time() if now is None else now
+    try:
+        t = float(t)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if t != t or t in (float("inf"), float("-inf")):
+        return None
+    return min(max(t, now + 900), now + 8 * DAY)
+
+
 def probe(model: str) -> tuple[bool, str]:
+    if is_agy(model):
+        return probe_agy(model)
     try:
         p = subprocess.run(["claude", "-p", "Reply exactly ok", "--model", model,
                             "--effort", "low", "--max-turns", "1", "--output-format", "stream-json",
@@ -478,6 +946,32 @@ def probe(model: str) -> tuple[bool, str]:
         return False, type(exc).__name__
 
 
+def probe_agy(model: str) -> tuple[bool, str]:
+    reset = agy_exhausted_reset(agy_usage())
+    if reset:
+        return False, f"agy Claude quota exhausted until {time.strftime('%m-%d %H:%M', time.localtime(reset))}"
+    try:
+        ensure_bus()
+        p = subprocess.run(jail(["agy", "-p", "Reply exactly ok", *agy_args(model)]), cwd=AGY_HOME, env=env(model),
+                           capture_output=True, text=True, timeout=max(1, min(180, seconds_left(RUN_UNTIL))))
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return False, type(exc).__name__
+    result, saw_init = None, False
+    for line in p.stdout.splitlines():
+        d = parse_event(line)
+        if not d:
+            continue
+        verdict = agy_event(d, model, saw_init)
+        if verdict == "init":
+            saw_init = True
+        elif verdict == "result":
+            result = agy_result(d)
+        elif verdict:
+            return False, f"probe: {verdict}"
+    ok = p.returncode == 0 and saw_init and bool(result) and not result["is_error"]
+    return ok, (str((result or {}).get("result", "")) + p.stderr[-300:])
+
+
 def fallback_sessions_today(model: str) -> int:
     today = time.strftime("%Y-%m-%d")
     log_path = ROOT / "driver.log"
@@ -492,8 +986,7 @@ def pick_model(cooldown: dict, notes: list | None = None) -> str | None:
     for model, _ in CHAIN:
         if cooldown.get(model, 0) > time.time():
             continue
-        if (not is_claude(model) and FALLBACK_SESSIONS_PER_DAY > 0
-                and fallback_sessions_today(model) >= FALLBACK_SESSIONS_PER_DAY):
+        if fallback_capped(model):
             if notes is not None:
                 notes.append(f"{model}: {FALLBACK_SESSIONS_PER_DAY} sessions today already")
             continue
@@ -501,6 +994,15 @@ def pick_model(cooldown: dict, notes: list | None = None) -> str | None:
             w = claude_usage()
             if w:
                 LAST_WINDOWS[model] = w
+            stale = LAST_WINDOWS.get(model) or {}
+            LAST_WINDOWS[model] = {k: v for k, v in stale.items() if not v[1] or v[1] > time.time()}
+            fine, why, retry = budget_ok(LAST_WINDOWS.get(model))
+            if not fine:  # don't spend a probe on an account that is over its paced share
+                cooldown[model] = retry
+                log(f"budget: {model} paused until {time.strftime('%m-%d %H:%M', time.localtime(retry))} ({why})")
+                if notes is not None:
+                    notes.append(f"{model}: {why}, resumes {time.strftime('%a %H:%M', time.localtime(retry))}")
+                continue
         ok, txt = probe(model)
         if ok and is_claude(model):
             fine, why, retry = budget_ok(LAST_WINDOWS.get(model))
@@ -512,10 +1014,19 @@ def pick_model(cooldown: dict, notes: list | None = None) -> str | None:
                 continue
         if ok:
             return model
-        wait = 3600 if LIMIT_RE.search(txt) else 900
+        reset = agy_exhausted_reset(agy_usage()) if is_agy(model) else None
+        wait = (reset - time.time()) if reset else (3600 if LIMIT_RE.search(txt) else 900)
+        wait = max(900, wait)
         cooldown[model] = time.time() + wait
-        log(f"probe failed for {model}; cooldown {wait // 60} min :: {txt[:160]!r}")
+        log(f"probe failed for {model}; cooldown {int(wait) // 60} min :: {txt[:160]!r}")
     return None
+
+
+def fallback_capped(model: str) -> bool:
+    """Per-day session cap for proxy fallbacks without a utilization signal. agy reports its own
+    quota and the owner exempted it from local allowances, so it is never capped here."""
+    return (not is_claude(model) and not is_agy(model) and FALLBACK_SESSIONS_PER_DAY > 0
+            and fallback_sessions_today(model) >= FALLBACK_SESSIONS_PER_DAY)
 
 
 def main() -> None:
@@ -528,16 +1039,25 @@ def main() -> None:
         cooldown: dict[str, float] = {}
         current = None
         none_notified = False
+        if any(is_agy(m) for m, _ in CHAIN) and RUN_UNTIL is None:
+            notify("agy is in the model chain but PTS_HARDENING_UNTIL is unset; refusing to start without a deadline.")
+            return
         proxy_budget = (f"{FALLBACK_SESSIONS_PER_DAY} sessions/day" if FALLBACK_SESSIONS_PER_DAY > 0
                         else "no local session cap")
-        notify("Hardening driver started: " + " -> ".join(m for m, _ in CHAIN) + ", "
-               f"xhigh, {MAX_TURNS} turns/session; proxy budget: {proxy_budget}")
+        until = time.strftime(" until %a %d %b %H:%M", time.localtime(RUN_UNTIL)) if RUN_UNTIL else ""
+        notify("Hardening driver started: " + " -> ".join(f"{m} ({effort(m)})" for m, _ in CHAIN) +
+               f", {MAX_TURNS} turns/session; proxy budget: {proxy_budget}{until}")
         while seconds_left(RUN_UNTIL) and not complete():
             if (ROOT / "PAUSE").exists():
                 pause_for(60)
                 continue
             notes: list = []
-            model = pick_model(cooldown, notes)
+            try:
+                model = pick_model(cooldown, notes)
+            except Exception as exc:  # never let one bad probe/usage reply kill the driver
+                log(f"model selection failed: {type(exc).__name__}: {str(exc)[:200]!r}; retrying in 15 min")
+                pause_for(900)
+                continue
             remaining = seconds_left(RUN_UNTIL)
             if not remaining:
                 break
@@ -555,9 +1075,19 @@ def main() -> None:
                 current = model
             n += 1
             state.write_text(json.dumps({"sessions": n, "model": model}))
-            r = run_once(n, model, timeout=min(SESSION_TIMEOUT, remaining))
+            try:
+                r = run_once(n, model, timeout=min(session_timeout(model), remaining))
+            except Exception as exc:  # fail closed: an unexpected error pauses rather than crash-looping
+                (ROOT / "PAUSE").touch()
+                notify(f"Paused: session {n} ({model}) raised {type(exc).__name__}: {str(exc)[:200]!r}. "
+                       "Checkpoint kept; no further inference started.")
+                continue
             if not seconds_left(RUN_UNTIL):
                 break
+            if r.get("pause"):
+                (ROOT / "PAUSE").touch()
+                notify(f"Paused: {r['pause']}. No further inference started.")
+                continue
             if r["model_mismatch"]:
                 (ROOT / "PAUSE").touch()
                 notify("Paused: a model outside the approved chain was reported. No further inference started.")
@@ -570,7 +1100,7 @@ def main() -> None:
                        f"{time.strftime('%a %H:%M', time.localtime(cooldown[model]))}.")
                 continue
             if r["limited"]:
-                until = r["reset_at"] or time.time() + 3600
+                until = clamp_reset(r["reset_at"]) or time.time() + 3600
                 cooldown[model] = until
                 log(f"{model} limited; cooldown until {time.strftime('%m-%d %H:%M', time.localtime(until))}")
                 continue
@@ -592,4 +1122,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    def _term(signum, frame):  # stop the session group and bus proxy when systemd or a user stops us
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, _term)
+    try:
+        main()
+    finally:
+        stop_bus()
