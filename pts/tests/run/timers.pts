@@ -1,13 +1,14 @@
 // Timers (D-114): order by delay, then creation; microtasks after each callback;
 // intervals, clearing, arguments, nesting, immediates after timers within a callback.
 // Timers of different lists are never due at the same time: Node orders those by
-// sub-millisecond differences in when they were made.
+// sub-millisecond differences in when they were made. Lists are due at least 8 ms apart, so
+// that a pause of a busy host between two of these lines doesn't reorder them.
 const log: string[] = [];
-setTimeout(() => log.push("60"), 60);
-setTimeout(() => log.push("10"), 10);
-setTimeout(() => log.push("10 again"), 10);
-setTimeout((a: number, b: string) => log.push(`args ${a} ${b}`), 40, 7, "x");
-const cancelled = setTimeout(() => log.push("never"), 15);
+setTimeout(() => log.push("60"), 240);
+setTimeout(() => log.push("10"), 40);
+setTimeout(() => log.push("10 again"), 40);
+setTimeout((a: number, b: string) => log.push(`args ${a} ${b}`), 160, 7, "x");
+const cancelled = setTimeout(() => log.push("never"), 60);
 clearTimeout(cancelled);
 clearTimeout(undefined);
 let ticks = 0;
@@ -15,17 +16,17 @@ const interval = setInterval(() => {
   ticks++;
   log.push(`tick ${ticks}`);
   if (ticks === 3) clearInterval(interval);
-}, 6);
+}, 24);
 setTimeout(() => {
   log.push("timer A");
   Promise.resolve().then(() => log.push("microtask after A"));
   queueMicrotask(() => log.push("queued after A"));
   setImmediate(() => log.push("immediate from A"));
   setTimeout(() => log.push("timer from A"), 0);
-}, 80);
+}, 320);
 setTimeout(() => {
   console.log(log.join("\n"));
-}, 150);
+}, 600);
 queueMicrotask(() => log.push("first microtask"));
 Promise.resolve().then(() => log.push("promise microtask"));
 log.push("sync end");
