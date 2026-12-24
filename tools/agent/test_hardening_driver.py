@@ -260,6 +260,33 @@ class ClaudeAccountAndAgyTests(unittest.TestCase):
                 self.assertTrue(driver.fallback_capped("grok-4.7"))
                 self.assertFalse(driver.fallback_capped("agy/claude-opus-5-5-high"))
 
+    def test_neon_draws_on_the_gemini_quota_group(self):
+        from unittest.mock import patch
+        chain = driver.model_chain("agy/gemini-4-neon-xhigh")
+        self.assertEqual(chain, [("agy/gemini-4-neon-xhigh", False)])
+        self.assertEqual(driver.effort("agy/gemini-4-neon-xhigh"), "xhigh")
+        self.assertEqual(driver.effort("agy/claude-opus-5-5-high"), "high")
+        with patch.object(driver, "CHAIN", chain):
+            args = driver.cmd("agy/gemini-4-neon-xhigh")
+            self.assertEqual(args[args.index("--model") + 1], "gemini-4-neon-xhigh")
+            self.assertEqual(driver.session_timeout("agy/gemini-4-neon-xhigh"), driver.SESSION_TIMEOUT)
+        usage = {"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [{"remaining_fraction": 0.9, "reset_time": "2026-12-27T15:00:16Z"}]},
+            {"name": "Claude and GPT models", "buckets": [{"remaining_fraction": 0, "reset_time": "2026-12-27T15:05:40Z"}]}]}}}
+        now = 1798080000.0
+        self.assertIsNone(driver.agy_exhausted_reset(usage, now, group=driver.agy_quota_group("agy/gemini-4-neon-xhigh")))
+        self.assertIsNotNone(driver.agy_exhausted_reset(usage, now, group=driver.agy_quota_group("agy/claude-opus-5-5-high")))
+        reset = 1798383616.0                                   # weekly window ends 2026-12-27 23:00 HKT
+        week = lambda left: {"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": left, "reset_time": "2026-12-27T15:00:16Z"}]}]}}}
+        day4 = reset - driver.WEEK + 3 * driver.DAY + 3600     # day 4: 4/7 = 57% allowed
+        self.assertTrue(driver.agy_paced("agy/gemini-4-neon-xhigh", week(0.9), day4)[0])
+        ok, why, retry = driver.agy_paced("agy/gemini-4-neon-xhigh", week(0.4), day4)   # 60% used
+        self.assertFalse(ok)
+        self.assertEqual(retry, reset - driver.WEEK + 4 * driver.DAY + 60)   # day 5's share covers 60%
+        self.assertTrue(driver.agy_paced("agy/claude-opus-5-5-high", week(0.0), day4)[0])  # owner exemption
+        self.assertTrue(driver.agy_paced("agy/gemini-4-neon-xhigh", {"junk": 1}, day4)[0])
+
     def test_agy_events_normalise_to_driver_results(self):
         model = "agy/claude-opus-5-5-high"
         init = {"event": "init", "init": {"model": "claude-opus-5-5-high"}}

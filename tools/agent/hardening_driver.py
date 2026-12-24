@@ -29,6 +29,7 @@ DEFAULT_CHAIN = [  # (model id, via CLIProxyAPI) in priority order
 PINNED = {
     "claude-bryan/claude-opus-5-6": True,   # Claude Code through CLIProxyAPI, claude-bryan account only
     "agy/claude-opus-5-5-high": False,      # Antigravity CLI (agy) with its own Google login
+    "agy/gemini-4-neon-xhigh": False,       # owner 2026-12-24 10:00: "continue on gemini neon"
 }
 
 
@@ -149,7 +150,13 @@ def is_agy(model: str) -> bool:
 
 
 def effort(model: str) -> str:
-    return "high" if is_agy(model) else "xhigh"  # the agy model id fixes its effort (-high)
+    """agy model ids fix their effort with a suffix (-high, -xhigh)."""
+    return model.rsplit("-", 1)[-1] if is_agy(model) else "xhigh"
+
+
+def agy_quota_group(model: str) -> str:
+    """agy usage group a model draws on: Claude/GPT share one, Gemini models the other."""
+    return "gemini" if "gemini" in model else "claude"
 
 
 AGENT_PROMPTS = {
@@ -473,8 +480,39 @@ def agy_credits() -> int | None:
         return None
 
 
-def agy_exhausted_reset(usage: dict | None, now: float | None = None) -> float | None:
-    """Reset time (+60 s, at least 15 min ahead) when agy's Claude quota group has an exhausted window.
+def agy_paced(model: str, usage: dict | None, now: float | None = None) -> tuple[bool, str, float]:
+    """Owner's standing rule (2026-12-08): no model may pass its daily share of a weekly limit (day d of
+    the window allows d/7, cumulative). The owner exempted only agy's Claude models (2026-12-21), so this
+    applies to Gemini models. Returns (ok, reason, retry_at); no readable weekly bucket counts as ok."""
+    from datetime import datetime
+    now = time.time() if now is None else now
+    if agy_quota_group(model) == "claude":
+        return True, "owner exempted agy Claude models from local pacing", now
+    d = lambda x: x if isinstance(x, dict) else {}
+    groups = d(d(d(usage).get("command")).get("data")).get("groups")
+    for g in groups if isinstance(groups, list) else []:
+        if agy_quota_group(model) not in str(d(g).get("name", "")).lower():
+            continue
+        for b in d(g).get("buckets") if isinstance(d(g).get("buckets"), list) else []:
+            if d(b).get("window") != "weekly":
+                continue
+            try:
+                used = 1 - float(d(b).get("remaining_fraction"))
+                reset = datetime.fromisoformat(str(d(b).get("reset_time")).replace("Z", "+00:00")).timestamp()
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+            start = reset - WEEK
+            day = min(7, max(1, int((now - start) // DAY) + 1))
+            if used < day / 7:
+                return True, f"weekly {used:.0%} < daily share {day / 7:.0%}", now
+            need = min(7, int(used * 7) + 1)
+            retry = reset + 60 if used >= 1 or need > 7 else start + (need - 1) * DAY + 60
+            return False, f"weekly {used:.0%} >= daily share {day / 7:.0%}", clamp_reset(retry, now) or now + 3600
+    return True, "no weekly bucket", now
+
+
+def agy_exhausted_reset(usage: dict | None, now: float | None = None, group: str = "claude") -> float | None:
+    """Reset time (+60 s, at least 15 min ahead) when the model's agy quota group has an exhausted window.
     Owner 2026-12-21/24: no local weekly/5-hour pacing for this model; only the provider's own limits.
     Malformed data counts as no information."""
     from datetime import datetime
@@ -483,7 +521,7 @@ def agy_exhausted_reset(usage: dict | None, now: float | None = None) -> float |
     groups = d(d(d(usage).get("command")).get("data")).get("groups")
     resets = []
     for g in groups if isinstance(groups, list) else []:
-        if "claude" not in str(d(g).get("name", "")).lower():
+        if group not in str(d(g).get("name", "")).lower():
             continue
         buckets = d(g).get("buckets")
         for b in buckets if isinstance(buckets, list) else []:
@@ -804,6 +842,16 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
 
     if is_claude(model):
         threading.Thread(target=watch_budget, daemon=True).start()
+    elif is_agy(model) and agy_quota_group(model) != "claude":
+        def watch_share() -> None:  # stop a Gemini session once its weekly daily share is spent
+            while not stop_watch.wait(USAGE_POLL):
+                fine, why, _ = agy_paced(model, agy_usage())
+                if not fine:
+                    budget_hit.append({})
+                    log(f"STOP: agy {why}; ending the session (work is committed slice by slice)")
+                    stop_group(p)
+                    return
+        threading.Thread(target=watch_share, daemon=True).start()
     log(f"session {n} started {model} {effort(model)} max_turns={MAX_TURNS}; log={path.name}")
     try:
         with path.open("wb") as f:
@@ -890,7 +938,7 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
     text = str((result or {}).get("result", "")) + " " + last
     limited = bool(reset_at) or bool(result and result.get("is_error") and LIMIT_RE.search(text))
     if is_agy(model) and not reset_at and (limited or (result or {}).get("is_error")):
-        reset_at = agy_exhausted_reset(agy_usage())
+        reset_at = agy_exhausted_reset(agy_usage(), group=agy_quota_group(model))
         limited = limited or bool(reset_at)
     report = {
         "session": n, "rc": p.returncode, "model": model, "model_mismatch": mismatch or (is_agy(model) and not saw_init),
@@ -947,9 +995,13 @@ def probe(model: str) -> tuple[bool, str]:
 
 
 def probe_agy(model: str) -> tuple[bool, str]:
-    reset = agy_exhausted_reset(agy_usage())
+    usage = agy_usage()
+    reset = agy_exhausted_reset(usage, group=agy_quota_group(model))
     if reset:
-        return False, f"agy Claude quota exhausted until {time.strftime('%m-%d %H:%M', time.localtime(reset))}"
+        return False, f"agy {agy_quota_group(model)} quota exhausted until {time.strftime('%m-%d %H:%M', time.localtime(reset))}"
+    fine, why, retry = agy_paced(model, usage)
+    if not fine:
+        return False, f"daily share: {why}; resumes {time.strftime('%m-%d %H:%M', time.localtime(retry))}"
     try:
         ensure_bus()
         p = subprocess.run(jail(["agy", "-p", "Reply exactly ok", *agy_args(model)]), cwd=AGY_HOME, env=env(model),
@@ -1014,7 +1066,7 @@ def pick_model(cooldown: dict, notes: list | None = None) -> str | None:
                 continue
         if ok:
             return model
-        reset = agy_exhausted_reset(agy_usage()) if is_agy(model) else None
+        reset = agy_exhausted_reset(agy_usage(), group=agy_quota_group(model)) if is_agy(model) else None
         wait = (reset - time.time()) if reset else (3600 if LIMIT_RE.search(txt) else 900)
         wait = max(900, wait)
         cooldown[model] = time.time() + wait
@@ -1093,10 +1145,12 @@ def main() -> None:
                 notify("Paused: a model outside the approved chain was reported. No further inference started.")
                 continue
             if r.get("over_budget"):
-                w = LAST_WINDOWS.get(model, {})
-                fine, why, retry = budget_ok(w)
+                if is_agy(model):
+                    fine, why, retry = agy_paced(model, agy_usage())
+                else:
+                    fine, why, retry = budget_ok(LAST_WINDOWS.get(model, {}))
                 cooldown[model] = retry if not fine else time.time() + 1800
-                notify(f"{model} reached the driver's cap ({why}); session stopped, Claude paused until "
+                notify(f"{model} reached its share ({why}); session stopped, paused until "
                        f"{time.strftime('%a %H:%M', time.localtime(cooldown[model]))}.")
                 continue
             if r["limited"]:
