@@ -497,17 +497,7 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 		return l.irTypeOrNone(l.typeOfSymbol(parent.Symbol()), consumer)
 	case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment:
 		if shorthandDefaultTarget(consumer) == nil {
-			if t := l.literalFieldType(parent); t != nil {
-				return t
-			}
-			if literal := parent.Parent; literal != nil && literal.Kind == ast.KindObjectLiteralExpression && l.madeLiterals[literal] == nil {
-				if name := parent.Name(); name != nil && (name.Kind == ast.KindIdentifier || name.Kind == ast.KindStringLiteral || name.Kind == ast.KindNumericLiteral) {
-					if ctx := l.contextualType(consumer); ctx != nil {
-						return l.irTypeOrNone(ctx, consumer)
-					}
-				}
-			}
-			return nil
+			return l.literalFieldType(parent)
 		}
 	case ast.KindArrayLiteralExpression:
 		contextual := l.contextualType(parent)
@@ -693,6 +683,43 @@ func throwTypeMismatch(target ir.Type) ir.Expr {
 	return &ir.Sequence{X: throw, Y: &ir.LeftOut{T: target}}
 }
 
+// isNewNullableArray reports whether node evaluates only to freshly created arrays (never
+// an aliased/kept array) or null/undefined, e.g. `(flag ? [new Sub()] : null)` or
+// `(xs.length > 0 ? xs.slice() : null)`.
+func (l *lowerer) isNewNullableArray(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	node = rightValue(node)
+	if l.isNewArray(node) {
+		return true
+	}
+	if init := l.singleUseConstInitializer(node); init != nil {
+		return l.isNewNullableArray(init)
+	}
+	switch node.Kind {
+	case ast.KindNullKeyword:
+		return true
+	case ast.KindIdentifier:
+		return isUndefined(node)
+	case ast.KindConditionalExpression:
+		cond := node.AsConditionalExpression()
+		return l.isNewNullableArray(cond.WhenTrue) && l.isNewNullableArray(cond.WhenFalse)
+	}
+	return false
+}
+
+// narrowedIncludes reports whether tsc's narrowed non-nullish IR type includes member m.
+func narrowedIncludes(narrowed, m ir.Type) bool {
+	if narrowed == nil {
+		return false
+	}
+	if u, ok := narrowed.(*ir.Union); ok {
+		return u.Has(m)
+	}
+	return narrowed == m
+}
+
 // rejectsKeptContainerCopy enforces D-094 when a non-nullish union member m in `||` or
 // `??` is a mutable container converting to a different container type in target: copying
 // a kept array, map, set or tuple would lose subsequent mutations, while raw aliasing is
@@ -712,16 +739,19 @@ func (l *lowerer) rejectsKeptContainerCopy(m, target ir.Type, wholeNode, leftNod
 		}
 		switch {
 		case isArray(m) && !isDynamicArray(m) && isArray(tm):
-			if (l.isNewArray(leftNode) || l.isReadOnlyArgument(consumer)) && !l.copiesInstanceElements(tm, wholeNode) {
+			if (l.isNewNullableArray(leftNode) || l.isReadOnlyArgument(consumer)) && !l.copiesInstanceElements(tm, wholeNode) {
 				continue
 			}
 			l.reportKeptCopy(m, tm, wholeNode)
 			return true
 		case isMap(m) && isMap(tm):
-			l.notSupportedYet(wholeNode, fmt.Sprintf("converting %s to %s is", m, tm))
-			return true
+			mm, tmMap := m.(*ir.MapType), tm.(*ir.MapType)
+			if mm.Record == tmMap.Record && (mm.Value == nil) == (tmMap.Value == nil) {
+				l.notSupportedYet(wholeNode, fmt.Sprintf("converting %s to %s is", m, tm))
+				return true
+			}
 		case isTuple(m) && (isTuple(tm) || isArray(tm)):
-			if isArray(tm) && (l.isNewArray(leftNode) || l.isReadOnlyArgument(consumer)) && !l.copiesInstanceElements(tm, wholeNode) {
+			if isArray(tm) && (l.isNewNullableArray(leftNode) || l.isReadOnlyArgument(consumer)) && !l.copiesInstanceElements(tm, wholeNode) {
 				continue
 			}
 			l.notSupportedYet(wholeNode, fmt.Sprintf("using a `%s` as a `%s` is", m, tm))
@@ -792,11 +822,12 @@ func (l *lowerer) keepShortCircuitValue(x ir.Expr, target ir.Type, falsy bool, w
 		return throwTypeMismatch(target)
 	}
 	if u, ok := x.Type().(*ir.Union); ok {
+		narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(leftNode)), leftNode)
 		allHeld := true
 		for _, m := range u.Members {
 			if m != ir.Null && m != ir.Undefined && !holdsMember(target, m) {
 				allHeld = false
-				if l.rejectsKeptContainerCopy(m, target, wholeNode, leftNode) {
+				if narrowedIncludes(narrowed, m) && l.rejectsKeptContainerCopy(m, target, wholeNode, leftNode) {
 					return nil
 				}
 			}

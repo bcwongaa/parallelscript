@@ -4035,18 +4035,36 @@ func (l *lowerer) asContextualInterface(node *ast.Node, x ir.Expr, y ir.Expr) (i
 	return &ir.ClassCast{X: x, To: iface}, &ir.ClassCast{X: y, To: iface}
 }
 
+// skipParensAndSatisfies unwraps parentheses and `satisfies` assertions, which have no
+// run-time effect on the value.
+func skipParensAndSatisfies(node *ast.Node) *ast.Node {
+	for {
+		node = ast.SkipParentheses(node)
+		if node.Kind == ast.KindSatisfiesExpression {
+			node = node.Expression()
+			continue
+		}
+		return node
+	}
+}
+
 // condition lowers an expression tested for truth: if and loop conditions, ?:, !, Boolean.
 // Any value can be tested, so s[i] keeps JS's undefined out of range (D-015), and short-
 // circuit / conditional expressions test truth directly without converting their unused
 // non-boolean value to tsc's narrowed type (e.g. `if (last && lo <= last[1] + 1)`).
 func (l *lowerer) condition(node *ast.Node) ir.Expr {
-	if x, ok := l.kept[node]; ok {
-		return l.truthOfExpr(x, node)
+	for {
+		if x, ok := l.kept[node]; ok {
+			return l.truthOfExpr(x, node)
+		}
+		switch node.Kind {
+		case ast.KindParenthesizedExpression, ast.KindSatisfiesExpression:
+			node = node.Expression()
+			continue
+		}
+		break
 	}
-	inner := ast.SkipParentheses(node)
-	if x, ok := l.kept[inner]; ok {
-		return l.truthOfExpr(x, inner)
-	}
+	inner := node
 	switch inner.Kind {
 	case ast.KindBinaryExpression:
 		expr := inner.AsBinaryExpression()
@@ -4128,7 +4146,7 @@ func (l *lowerer) conditionLogical(op ir.LogicalOp, left *ast.Node, right *ast.N
 // === isNullish(a) ? ToBoolean(b) : ToBoolean(a).
 func (l *lowerer) conditionNullish(left *ast.Node, right *ast.Node) ir.Expr {
 	var x ir.Expr
-	if inner := ast.SkipParentheses(left); l.isArrayElement(inner) || l.isTypedArrayElement(inner) || l.isStringElement(inner) || l.isRecordElement(inner) || ast.IsAccessExpression(inner) && l.isNarrowedDynamic(inner.Expression()) {
+	if inner := skipParensAndSatisfies(left); l.isArrayElement(inner) || l.isTypedArrayElement(inner) || l.isStringElement(inner) || l.isRecordElement(inner) || ast.IsAccessExpression(inner) && l.isNarrowedDynamic(inner.Expression()) {
 		x = l.valueExpression(inner)
 	} else {
 		x = l.expression(left)

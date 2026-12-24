@@ -313,6 +313,13 @@ func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallb
 // of type result (at node, for errors).
 func (l *lowerer) recordFallback(record ir.Expr, key ir.Expr, nullish bool, result ir.Type, node *ast.Node, fallback func(ir.Type) ir.Expr) ir.Expr {
 	mt := record.Type().(*ir.MapType)
+	if mt.Value == ir.Null || mt.Value == ir.Undefined || mt.Value == ir.Void {
+		otherwise := fallback(result)
+		if otherwise == nil {
+			return nil
+		}
+		return &ir.Sequence{X: &ir.Sequence{X: record, Y: key}, Y: otherwise}
+	}
 	value := l.newLocal("value", mt.Value)
 	ref := &ir.LocalRef{Local: value}
 	var found ir.Expr = &ir.MapCall{Op: ir.MapGetInto, Args: []ir.Expr{record, key, ref}, Map: mt}

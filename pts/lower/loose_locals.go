@@ -631,24 +631,71 @@ func (l *lowerer) placeType(node *ast.Node) ir.Type {
 }
 
 // literalFieldType is the type of the field that property, of an object literal, gives
-// a value of the shape or hash-map type objectLiteral makes it as (madeLiterals):
-// `column?: string` of an Agg for `{ kind, column }`, the value type of a
-// `Record<string, unknown>`; nil for a computed name, or a field that isn't a union
-// where tsc's type has one (a `Partial<Record<K, V>>`'s).
+// a value of the shape or hash-map type objectLiteral makes it as (madeLiterals, or the
+// exact same recordContext / literalType resolution when hoisted before objectLiteral
+// runs): `column?: string` of an Agg for `{ kind, column }`, the value type of a
+// `Record<string, unknown>`, or nil for a dynamic computed name on a non-record shape.
 func (l *lowerer) literalFieldType(property *ast.Node) ir.Type {
-	literal, name := property.Parent, property.Name()
-	if literal.Kind != ast.KindObjectLiteralExpression || name.Kind != ast.KindIdentifier && name.Kind != ast.KindStringLiteral && name.Kind != ast.KindNumericLiteral {
+	literal := property.Parent
+	if literal == nil || literal.Kind != ast.KindObjectLiteralExpression {
 		return nil
 	}
-	switch made := l.madeLiterals[literal].(type) {
-	case *ir.MapType:
-		return made.Value
-	case *ir.Class:
-		if field := made.Field(name.Text()); field != nil {
-			return field.Type
+	if made := l.madeLiterals[literal]; made != nil {
+		switch made := made.(type) {
+		case *ir.MapType:
+			return made.Value
+		case *ir.Class:
+			if field := l.writtenField(made, property); field != nil {
+				return field.Type
+			}
+		}
+		return nil
+	}
+	// Hoisted before objectLiteral runs: resolve the exact record or shape field type
+	// objectLiteral will make (quietly, without emitting diagnostics).
+	if rt := l.recordContext(literal); rt != nil {
+		var value ir.Type
+		l.quietly(func() bool {
+			if mt, _ := l.recordType(rt, literal); mt != nil {
+				value = mt.Value
+			}
+			return false
+		})
+		return value
+	}
+	var propName string
+	switch name := property.Name(); {
+	case name == nil:
+		return nil
+	case isIteratorName(name):
+		propName = memberName(property)
+	case name.Kind == ast.KindComputedPropertyName:
+		constant, ok := l.constantName(name)
+		if !ok {
+			return nil
+		}
+		propName = constant
+	default:
+		if sym := l.checker.GetSymbolAtLocation(name); sym != nil {
+			propName = sym.Name
+		} else {
+			propName = name.Text()
 		}
 	}
-	return nil // not being made by objectLiteral (a value read before a yield)
+	lit := l.literalType(literal)
+	prop := l.checker.GetPropertyOfType(lit, propName)
+	if prop == nil || prop.Flags&ast.SymbolFlagsMethod != 0 {
+		return nil
+	}
+	var fieldType ir.Type
+	l.quietly(func() bool {
+		fieldType = l.propertyType(prop, literal)
+		if fieldType != nil && prop.Flags&ast.SymbolFlagsOptional != 0 {
+			fieldType = l.withUndefined(fieldType)
+		}
+		return false
+	})
+	return fieldType
 }
 
 // callsProgramFunction reports whether call calls a function of the program, not a
