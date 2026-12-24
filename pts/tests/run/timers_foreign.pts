@@ -28,12 +28,13 @@ const remote = await parallel setTimeout(() => console.log("remote fired"), 1000
 clearTimeout(remote);
 console.log("remote cleared");
 
-// refresh from another loop: the timer still fires once.
+// refresh from another loop: the timer still fires once. Its delay is long, since a refresh
+// that came after it had fired would set it again (D-245).
 let refreshedRuns = 0;
 const refreshed = setTimeout(() => {
   refreshedRuns++;
   console.log("refreshed fired", refreshedRuns);
-}, 30);
+}, 500);
 await parallel refreshed.refresh();
 
 // expect:

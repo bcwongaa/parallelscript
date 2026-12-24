@@ -65,6 +65,7 @@ var (
 		"/run/generic_fallback_spares_unrelated_overloaded_call_site.pts",
 		"/run/generic_fallback_spares_unrelated_overloaded_constant_key_site.pts",
 		"/run/generic_fallback_spares_unrelated_overloaded_demand_sites.pts",
+		"/run/generic_fallback_spares_unrelated_overloaded_keyed_call_site.pts",
 		"/run/generic_fallback_spares_unrelated_optional_call_site.pts",
 		"/run/generic_fallback_spares_unrelated_several.pts",
 		"/run/generic_fallback_blames_the_trial_whose_code_failed.pts", "/run/generic_fallback_keeps_own_call_beside_failed_body.pts",

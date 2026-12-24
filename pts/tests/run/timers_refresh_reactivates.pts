@@ -1,0 +1,55 @@
+// refresh() of a setTimeout that has fired sets it again (C135, D-245), as Node's does: in
+// its own callback, after it and with its arguments. A cleared timer stays cleared.
+const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
+// All at once, so that each has the whole wait to fire too often or too seldom.
+async function count(name: string, set: (fired: () => number) => void): Promise<string> {
+  let n = 0;
+  set(() => ++n);
+  await wait(500);
+  return `${name}: ${n}`;
+}
+const counts = await Promise.all([
+  count("in its callback", (fired) => { const t = setTimeout(() => { if (fired() < 3) t.refresh(); }, 5); }),
+  count("twice in its callback", (fired) => { const t = setTimeout(() => { if (fired() < 3) { t.refresh(); t.refresh(); } }, 5); }),
+  count("after its callback", (fired) => {
+    const t = setTimeout(() => { if (fired() === 1) setTimeout(() => t.refresh(), 5); }, 5);
+  }),
+  count("cleared, then refreshed", (fired) => { const t = setTimeout(() => { fired(); }, 5); clearTimeout(t); t.refresh(); }),
+  count("cleared in its callback, then refreshed", (fired) => { const t = setTimeout(() => { fired(); clearTimeout(t); t.refresh(); }, 5); }),
+  count("refreshed in its callback, then cleared", (fired) => { const t = setTimeout(() => { fired(); t.refresh(); clearTimeout(t); }, 5); }),
+  count("fired, cleared, then refreshed", (fired) => {
+    const t = setTimeout(() => { fired(); setTimeout(() => { clearTimeout(t); t.refresh(); }, 5); }, 5);
+  }),
+  count("an interval cleared, then refreshed", (fired) => { const i = setInterval(() => { if (fired() === 2) { clearInterval(i); i.refresh(); } }, 5); }),
+  count("an interval refreshed in its callback", (fired) => { const i = setInterval(() => { i.refresh(); if (fired() === 3) clearInterval(i); }, 5); }),
+]);
+console.log(counts.join("\n"));
+{
+  const seen: string[] = [];
+  await new Promise<void>((resolve) => {
+    const t = setTimeout((step: number, label: string) => {
+      seen.push(label + seen.length * step);
+      if (seen.length < 3) t.refresh();
+      else resolve();
+    }, 5, 2, "n");
+  });
+  console.log("its arguments:", seen.join());
+}
+{
+  const t: Timeout = await new Promise((resolve) => { const t: Timeout = setTimeout(() => setImmediate(() => resolve(t)), 5); });
+  t.unref();
+  console.log(t.hasRef(), t.refresh() === t, t.hasRef());
+  setInterval(() => console.log("an unreferenced timer held the program"), 60000).unref();
+}
+// expect:
+// in its callback: 3
+// twice in its callback: 3
+// after its callback: 2
+// cleared, then refreshed: 0
+// cleared in its callback, then refreshed: 1
+// refreshed in its callback, then cleared: 1
+// fired, cleared, then refreshed: 1
+// an interval cleared, then refreshed: 2
+// an interval refreshed in its callback: 3
+// its arguments: n0,n2,n4
+// false true false
