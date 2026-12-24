@@ -245,15 +245,22 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	if t == nil {
 		return nil, false
 	}
+	if wide == required && t == ir.Number {
+		if n := l.numericType(node); n != nil {
+			t = n
+		}
+	}
 	// Null and undefined are falsy, so `??` and `||` take the right side. A never-falsy
 	// left of `&&` (an object, array, function or map) takes the right side too.
 	if isNullish(left.Type()) && op != ast.KindAmpersandAmpersandToken || op == ast.KindAmpersandAmpersandToken && neverFalsy(left.Type()) {
 		return l.hoistRightOnly(node, stmts, keptLeft, t)
 	}
-	// A dynamic ir.Value left of `&&` (such as a stale-narrowed variable boxed by
-	// testsAnyValue) may hold a falsy value outside tsc's narrowed type: keep the result as
-	// ir.Value, matching logical's sameType without a yield.
-	if op == ast.KindAmpersandAmpersandToken && left.Type() == ir.Value && !isDynamic(t) {
+	// When the context takes any value (`String(...)`, `unknown`), a stale-narrowed left of
+	// `&&` may hold a falsy value outside tsc's narrowed type (e.g. `null` where tsc says
+	// `number`): keep the result as ir.Value, matching logical without a yield. Elsewhere
+	// keep t so typed consumers never see ir.Value.
+	if op == ast.KindAmpersandAmpersandToken && l.takesUndefined(node) && isDynamic(left.Type()) && !isDynamic(t) &&
+		!l.isLooseIdentifier(expr.Left) && !l.isMatchElement(ast.SkipParentheses(expr.Left)) {
 		t = ir.Value
 	}
 	var test ir.Expr
@@ -274,17 +281,23 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 			test = &ir.BoolConst{Value: false} // never null or undefined
 		}
 	}
+	if isDiscarded(node) {
+		then, ok := l.hoistedDiscardedBranch(expr.Right)
+		if test == nil || !ok {
+			return nil, false
+		}
+		at := l.pos(node)
+		l.hoisted(node)
+		l.kept[node] = &ir.UndefinedConst{}
+		return append(append(stmts, keptLeft...), &ir.If{At: at, Cond: test, Then: then}), true
+	}
 	chosen := l.newLocal("chosen", t)
 	then, ok := l.hoistedBranch(expr.Right, chosen)
 	if test == nil || !ok {
 		return nil, false
 	}
-	var result ir.Expr
-	if op == ast.KindAmpersandAmpersandToken && isDynamic(left.Type()) && !isDynamic(t) {
-		result = l.checkedConversion(left, t, expr.Left) // a falsy loose local's undefined isn't of t
-	} else if isDynamic(left.Type()) {
-		result = fromUnion(left, t) // a union too (`string | null ?? yield` is `string | number`): the same pts_value
-	} else if result = l.convert(left, t, expr.Left); result == nil {
+	result := l.keepShortCircuitValue(left, t, op == ast.KindAmpersandAmpersandToken, expr.Left)
+	if result == nil {
 		return nil, false
 	}
 	at := l.pos(node)
@@ -468,15 +481,18 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 	if t == nil {
 		return nil, false
 	}
+	if t == ir.Number {
+		if n := l.numericType(node); n != nil {
+			t = n
+		}
+	}
 	chosen := l.newLocal("chosen", t)
-	assign := func(x ir.Expr, checkFalsy bool) ir.Stmt {
+	assignStored := func(x ir.Expr) ir.Stmt {
 		switch {
 		case x.Type() == ir.Value && !isDynamic(t):
-			x = l.checkedConversion(x, t, node) // a keyed element's property, read unconverted for the test
-		case checkFalsy && isDynamic(x.Type()) && !isDynamic(t):
-			x = l.checkedConversion(x, t, node) // `&&=` kept a falsy value (a loose local's undefined or a stale null)
+			x = l.checkedConversion(x, t, node)
 		case isDynamic(x.Type()) && !isDynamic(t):
-			x = fromUnion(x, t) // the test found the value kept to be of the result's type
+			x = fromUnion(x, t)
 		default:
 			x = l.convert(x, t, node)
 		}
@@ -484,9 +500,12 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 			return nil
 		}
 		return &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: x}}
+	}(stored)
+	keptVal := l.keepShortCircuitValue(value, t, expr.OperatorToken.Kind == ast.KindAmpersandAmpersandEqualsToken, node)
+	var assignKept ir.Stmt
+	if keptVal != nil {
+		assignKept = &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: keptVal}}
 	}
-	assignStored := assign(stored, false)
-	assignKept := assign(value, expr.OperatorToken.Kind == ast.KindAmpersandAmpersandEqualsToken)
 	if assignStored == nil || assignKept == nil {
 		return nil, false
 	}
@@ -550,6 +569,21 @@ func (l *lowerer) hoistedBranch(node *ast.Node, chosen *ir.Local) (*ir.Block, bo
 	}
 	at := l.pos(node)
 	return &ir.Block{At: at, Stmts: append(stmts, &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: x}})}, true
+}
+
+// hoistedDiscardedBranch is a block that evaluates node, its yields included, when the
+// enclosing expression's value is discarded.
+func (l *lowerer) hoistedDiscardedBranch(node *ast.Node) (*ir.Block, bool) {
+	stmts, ok := l.hoistYields(node)
+	if !ok {
+		return nil, false
+	}
+	x := l.expression(node)
+	if x == nil {
+		return nil, false
+	}
+	at := l.pos(node)
+	return &ir.Block{At: at, Stmts: append(stmts, &ir.ExprStmt{At: at, X: x})}, true
 }
 
 // keep evaluates an operand into a local that its lowering then reads: what a spread
@@ -1057,18 +1091,24 @@ func (l *lowerer) keepsValueOperand(node *ast.Node, operand *ast.Node) bool {
 
 // keepString keeps a template's substitution as its string before a later yield: JS
 // converts each substitution when it reaches it, so an object's toString runs before the
-// yield (D-145).
+// yield (D-145). A void expression runs as a statement and keeps undefined.
 func (l *lowerer) keepString(node *ast.Node) (ir.Stmt, bool) {
 	x := l.valueExpression(node)
 	if x == nil {
 		return nil, false
+	}
+	at := l.pos(node)
+	if x.Type() == ir.Void {
+		l.hoisted(node)
+		l.kept[node] = &ir.UndefinedConst{}
+		return &ir.ExprStmt{At: at, X: x}, true
 	}
 	if x = l.toString(x, node); x == nil {
 		return nil, false
 	}
 	local := l.newLocal("kept", ir.String)
 	l.keepAs(node, local)
-	return &ir.LocalDecl{At: l.pos(node), Local: local, Init: x}, true
+	return &ir.LocalDecl{At: at, Local: local, Init: x}, true
 }
 
 // evaluationOrder is the operands of an expression in the order JS evaluates them, where

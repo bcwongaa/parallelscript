@@ -3006,23 +3006,28 @@ func (l *lowerer) arrayElementComparedWithString(expr *ast.BinaryExpression) (el
 	return element, other, ok
 }
 
-// elementEquality lowers s[i] === t (or !==) so that an index out of range makes it
-// false (true for !==), as undefined does in JS (D-015).
-func (l *lowerer) elementEquality(op ir.BinaryOp, element *ast.Node, other *ast.Node) ir.Expr {
+// elementEquality lowers s[i] === t (or !==, ==, !=) so that an index out of range makes
+// it false for === (true for !==) and matches null for == (false for !=), as undefined
+// does in JS (D-015).
+func (l *lowerer) elementEquality(op ir.BinaryOp, loose bool, element *ast.Node, other *ast.Node) ir.Expr {
+	eq := unionEquality
+	if loose {
+		eq = looseEquality
+	}
 	if x, ok := l.kept[element]; ok { // evaluated before a yield in other (H19c)
 		t := l.expression(other)
 		if t == nil {
 			return nil
 		}
-		return unionEquality(op, box(x), box(t))
+		return eq(op, box(x), box(t))
 	}
 	t := l.expression(other)
-	if t != nil && t.Type() != ir.String { // a loose local, which may be undefined (D-090)
+	if t != nil && t.Type() != ir.String { // a loose local or stale-narrowed value (D-090, D-140)
 		x := l.valueExpression(element)
 		if x == nil {
 			return nil
 		}
-		return unionEquality(op, box(x), box(t))
+		return eq(op, box(x), box(t))
 	}
 	s, i := l.stringElementOperands(ast.SkipParentheses(element))
 	if s == nil || t == nil {
@@ -3076,8 +3081,9 @@ func (l *lowerer) binary(node *ast.Node) ir.Expr {
 		return nil
 	}
 	if op == ir.Eq || op == ir.Ne {
+		loose := operator == ast.KindEqualsEqualsToken || operator == ast.KindExclamationEqualsToken
 		if element, other, ok := l.elementComparedWithString(expr); ok {
-			return l.elementEquality(op, element, other)
+			return l.elementEquality(op, loose, element, other)
 		}
 		if element, other, ok := l.arrayElementComparedWithString(expr); ok && (operator == ast.KindEqualsEqualsEqualsToken || operator == ast.KindExclamationEqualsEqualsToken) {
 			x, y := l.valueExpression(element), l.expression(other) // `rest[0] === "at"`: undefined past the end, as in JS (D-089)
@@ -3704,19 +3710,33 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 		if neverFalsy(x.Type()) {
 			return &ir.Sequence{X: x, Y: y}
 		}
-		// A stale-narrowed reference boxed to ir.Value by testsAnyValue may now be null or
-		// undefined, so test it at run time instead of skipping the check.
+		// A stale-narrowed reference kept as its union or ir.Value by testsAnyValue may now
+		// be null or undefined, so test it at run time without leaking ir.Value to typed
+		// consumers.
 		if y.Type() == ir.Void {
-			y = &ir.Sequence{X: y, Y: box(&ir.UndefinedConst{})}
-		} else {
-			y = box(y)
+			if isDiscarded(node) {
+				return &ir.Conditional{Cond: truthOf(x), Then: &ir.Sequence{X: y, Y: &ir.UndefinedConst{}}, Else: &ir.UndefinedConst{}}
+			}
+			if l.takesUndefined(node) {
+				return &ir.Logical{Op: op, X: box(x), Y: &ir.Sequence{X: y, Y: box(&ir.UndefinedConst{})}}
+			}
+			return l.unionLogicalResult(node, op, x, &ir.Sequence{X: y, Y: &ir.UndefinedConst{}}, ir.Undefined, right)
 		}
-		return &ir.Logical{Op: op, X: box(x), Y: y}
+		if l.takesUndefined(node) {
+			return &ir.Logical{Op: op, X: box(x), Y: box(y)}
+		}
+		return l.unionLogicalResult(node, op, x, y, y.Type(), right)
 	}
-	if loose || l.involvesUnion(node, left, right) {
+	if loose || l.involvesUnion(node, left, right) || l.isStaleNarrowedShortCircuit(left) {
 		x, y := l.expression(left), l.expression(right)
 		if x == nil || y == nil {
 			return nil
+		}
+		if op == ir.And && l.takesUndefined(node) && !loose && isDynamic(x.Type()) {
+			if y.Type() == ir.Void {
+				return &ir.Logical{Op: op, X: box(x), Y: &ir.Sequence{X: y, Y: box(&ir.UndefinedConst{})}}
+			}
+			return &ir.Logical{Op: op, X: box(x), Y: box(y)}
 		}
 		return l.unionLogical(node, op, x, y, right)
 	}
@@ -3865,7 +3885,7 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 		}
 	}
 	if t := l.numericType(node); t != nil && !isNullish(x.Type()) && !isNullish(y.Type()) { // `c ? undefined : n` is a number | undefined
-		if !deadX && !isNonNumeric(x.Type()) && !(node.Kind == ast.KindBinaryExpression && x.Type() == ir.Value) { // `c ? n : s` keeps s a string; a dynamic left of &&/|| keeps its value
+		if !deadX && !isNonNumeric(x.Type()) { // `c ? n : s` for a number | string keeps s a string
 			x = l.convert(x, t, a)
 		}
 		if x != nil && !deadY && !isNonNumeric(y.Type()) {

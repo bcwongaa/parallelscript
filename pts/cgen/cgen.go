@@ -483,7 +483,7 @@ func (e *emitter) statement(stmt ir.Stmt, depth int) {
 	case *ir.ExprStmt:
 		e.line(depth, "%s;", e.effect(s.X))
 	case *ir.LocalDecl:
-		init := zeroValue(s.Local.Type, e.strings[""])
+		init := e.zeroValue(s.Local.Type)
 		if s.Init != nil {
 			init = e.expr(s.Init)
 		}
@@ -808,13 +808,18 @@ func (e *emitter) labelHere(depth int, label string) {
 	}
 }
 
-// zeroValue is what `let x: T;` starts as; empty is the C name of the "" constant.
-func zeroValue(t ir.Type, empty string) string {
+// zeroValue is what `let x: T;` starts as (and what an unreachable LeftOut of type T
+// emits as a C expression of the exact C type of T).
+func (e *emitter) zeroValue(t ir.Type) string {
+	switch t.(type) {
+	case *ir.Class, *ir.Interface, *ir.Array, *ir.FuncType, *ir.MapType, *ir.Rest:
+		return fmt.Sprintf("((%s)NULL)", strings.TrimSpace(e.declarator(t)))
+	}
 	switch {
-	case t == ir.Bool:
+	case t == ir.Bool || t == ir.Given:
 		return "false"
 	case t == ir.String:
-		return empty
+		return e.strings[""]
 	case t == ir.Null:
 		return "PTS_VALUE_NULL"
 	case t == ir.Undefined || t == ir.Value || isUnion(t):
@@ -823,6 +828,8 @@ func zeroValue(t ir.Type, empty string) string {
 		return "0.0f"
 	case t == ir.Number:
 		return "0.0"
+	case t == ir.MapIterator:
+		return "((pts_map_iterator){0})"
 	}
 	return "0" // the integer types
 }
@@ -864,7 +871,7 @@ func (e *emitter) expr(expr ir.Expr) string {
 	case *ir.RegExpLiteral:
 		return fmt.Sprintf("pts_regexp_literal(&%s, %s, %s)", e.regexCaches[x], e.strings[x.Pattern], e.strings[x.Flags])
 	case *ir.LeftOut:
-		return zeroValue(x.T, e.strings[""])
+		return e.zeroValue(x.T)
 	case *ir.Absent:
 		return "PTS_VALUE_ABSENT"
 	case *ir.LocalRef:
@@ -1512,9 +1519,15 @@ func (e *emitter) toString(value ir.Expr) string {
 	case ir.Bool:
 		return "(" + x + " ? " + e.strings["true"] + " : " + e.strings["false"] + ")"
 	case ir.Null:
-		return e.strings["null"]
+		if _, ok := value.(*ir.NullConst); ok {
+			return e.strings["null"]
+		}
+		return "((void)(" + x + "), " + e.strings["null"] + ")"
 	case ir.Undefined:
-		return e.strings["undefined"]
+		if _, ok := value.(*ir.UndefinedConst); ok {
+			return e.strings["undefined"]
+		}
+		return "((void)(" + x + "), " + e.strings["undefined"] + ")"
 	case ir.I64:
 		return "pts_string_from_i64(" + x + ")"
 	case ir.U64:

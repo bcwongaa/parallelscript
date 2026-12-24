@@ -200,6 +200,199 @@ try {
   out.push("loose-num-and-y:" + (e as Error).name);
 }
 
+// 8. Review-1 F1: stale-narrowed pointer-type targets on left of && throw TypeError
+// (no PTS9001 from integer-to-pointer NULL conversion, no SIGSEGV).
+let staleMap: Map<string, number> | null = new Map([["a", 1]]);
+function* staleMapAnd(): Generator<number, number, number> {
+  if (staleMap !== null) {
+    yield 1;
+    const m = staleMap && new Map<string, number>([["a", yield 2]]);
+    return m.size;
+  }
+  return -1;
+}
+const g8a = staleMapAnd();
+g8a.next();
+staleMap = null;
+try {
+  out.push("stale-map-and-y:" + g8a.next(0).value);
+} catch (e) {
+  out.push("stale-map-and-y:" + (e as Error).name);
+}
+
+let staleArr: number[] | null = [1];
+function* staleArrAndNosus(): Generator<number, number, number> {
+  if (staleArr !== null) {
+    yield 1;
+    const a = staleArr && [2];
+    return a.length;
+  }
+  return -1;
+}
+const g8b = staleArrAndNosus();
+g8b.next();
+staleArr = null;
+try {
+  out.push("stale-arr-and-nosus:" + g8b.next(0).value);
+} catch (e) {
+  out.push("stale-arr-and-nosus:" + (e as Error).name);
+}
+
+let staleGetter: { readonly x: number } | null = { get x(): number { return 1; } };
+function* staleGetterAndYield(): Generator<number, number, number> {
+  if (staleGetter !== null) {
+    yield 1;
+    const g = staleGetter && (yield 2, { get x(): number { return 2; } });
+    return g.x;
+  }
+  return -1;
+}
+const g8c = staleGetterAndYield();
+g8c.next();
+staleGetter = null;
+try {
+  out.push("stale-getter-and-y:" + g8c.next(0).value);
+} catch (e) {
+  out.push("stale-getter-and-y:" + (e as Error).name);
+}
+
+// Stale-narrowed i32 on left of && / || keeps i32 representation and checks null.
+const i32box: { v: i32 | null } = { v: 3 as i32 };
+function* staleI32ShortCircuit(): Generator<number, string, number> {
+  if (i32box.v !== null) {
+    const ok1: i32 = i32box.v || (0 as i32);
+    const ok2: i32 = i32box.v && (yield 1, 9 as i32);
+    yield 2;
+    const bad: i32 = i32box.v && (4 as i32);
+    return ok1 + ":" + ok2 + ":" + bad;
+  }
+  return "nope";
+}
+const g8d = staleI32ShortCircuit();
+g8d.next();
+g8d.next(0);
+i32box.v = null;
+try {
+  out.push("stale-i32:" + g8d.next(0).value);
+} catch (e) {
+  out.push("stale-i32:" + (e as Error).name);
+}
+
+// Non-discarded `const r = o && voidFn()` when o became null throws TypeError (not silent undefined).
+let staleVoidObj: { a: number } | null = { a: 1 };
+const staleVoidCalls: number[] = [];
+function staleVoidFn(n: number): void { staleVoidCalls.push(n); }
+function* staleVoidAndNosus(): Generator<number, string, number> {
+  if (staleVoidObj !== null) {
+    yield 1;
+    const r = staleVoidObj && staleVoidFn(9);
+    return String(r);
+  }
+  return "nope";
+}
+const g8e = staleVoidAndNosus();
+g8e.next();
+staleVoidObj = null;
+try {
+  out.push("stale-void-nosus:" + g8e.next(0).value);
+} catch (e) {
+  out.push("stale-void-nosus:" + (e as Error).name + ":" + staleVoidCalls.length);
+}
+
+// 9. Review-1 F2: loose locals and regex match elements in && / &&= with union target
+// excluding undefined must throw checked TypeError (not SIGSEGV).
+try {
+  const xs: string[] = [];
+  const [a] = xs;
+  const r: string | number = a && 4;
+  out.push("loose-and-union-nosus:" + r);
+} catch (e) {
+  out.push("loose-and-union-nosus:" + (e as Error).name);
+}
+
+function* looseAndUnionYield(): Generator<number, string | number, number> {
+  const xs: string[] = [];
+  const [a] = xs;
+  const r: string | number = a && (yield 4);
+  return r;
+}
+try {
+  out.push("loose-and-union-y:" + looseAndUnionYield().next().value);
+} catch (e) {
+  out.push("loose-and-union-y:" + (e as Error).name);
+}
+
+async function looseAndUnionAwait(): Promise<string | number> {
+  const xs: string[] = [];
+  const [a] = xs;
+  const r: string | number = a && (await Promise.resolve(4));
+  return r;
+}
+try {
+  out.push("loose-and-union-a:" + (await looseAndUnionAwait()));
+} catch (e) {
+  out.push("loose-and-union-a:" + (e as Error).name);
+}
+
+function* looseAndObjUnionYield(): Generator<number, string, number> {
+  const xs: string[] = [];
+  const [a] = xs;
+  const r: { n: number } | string = a && { n: yield 4 };
+  return typeof r === "string" ? r : String(r.n);
+}
+try {
+  out.push("loose-and-obj-union-y:" + looseAndObjUnionYield().next().value);
+} catch (e) {
+  out.push("loose-and-obj-union-y:" + (e as Error).name);
+}
+
+function* looseAndBoolUnionYield(): Generator<number, string, number> {
+  const xs: boolean[] = [];
+  const [a] = xs;
+  const r: boolean | number = a && (yield 4);
+  return String(r);
+}
+try {
+  out.push("loose-and-bool-union-y:" + looseAndBoolUnionYield().next().value);
+} catch (e) {
+  out.push("loose-and-bool-union-y:" + (e as Error).name);
+}
+
+function* looseAndAssignUnionYield(): Generator<number, string, number> {
+  const xs: ({ n: number } | string)[] = [];
+  let [a] = xs;
+  const r = (a &&= { n: yield 4 });
+  return typeof r === "string" ? r : String(r.n);
+}
+try {
+  out.push("loose-aa-union-y:" + looseAndAssignUnionYield().next().value);
+} catch (e) {
+  out.push("loose-aa-union-y:" + (e as Error).name);
+}
+
+function* matchElemAndUnionYield(): Generator<number, string | number, number> {
+  const m = "a".match(/(a)(b)?/);
+  const r: string | number = m![2] && (yield 4);
+  return r;
+}
+try {
+  out.push("match-and-union-y:" + matchElemAndUnionYield().next().value);
+} catch (e) {
+  out.push("match-and-union-y:" + (e as Error).name);
+}
+
+function* looseAndGetterUnionYield(): Generator<number, number, number> {
+  const xs: string[] = [];
+  const [a] = xs;
+  const r: { readonly x: number } | string = a && (yield 4, { get x(): number { return 5; } });
+  return typeof r === "string" ? r.length : r.x;
+}
+try {
+  out.push("loose-and-getter-union-y:" + looseAndGetterUnionYield().next().value);
+} catch (e) {
+  out.push("loose-and-getter-union-y:" + (e as Error).name);
+}
+
 console.log(out.join("\n"));
 
 // expect:
@@ -217,3 +410,16 @@ console.log(out.join("\n"));
 // loose-str-and-y:TypeError
 // loose-num-and-nosus:TypeError
 // loose-num-and-y:TypeError
+// stale-map-and-y:TypeError
+// stale-arr-and-nosus:TypeError
+// stale-getter-and-y:TypeError
+// stale-i32:TypeError
+// stale-void-nosus:TypeError:0
+// loose-and-union-nosus:TypeError
+// loose-and-union-y:TypeError
+// loose-and-union-a:TypeError
+// loose-and-obj-union-y:TypeError
+// loose-and-bool-union-y:TypeError
+// loose-aa-union-y:TypeError
+// match-and-union-y:TypeError
+// loose-and-getter-union-y:TypeError

@@ -178,6 +178,10 @@ var suspensionFixedBodies = []string{
 	`const xs: number[] = []; const [a] = xs; const r = String(a ?? ("p" + (SUS 4))); log.push("r:" + r);`,
 	`const xs: string[] = []; let [s] = xs; s += (s = "late", "x" + (SUS 4)); log.push("r:" + s);`,
 	`const a = SUS 1; const b = staleNull ?? (SUS 4); log.push("r:" + a + "," + b);`,
+	"const noteNull = (): null => { log.push(\"n:\" + cell); return null; }; const r = `${noteNull()}-${SUS 4}`; log.push(\"r:\" + r);",
+	"const noteVoid = (): void => { log.push(\"v:\" + cell); }; const r = `${noteVoid()}-${SUS 4}`; log.push(\"r:\" + r);",
+	`const mbox: { v: Map<string, number> | null } = { v: new Map([["k", 11]]) }; if (mbox.v !== null) { const m = mbox.v && new Map<string, number>([["k", SUS 4]]); log.push("r:" + m.get("k")); }`,
+	`if (staleStr !== null) { const a = SUS 1; const s = "a"; const r = s[5] == (SUS 4, staleStr); log.push("r:" + a + "," + show(r)); }`,
 }
 
 var suspensionOps = []string{"+", "-", "*"}
@@ -237,6 +241,7 @@ const suspensionHead = `{
   let state = 1;
   let place = 3;
   let staleNull: number | null = null;
+  let staleStr: string | null = "x";
   let i = 5;
   const holder = { n: 5 };
   const rec: Record<string, number> = {};
@@ -265,6 +270,7 @@ const yieldDriver = `  const it = g();
     bag.m = (a: number, b: number): number => a + b;
     place = 5;
     staleNull = 3;
+    staleStr = null;
     step = it.next(7);
     guard++;
   }
@@ -284,6 +290,7 @@ const awaitDriver = `  log.push("sus:i" + i + ":n" + holder.n);
   bag.m = (a: number, b: number): number => a + b;
   place = 5;
   staleNull = 3;
+  staleStr = null;
   await p;
   console.log(log.join(" "));
 }

@@ -173,7 +173,11 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 	if narrow != nil && isNarrowing(union, narrow) && l.mayHaveChanged(node) && l.testsAnyValue(node) {
 		// A test of what it holds (`typeof o.v`, `o.v instanceof P2`, `o.v === 5`), which a
 		// narrowing kept across a call that changed it mustn't decide: what it holds, as a
-		// dynamic value (C230).
+		// dynamic value (C230). On the left of `??`, `||` or `&&`, keep the union itself so
+		// short-circuit lowering knows its members without dynamic-data conversion.
+		if isShortCircuitLeft(node) {
+			return x
+		}
 		return box(x)
 	}
 	if narrow != nil && isNarrowing(union, narrow) {
@@ -220,12 +224,46 @@ func isCheckedClass(t ir.Type) bool {
 	return ok && !class.Shape
 }
 
+// valueConsumer walks up parentheses and comma right operands to the node whose parent
+// consumes node's value (`(a, node)` passes node's value to its parent).
+func valueConsumer(node *ast.Node) *ast.Node {
+	for node.Parent != nil {
+		switch node.Parent.Kind {
+		case ast.KindParenthesizedExpression:
+			node = node.Parent
+		case ast.KindBinaryExpression:
+			if binary := node.Parent.AsBinaryExpression(); binary.OperatorToken.Kind == ast.KindCommaToken && binary.Right == node {
+				node = node.Parent
+				continue
+			}
+			return node
+		default:
+			return node
+		}
+	}
+	return node
+}
+
+// rightValue walks down parentheses and comma expressions to the expression whose value
+// node produces.
+func rightValue(node *ast.Node) *ast.Node {
+	for {
+		node = ast.SkipParentheses(node)
+		if node.Kind == ast.KindBinaryExpression && node.AsBinaryExpression().OperatorToken.Kind == ast.KindCommaToken {
+			node = node.AsBinaryExpression().Right
+			continue
+		}
+		return node
+	}
+}
+
 // testsAnyValue reports whether node is an operand of a test that takes any value:
 // `typeof`'s, an equality's (`===`, `!==`, `==`, `!=`), instanceof's left, a switch's, or
 // the argument a type predicate narrows (`isCi(o.v)`, D-197).
 func (l *lowerer) testsAnyValue(node *ast.Node) bool {
-	for node.Parent.Kind == ast.KindParenthesizedExpression {
-		node = node.Parent
+	node = valueConsumer(node)
+	if node.Parent == nil {
+		return false
 	}
 	switch parent := node.Parent; parent.Kind {
 	case ast.KindTypeOfExpression, ast.KindSwitchStatement:
@@ -241,6 +279,143 @@ func (l *lowerer) testsAnyValue(node *ast.Node) bool {
 		}
 	}
 	return false
+}
+
+// isShortCircuitLeft reports whether node is the left operand of `??`, `||` or `&&`.
+func isShortCircuitLeft(node *ast.Node) bool {
+	node = valueConsumer(node)
+	if node.Parent == nil || node.Parent.Kind != ast.KindBinaryExpression {
+		return false
+	}
+	binary := node.Parent.AsBinaryExpression()
+	if binary.Left != node {
+		return false
+	}
+	switch binary.OperatorToken.Kind {
+	case ast.KindQuestionQuestionToken, ast.KindBarBarToken, ast.KindAmpersandAmpersandToken:
+		return true
+	}
+	return false
+}
+
+// isStaleNarrowedShortCircuit reports whether left, on the left of `&&` or `||`, may
+// lower to its un-narrowed union or ir.Value via testsAnyValue even though tsc narrowed
+// it to a non-union type.
+func (l *lowerer) isStaleNarrowedShortCircuit(left *ast.Node) bool {
+	inner := rightValue(left)
+	if l.isKeyedElement(inner) && l.isNarrowedProperty(inner) {
+		return true
+	}
+	if !l.mayHaveChanged(inner) {
+		return false
+	}
+	declared, narrowed := l.readTypes(inner)
+	if declared == nil || declared == narrowed {
+		return false
+	}
+	if l.subst != nil {
+		declared = l.instantiate(declared)
+	}
+	return isUnion(l.irTypeOrNone(declared, inner))
+}
+
+// holdsMember reports whether target holds values of member m as they are.
+func holdsMember(target, m ir.Type) bool {
+	if target == ir.Value || target == m {
+		return true
+	}
+	u, ok := target.(*ir.Union)
+	return ok && u.Has(m)
+}
+
+// throwTypeMismatch is an expression of type target that throws a TypeError at run time
+// without requiring a dynamic-conversion descriptor for target (used on unreachable
+// falsy branches of `&&`/`&&=` whose target type is never falsy).
+func throwTypeMismatch(target ir.Type) ir.Expr {
+	throw := &ir.CallBuiltin{
+		Builtin: ir.ThrowError,
+		Args:    []ir.Expr{&ir.StringConst{Value: "TypeError"}, &ir.StringConst{Value: fmt.Sprintf("Expected %s", typeForDiagnostic(target))}},
+	}
+	return &ir.Sequence{X: throw, Y: &ir.LeftOut{T: target}}
+}
+
+// keepShortCircuitValue converts x, the kept operand of a short-circuit operator (`&&`,
+// `||`, `??`, `&&=`, `||=`, `??=`), to target. When falsy is true (`&&`/`&&=`), x is
+// known to be falsy; otherwise (`||`/`??`), x is known to be non-nullish. Every member
+// x can still hold must be checked against target rather than cast unchecked.
+func (l *lowerer) keepShortCircuitValue(x ir.Expr, target ir.Type, falsy bool, node *ast.Node) ir.Expr {
+	if target == ir.Value {
+		return box(x)
+	}
+	if x.Type() == target {
+		return x
+	}
+	if falsy {
+		if neverFalsy(target) {
+			return throwTypeMismatch(target)
+		}
+		if u, ok := x.Type().(*ir.Union); ok {
+			var missing []ir.Type
+			for _, m := range u.Members {
+				if !neverFalsy(m) && !holdsMember(target, m) {
+					missing = append(missing, m)
+				}
+			}
+			if len(missing) == 0 {
+				return fromUnion(x, target)
+			}
+			if len(missing) == 1 && missing[0] == ir.Undefined {
+				return &ir.FromUnion{X: x, To: target, Defined: true}
+			}
+		} else if x.Type() != ir.Value {
+			return l.convert(x, target, node)
+		}
+		if isCheckable(target) {
+			return l.checkedConversion(x, target, node)
+		}
+		if tu, ok := target.(*ir.Union); ok {
+			var falsyMembers []ir.Type
+			for _, m := range tu.Members {
+				if !neverFalsy(m) {
+					falsyMembers = append(falsyMembers, m)
+				}
+			}
+			switch len(falsyMembers) {
+			case 0:
+				return throwTypeMismatch(target)
+			case 1:
+				checked := l.checkedConversion(x, falsyMembers[0], node)
+				if checked == nil {
+					return nil
+				}
+				return &ir.ToUnion{X: checked, To: tu}
+			default:
+				checked := l.checkedConversion(x, l.unionOf(falsyMembers), node)
+				if checked == nil {
+					return nil
+				}
+				return &ir.ToUnion{X: checked, To: tu}
+			}
+		}
+		return throwTypeMismatch(target)
+	}
+	if u, ok := x.Type().(*ir.Union); ok {
+		allHeld := true
+		for _, m := range u.Members {
+			if m != ir.Null && m != ir.Undefined && !holdsMember(target, m) {
+				allHeld = false
+				break
+			}
+		}
+		if allHeld {
+			return fromUnion(x, target)
+		}
+		return l.checkedConversion(x, target, node)
+	}
+	if x.Type() == ir.Value {
+		return l.checkedConversion(x, target, node)
+	}
+	return l.convert(x, target, node)
 }
 
 // isPredicateArgument reports whether argument is the argument of call that the called
@@ -688,11 +863,13 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 	}
 	tmp := l.newLocal("value", x.Type())
 	ref := &ir.LocalRef{Local: tmp}
-	var value ir.Expr = fromUnion(ref, result)
+	var value ir.Expr
 	if asIs {
 		if value = l.asIsConversion(ref, result, expr.Left); value == nil {
 			return nil
 		}
+	} else if value = l.keepShortCircuitValue(ref, result, false, expr.Left); value == nil {
+		return nil
 	}
 	coalesced := &ir.Bind{Local: tmp, Value: x, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: y, Else: value}}
 	if t != required && !l.takesUndefined(node) {
@@ -711,6 +888,15 @@ func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.
 	if result == nil {
 		return nil
 	}
+	if result == ir.Number {
+		if n := l.numericType(node); n != nil {
+			result = n // preserve integer types such as i32 in `box.v || (0 as i32)`
+		}
+	}
+	return l.unionLogicalResult(node, op, x, y, result, right)
+}
+
+func (l *lowerer) unionLogicalResult(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.Expr, result ir.Type, right *ast.Node) ir.Expr {
 	if y = l.convert(y, result, right); y == nil {
 		return nil
 	}
@@ -722,12 +908,8 @@ func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.
 	}
 	tmp := l.newLocal("value", x.Type())
 	ref := &ir.LocalRef{Local: tmp}
-	var kept ir.Expr = ref
-	if op == ir.And && isUnion(x.Type()) && !isDynamic(result) {
-		kept = l.checkedConversion(ref, result, node) // a falsy loose local's undefined isn't of result's type
-	} else if isUnion(x.Type()) {
-		kept = fromUnion(ref, result)
-	} else if kept = l.convert(ref, result, node); kept == nil {
+	kept := l.keepShortCircuitValue(ref, result, op == ir.And, node)
+	if kept == nil {
 		return nil
 	}
 	then, otherwise := y, kept

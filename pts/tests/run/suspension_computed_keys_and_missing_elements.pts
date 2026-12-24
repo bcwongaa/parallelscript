@@ -245,4 +245,136 @@ function* staleGenObjAnd(): Generator<number, string, number> {
 }
 driveNum("r2-obj-and", staleGenObjAnd(), () => { outerObj = null; });
 
+// --- Review-1 F1: typed consumers of narrowed properties/keyed elements/outer lets on left of && / || ---
+function* narrowedShortCircuitTypedConsumers(): Generator<number, string, number> {
+  const mbox: { v: Map<string, number> | null } = { v: new Map([["k", 11]]) };
+  const sbox: { v: Set<string> | null } = { v: new Set(["ok"]) };
+  const abox: { v: number[] | null } = { v: [2, 3] };
+  const rbox: { v: Record<string, number> | null } = { v: { k: 13 } };
+  const tabox: { v: Int32Array | null } = { v: new Int32Array([17, 19]) };
+  const tbox: { v: [number, string] | null } = { v: [23, "t"] };
+  const fbox: { v: ((x: number) => number) | null } = { v: (x: number) => x + 1 };
+  const rxbox: { v: RegExp | null } = { v: /^ab/ };
+  const dbox: { v: Date | null } = { v: new Date(1000) };
+  const g1 = { get x(): number { return 31; } };
+  const g2 = { get x(): number { return 37; } };
+  const gbox: { v: { readonly x: number } | null } = { v: g1 };
+  if (mbox.v !== null && sbox.v !== null && abox.v !== null && rbox.v !== null &&
+      tabox.v !== null && tbox.v !== null && fbox.v !== null && rxbox.v !== null &&
+      dbox.v !== null && gbox.v !== null) {
+    const m1 = mbox.v && new Map<string, number>([["k", yield 1]]);
+    const m2 = mbox["v"] || new Map<string, number>([["k", yield 2]]);
+    const s1 = sbox.v && new Set<string>(["s" + (yield 3)]);
+    const a1 = abox.v || [yield 4];
+    let sum = 0;
+    for (const v of a1) sum += v;
+    const r1 = rbox.v && ({ k: yield 5 } as Record<string, number>);
+    const ta1 = tabox.v || new Int32Array([yield 6]);
+    const t1: [number, string] = tbox.v || [yield 7, "u"];
+    const f1 = fbox.v || (yield 8, (x: number) => x + 10);
+    const rx1 = rxbox.v || /zz/;
+    const d1 = dbox.v || new Date(yield 9);
+    const gv1 = gbox.v && g2;
+    const gv2 = gbox.v || g2;
+    const gv3 = gbox.v && (yield 10, g2);
+    const gv4 = gbox.v || (yield 11, g2);
+    const cm1 = (yield 12, gbox.v) && g2;
+    const cm2 = (yield 13, gbox.v) || g2;
+    return [
+      m1.get("k"), m2.get("k"), s1.has("s7"), sum, r1["k"], ta1[0],
+      t1[0] + t1[1], f1(5), rx1.test("abc"), d1.getTime(),
+      gv1.x, gv2.x, gv3.x, gv4.x, cm1.x, cm2.x,
+    ].join("|");
+  }
+  return "nope";
+}
+driveNum("r1f1-typed", narrowedShortCircuitTypedConsumers());
+
+// Discarded stale-narrowed && (non-suspending and suspending) neither throws nor runs RHS.
+let discardObj: { a: number } | null = { a: 1 };
+const discardCalls: number[] = [];
+function noteDiscard(n: number): void { discardCalls.push(n); }
+function* discardedStaleAnd(): Generator<number, string, number> {
+  if (discardObj !== null) {
+    yield 1;
+    discardObj && noteDiscard(10);
+    discardObj && noteDiscard(yield 2);
+    return "ok:" + discardCalls.join(",");
+  }
+  return "nope";
+}
+driveNum("r1f1-discard", discardedStaleAnd(), () => { discardObj = null; });
+
+// --- Review-1 F3: template spans with void / null / undefined preserve side effects ---
+const tplCalls: string[] = [];
+function tplVoid(tag: string): void { tplCalls.push("v:" + tag); }
+function tplNull(tag: string): null { tplCalls.push("n:" + tag); return null; }
+function tplUndef(tag: string): undefined { tplCalls.push("u:" + tag); return undefined; }
+
+function* templateSideEffectsYield(): Generator<number, string, number> {
+  const a = `${tplVoid("a")}-${yield 1}`;
+  const b = `${void tplVoid("b")}-${yield 2}`;
+  const c = `${tplNull("c")}-${yield 3}`;
+  const d = `${tplUndef("d")}-${yield 4}`;
+  const e = `${tplNull("e")}-${tplUndef("f")}-${void tplVoid("g")}`;
+  const f = String(tplNull("h")) + ":" + String(void tplVoid("i"));
+  return [a, b, c, d, e, f, tplCalls.join(",")].join("|");
+}
+driveNum("r1f3-y", templateSideEffectsYield());
+
+async function templateSideEffectsAwait(): Promise<void> {
+  const before = tplCalls.length;
+  const a = `${tplVoid("aa")}-${await Promise.resolve(4)}`;
+  const b = `${tplNull("ab")}-${await Promise.resolve(5)}`;
+  const c = `${tplUndef("ac")}-${await Promise.resolve(6)}`;
+  log.push("r1f3-a=>" + [a, b, c, tplCalls.slice(before).join(",")].join("|"));
+}
+await templateSideEffectsAwait();
+
+// --- Review-1 F4: loose == / != on s[i] with stale-narrowed other ---
+let staleOtherNull: string | null = "x";
+function* looseElemEqNullYield(): Generator<number, string, number> {
+  if (staleOtherNull !== null) {
+    yield 1;
+    const s = "a";
+    const r1 = s[5] == staleOtherNull;
+    const r2 = s[5] != staleOtherNull;
+    const r3 = s[yield 2] == staleOtherNull;
+    const r4 = s[5] == (yield 3, staleOtherNull);
+    const r5 = staleOtherNull == s[yield 4];
+    return [r1, r2, r3, r4, r5].join(",");
+  }
+  return "nope";
+}
+driveNum("r1f4-null-y", looseElemEqNullYield(), () => { staleOtherNull = null; });
+
+let staleOtherNum: string | number = "x";
+function* looseElemEqNumYield(): Generator<number, string, number> {
+  if (typeof staleOtherNum === "string") {
+    yield 1;
+    const s = "0";
+    const r1 = s[0] == staleOtherNum;
+    const r2 = s[0] != staleOtherNum;
+    const r3 = s[0] == (yield 2, staleOtherNum);
+    return [r1, r2, r3].join(",");
+  }
+  return "nope";
+}
+driveNum("r1f4-num-y", looseElemEqNumYield(), () => { staleOtherNum = 0; });
+
+let staleOtherAsync: string | null = "x";
+const f4p = (async (): Promise<string> => {
+  if (staleOtherAsync !== null) {
+    await Promise.resolve();
+    const s = "a";
+    const r1 = s[5] == staleOtherAsync;
+    const r2 = s[5] == (await Promise.resolve(1), staleOtherAsync);
+    const r3 = s[await Promise.resolve(5)] == staleOtherAsync;
+    return [r1, r2, r3].join(",");
+  }
+  return "nope";
+})();
+staleOtherAsync = null;
+log.push("r1f4-a=>" + (await f4p));
+
 console.log(log.join("\n"));
