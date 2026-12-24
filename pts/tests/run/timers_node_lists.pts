@@ -1,0 +1,119 @@
+// The order timers fire in when several are due at once (C133, D-245): Node keeps a list
+// per duration, in the order its timers were set, and runs the lists by when each list's
+// first timer is due. So a timer set later runs before one due earlier when its duration's
+// list comes first. Each scenario sets its timers at once and works past them all, so the
+// order doesn't depend on when the loop turns.
+function spin(ms: number): void {
+  const end = performance.now() + ms;
+  while (performance.now() < end) {}
+}
+type Log = (s: string) => void;
+type Scenario = [string, (log: Log) => void];
+const scenarios: Scenario[] = [
+  ["a later timer of an earlier list", (log) => {
+    setTimeout(() => log("A10"), 10);
+    spin(6);
+    setTimeout(() => log("B10"), 10);
+    setTimeout(() => log("C5"), 5);
+    spin(30);
+  }],
+  ["three lists, interleaved", (log) => {
+    setTimeout(() => log("A80"), 80);
+    setTimeout(() => log("B120"), 120);
+    spin(5);
+    setTimeout(() => log("C5"), 5);
+    setTimeout(() => log("D120"), 120);
+    spin(4);
+    setTimeout(() => log("E80"), 80);
+    setTimeout(() => log("F5"), 5);
+    spin(130);
+  }],
+  ["microtasks between the timers of a list and between lists", (log) => {
+    setTimeout(() => { log("A"); void Promise.resolve().then(() => log("a")); }, 10);
+    setTimeout(() => { log("B"); queueMicrotask(() => log("b")); }, 10);
+    setTimeout(() => { log("C"); void Promise.resolve().then(() => log("c")); }, 20);
+    setTimeout(() => log("D"), 20);
+    spin(30);
+  }],
+  ["clearing the first timer of a list drops the list with its due time", (log) => {
+    const first = setTimeout(() => log("never"), 30);
+    clearTimeout(first);
+    spin(12);
+    setTimeout(() => log("A20"), 20);
+    setTimeout(() => log("B30"), 30);
+    spin(45);
+  }],
+  ["clearing one of two leaves the list due when it was", (log) => {
+    const first = setTimeout(() => log("never"), 20);
+    spin(12);
+    setTimeout(() => log("A20"), 20);
+    setTimeout(() => log("B15"), 15);
+    clearTimeout(first);
+    spin(40);
+  }],
+  ["an unreferenced timer's list stays when it is cleared", (log) => {
+    const first = setTimeout(() => log("never"), 20);
+    first.unref();
+    clearTimeout(first);
+    spin(12);
+    setTimeout(() => log("A15"), 15);
+    setTimeout(() => log("B20"), 20);
+    spin(40);
+  }],
+  ["refresh moves a timer to the end of its list", (log) => {
+    const first = setTimeout(() => log("A20"), 20);
+    setTimeout(() => log("B20"), 20);
+    spin(5);
+    setTimeout(() => log("C18"), 18);
+    first.refresh();
+    spin(40);
+  }],
+  ["a timer cleared by one before it in the list", (log) => {
+    setTimeout(() => { log("A"); clearTimeout(second); clearTimeout(other); }, 10);
+    const second = setTimeout(() => log("never"), 10);
+    const other = setTimeout(() => log("never"), 15);
+    setTimeout(() => log("B"), 10);
+    setTimeout(() => log("C"), 15);
+    spin(30);
+  }],
+  ["timers set by a callback wait for the next round", (log) => {
+    setTimeout(() => {
+      log("A");
+      setTimeout(() => log("a10"), 10);
+      setTimeout(() => log("a5"), 5);
+      setImmediate(() => log("immediate"));
+      spin(20);
+    }, 10);
+    setTimeout(() => log("B"), 15);
+    spin(25);
+  }],
+  ["an interval joins its duration's list again", (log) => {
+    let n = 0;
+    const interval = setInterval(() => {
+      log(`I${++n}`);
+      if (n === 2) clearInterval(interval);
+      spin(25);
+    }, 20);
+    setTimeout(() => log("T"), 30);
+    spin(40);
+  }],
+];
+for (const [name, run] of scenarios) {
+  const order: string[] = [];
+  await new Promise<void>((resolve) => {
+    run((s) => order.push(s));
+    setTimeout(resolve, 200);
+  });
+  console.log(`${name}: ${order.join(",")}`);
+}
+// expect:
+// a later timer of an earlier list: A10,B10,C5
+// three lists, interleaved: C5,F5,A80,E80,B120,D120
+// microtasks between the timers of a list and between lists: A,a,B,b,C,c,D
+// clearing the first timer of a list drops the list with its due time: A20,B30
+// clearing one of two leaves the list due when it was: A20,B15
+// an unreferenced timer's list stays when it is cleared: B20,A15
+// refresh moves a timer to the end of its list: B20,A20,C18
+// a timer cleared by one before it in the list: A,B,C
+// timers set by a callback wait for the next round: A,B,immediate,a5,a10
+// an interval joins its duration's list again: I1,T,I2

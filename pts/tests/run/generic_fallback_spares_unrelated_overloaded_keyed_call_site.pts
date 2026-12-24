@@ -1,0 +1,64 @@
+// C404 (H19d): a call through a key of a union of names (D-194) that fails at its own site when
+// every instance is made: the explicit type argument of a rest parameter the result doesn't hold
+// is an overloaded function type (PTS1001 there). It fails as a demand by the names the key may
+// hold (AllInstances) and as a rest parameter's demand (ValueInstances too), so both are left out
+// at that call, which keeps its erased copy, as in
+// generic_fallback_spares_unrelated_overloaded_demand_sites.pts. The unrelated call by name keeps
+// its instance (victim 6), which a whole-program fallback would lose (`Expected Box<number>, got
+// Box<any>`). Without the rest parameter the call is PTS1001 with every fallback.
+class Box<T> {
+  value: T;
+  constructor(value: T) { this.value = value; }
+}
+interface Ov {
+  (x: number): number;
+  (x: string): string;
+}
+interface M {
+  f<T, U>(x: T, ...y: U[]): Box<T>;
+  g<T, U>(x: T, ...y: U[]): Box<T>;
+}
+class CM implements M {
+  f<T, U>(x: T, ...y: U[]): Box<T> {
+    console.log("f with", y.length);
+    return new Box(x);
+  }
+  g<T, U>(x: T, ...y: U[]): Box<T> {
+    console.log("g with", y.length);
+    return new Box(x);
+  }
+}
+interface Maker {
+  make<T>(x: T): Box<T>;
+}
+class ClassMaker implements Maker {
+  make<T>(x: T): Box<T> {
+    return new Box(x);
+  }
+}
+function attempt(label: string, f: () => string): void {
+  try {
+    console.log(label, f());
+  } catch (error: any) {
+    console.log(label, error.name, error.message);
+  }
+}
+function pickKey(n: number): "f" | "g" {
+  return n > 0 ? "f" : "g";
+}
+const m: M = new CM();
+const maker: Maker = new ClassMaker();
+const loose: any = (x: any) => x;
+attempt("victim", () => String(maker.make(5).value + 1));
+// The failing call's own result comes from its erased copy (the overloaded type is a separate
+// defect), so only that it ran, with its arguments, is printed.
+for (const n of [1, -1]) {
+  const key = pickKey(n);
+  try {
+    m[key]<number, Ov>(1, loose, loose);
+  } catch (error: any) {}
+}
+// expect:
+// victim 6
+// f with 2
+// g with 2
