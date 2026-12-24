@@ -402,6 +402,24 @@ class BudgetTests(unittest.TestCase):
                 conf.write_text("{broken")
                 self.assertFalse(driver.daily_share_exempt(m, now))
 
+    def test_owner_removed_local_limits_until_deadline(self):
+        from unittest.mock import patch
+        now = 1798100000.0
+        hot = {"seven_day": (0.95, now + 3 * driver.DAY), "five_hour": (0.99, now + 3600)}
+        gem = {"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.05, "reset_time": "2026-12-27T15:00:16Z"}]}]}}}
+        m = "claude-bryan/claude-opus-5-6"
+        with patch.object(driver, "NO_LOCAL_LIMITS", True), patch.object(driver, "RUN_UNTIL", now + 100):
+            self.assertTrue(driver.budget_ok(hot, now, m)[0])
+            self.assertTrue(driver.agy_paced("agy/gemini-4-neon-xhigh", gem, now)[0])
+            with patch.object(driver.time, "time", return_value=now):
+                self.assertIsNone(driver.over_caps(hot, m))
+            self.assertFalse(driver.budget_ok(hot, now + 200, m)[0])      # past the deadline: caps return
+        with patch.object(driver, "NO_LOCAL_LIMITS", True), patch.object(driver, "RUN_UNTIL", None):
+            self.assertFalse(driver.budget_ok(hot, now, m)[0])            # never without a deadline
+        with patch.object(driver, "NO_LOCAL_LIMITS", False), patch.object(driver, "RUN_UNTIL", now + 100):
+            self.assertFalse(driver.budget_ok(hot, now, m)[0])
+
     def test_running_session_stop_reasons(self):
         self.assertIsNone(driver.over_caps({"seven_day": (0.5, 0), "five_hour": (0.5, 0)}))
         import time as _t

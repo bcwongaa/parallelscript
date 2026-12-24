@@ -72,6 +72,15 @@ USAGE_POLL = 300            # seconds between Claude account usage checks during
 # gpt-6.2-sol / grok-4.7 give no utilization signal, so cap their sessions per day.
 FALLBACK_SESSIONS_PER_DAY = int(os.environ.get("PTS_PROXY_SESSIONS_PER_DAY", "3"))
 RUN_UNTIL = float(os.environ.get("PTS_HARDENING_UNTIL", "0")) or None
+# Owner 2026-12-24 22:49 HKT: "continue with all limit removed before 25 Dec 1500 GMT+8".
+# Lifts the driver's own usage caps and daily-share pacing (Claude and agy Gemini) for a bounded run
+# only; provider limits, paid-overage blocks, refusal pauses and the deadline still apply.
+NO_LOCAL_LIMITS = os.environ.get("PTS_NO_LOCAL_LIMITS") == "1"
+
+
+def local_limits_off(now: float | None = None) -> bool:
+    now = time.time() if now is None else now
+    return NO_LOCAL_LIMITS and bool(RUN_UNTIL) and now < RUN_UNTIL
 TASK_SCOPE = tuple(os.environ.get("PTS_HARDENING_TASKS", "").split())
 LIMIT_RE = re.compile(r"usage limit|rate.?limit|limit reached|hit your limit|quota|429|overloaded|"
                       r"insufficient|exhausted|credit balance|too many requests", re.I)
@@ -488,6 +497,8 @@ def agy_paced(model: str, usage: dict | None, now: float | None = None) -> tuple
     now = time.time() if now is None else now
     if agy_quota_group(model) == "claude":
         return True, "owner exempted agy Claude models from local pacing", now
+    if local_limits_off(now):
+        return True, "owner removed local limits until the run deadline", now
     d = lambda x: x if isinstance(x, dict) else {}
     groups = d(d(d(usage).get("command")).get("data")).get("groups")
     for g in groups if isinstance(groups, list) else []:
@@ -663,7 +674,7 @@ def claude_usage() -> dict | None:
 
 def over_caps(win: dict | None, model: str = MODEL) -> str | None:
     """Reason to stop a running Claude session, or None."""
-    if not win:
+    if not win or local_limits_off():
         return None
     wk, wk_reset = win.get("seven_day", (0, 0))
     allowed = min(OPUS_HARD_STOP, weekly_allowance(wk_reset, model=model)) if wk_reset else OPUS_HARD_STOP
@@ -677,6 +688,8 @@ def over_caps(win: dict | None, model: str = MODEL) -> str | None:
 def budget_ok(win: dict | None, now: float | None = None, model: str = MODEL) -> tuple[bool, str, float]:
     """May an Opus session start? Returns (ok, reason, retry_at)."""
     now = time.time() if now is None else now
+    if local_limits_off(now):
+        return True, "owner removed local limits until the run deadline", now
     if not win or "seven_day" not in win:
         return True, "no utilization data", now
     wk, wk_reset = win["seven_day"]
