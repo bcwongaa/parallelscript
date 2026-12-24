@@ -1,0 +1,40 @@
+// A callback that sets, clears or unrefs a timer doesn't delay the timers that are already
+// due or waiting, as in Node (H19d review 2, D-245).
+function spin(ms: number): void {
+  const end = performance.now() + ms;
+  while (performance.now() < end) {}
+}
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+// a sleep set before a turn that works for a while still ends at its time
+{
+  const start = performance.now();
+  const waiting = sleep(400).then(() => performance.now() - start);
+  await sleep(10);
+  spin(300);
+  const took = await waiting;
+  console.log("sleep(400) in time:", took >= 399 && took < 600);
+}
+
+// an overdue timer runs after one immediate, whatever the callback before it did to another
+type Change = (other: ReturnType<typeof setTimeout>) => void;
+async function overdue(name: string, change: Change): Promise<void> {
+  const log: string[] = [];
+  const other = setTimeout(() => log.push("other"), 5000);
+  setTimeout(() => {
+    spin(30);
+    change(other);
+    setImmediate(() => {
+      log.push("immediate 1");
+      setImmediate(() => log.push("immediate 2"));
+    });
+    log.push("a");
+  }, 10);
+  setTimeout(() => log.push("overdue"), 25);
+  await sleep(120);
+  clearTimeout(other);
+  console.log(`${name}: ${log.join(", ")}`);
+}
+await overdue("only works", () => {});
+await overdue("clears a timeout", (other) => clearTimeout(other));
+await overdue("unrefs a timeout", (other) => other.unref());
