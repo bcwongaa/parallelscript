@@ -377,6 +377,31 @@ class BudgetTests(unittest.TestCase):
         ok, _, _ = driver.budget_ok({"seven_day": (0.10, reset), "five_hour": (0.1, now)}, now)
         self.assertTrue(ok)
 
+    def test_owner_daily_share_exemption_2026_12_24(self):
+        """quota-router.json daily_share_exempt_until lifts pacing for that account only; caps stay."""
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            conf = Path(d) / "quota-router.json"
+            conf.write_text(json.dumps({"accounts": {"f.json": {
+                "name": "claude-bryan", "daily_share_exempt_until": "2026-12-25T16:00:00+08:00"}}}))
+            exempt_until = 1798185600.0
+            reset = exempt_until + 4 * driver.DAY
+            now = exempt_until - 86400            # day 3 of the window: paced share 34.3%
+            with patch.object(driver, "ROUTER_CONF", conf):
+                m = "claude-bryan/claude-opus-5-6"
+                self.assertTrue(driver.daily_share_exempt(m, now))
+                self.assertFalse(driver.daily_share_exempt(m, exempt_until + 1))
+                self.assertFalse(driver.daily_share_exempt("claude-otc/claude-opus-5-6", now))
+                self.assertFalse(driver.daily_share_exempt("claude-opus-5-5", now))
+                self.assertTrue(driver.budget_ok({"seven_day": (0.40, reset), "five_hour": (0.2, now)}, now, m)[0])
+                self.assertFalse(driver.budget_ok({"seven_day": (0.80, reset), "five_hour": (0.2, now)}, now, m)[0])
+                self.assertFalse(driver.budget_ok({"seven_day": (0.40, reset), "five_hour": (0.75, now)}, now, m)[0])
+                self.assertFalse(driver.budget_ok({"seven_day": (0.40, reset), "five_hour": (0.2, now)}, now,
+                                                  "claude-otc/claude-opus-5-6")[0])
+                conf.write_text("{broken")
+                self.assertFalse(driver.daily_share_exempt(m, now))
+
     def test_running_session_stop_reasons(self):
         self.assertIsNone(driver.over_caps({"seven_day": (0.5, 0), "five_hour": (0.5, 0)}))
         import time as _t

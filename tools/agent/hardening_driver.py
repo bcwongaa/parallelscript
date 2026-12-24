@@ -590,10 +590,33 @@ def windows(event: dict) -> dict | None:
 DAY = 24 * 3600
 
 
-def weekly_allowance(reset_at: float, now: float | None = None) -> float:
-    """Owner 2026-12-16: "do not one shot the usage". Daily-share pacing: on day d (1..7) of
-    the weekly window the run may have used d/7 of the cap, cumulative, so unused days roll forward."""
+ROUTER_CONF = Path.home() / ".hermes/quota-router.json"
+
+
+def daily_share_exempt(model: str = MODEL, now: float | None = None) -> bool:
+    """True while the owner's temporary exemption for this Claude account is running: the account's
+    `daily_share_exempt_until` (ISO time with offset) in quota-router.json, keyed by the account name
+    in the model prefix (claude-bryan/...). Same rule as usage_limit_check.py and quota_router.py.
+    Unprefixed models, missing or timezone-less values mean no exemption."""
+    from datetime import datetime
     now = time.time() if now is None else now
+    account = model.split("/", 1)[0] if "/" in model else ""
+    try:
+        accounts = json.loads(ROUTER_CONF.read_text())["accounts"].values()
+        until = next(datetime.fromisoformat(a["daily_share_exempt_until"]) for a in accounts
+                     if a.get("name") == account and a.get("daily_share_exempt_until"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return False
+    return until.tzinfo is not None and now < until.timestamp()
+
+
+def weekly_allowance(reset_at: float, now: float | None = None, model: str = MODEL) -> float:
+    """Owner 2026-12-16: "do not one shot the usage". Daily-share pacing: on day d (1..7) of
+    the weekly window the run may have used d/7 of the cap, cumulative, so unused days roll forward.
+    While the account's daily-share exemption runs, the whole weekly cap is available."""
+    now = time.time() if now is None else now
+    if daily_share_exempt(model, now):
+        return OPUS_WEEKLY_CAP
     elapsed = max(0.0, min(WEEK, now - (reset_at - WEEK)))
     day = min(7, int(elapsed // DAY) + 1)
     return OPUS_WEEKLY_CAP * day / 7
@@ -638,12 +661,12 @@ def claude_usage() -> dict | None:
     return best or None
 
 
-def over_caps(win: dict | None) -> str | None:
+def over_caps(win: dict | None, model: str = MODEL) -> str | None:
     """Reason to stop a running Claude session, or None."""
     if not win:
         return None
     wk, wk_reset = win.get("seven_day", (0, 0))
-    allowed = min(OPUS_HARD_STOP, weekly_allowance(wk_reset)) if wk_reset else OPUS_HARD_STOP
+    allowed = min(OPUS_HARD_STOP, weekly_allowance(wk_reset, model=model)) if wk_reset else OPUS_HARD_STOP
     if wk >= allowed:
         return f"weekly {wk:.0%} >= today's share {allowed:.0%}"
     if win.get("five_hour", (0, 0))[0] >= OPUS_FIVE_HOUR_START:
@@ -651,13 +674,13 @@ def over_caps(win: dict | None) -> str | None:
     return None
 
 
-def budget_ok(win: dict | None, now: float | None = None) -> tuple[bool, str, float]:
+def budget_ok(win: dict | None, now: float | None = None, model: str = MODEL) -> tuple[bool, str, float]:
     """May an Opus session start? Returns (ok, reason, retry_at)."""
     now = time.time() if now is None else now
     if not win or "seven_day" not in win:
         return True, "no utilization data", now
     wk, wk_reset = win["seven_day"]
-    allowed = weekly_allowance(wk_reset, now)
+    allowed = weekly_allowance(wk_reset, now, model)
     if wk >= allowed:
         # when will the allowance catch up with current use?
         if wk >= OPUS_WEEKLY_CAP:
@@ -833,7 +856,7 @@ def run_once(n: int, model: str = MODEL, timeout: float = SESSION_TIMEOUT) -> di
             if w:
                 LAST_WINDOWS[model] = w
                 (ROOT / "usage.json").write_text(json.dumps({"model": model, "at": time.time(), **w}))
-            why = over_caps(w)
+            why = over_caps(w, model)
             if why:
                 budget_hit.append(w)
                 log(f"STOP: Claude {why}; ending the session (work is committed slice by slice)")
@@ -1048,7 +1071,7 @@ def pick_model(cooldown: dict, notes: list | None = None) -> str | None:
                 LAST_WINDOWS[model] = w
             stale = LAST_WINDOWS.get(model) or {}
             LAST_WINDOWS[model] = {k: v for k, v in stale.items() if not v[1] or v[1] > time.time()}
-            fine, why, retry = budget_ok(LAST_WINDOWS.get(model))
+            fine, why, retry = budget_ok(LAST_WINDOWS.get(model), model=model)
             if not fine:  # don't spend a probe on an account that is over its paced share
                 cooldown[model] = retry
                 log(f"budget: {model} paused until {time.strftime('%m-%d %H:%M', time.localtime(retry))} ({why})")
@@ -1057,7 +1080,7 @@ def pick_model(cooldown: dict, notes: list | None = None) -> str | None:
                 continue
         ok, txt = probe(model)
         if ok and is_claude(model):
-            fine, why, retry = budget_ok(LAST_WINDOWS.get(model))
+            fine, why, retry = budget_ok(LAST_WINDOWS.get(model), model=model)
             if not fine:
                 cooldown[model] = retry
                 log(f"budget: {model} paused until {time.strftime('%m-%d %H:%M', time.localtime(retry))} ({why})")
@@ -1148,7 +1171,7 @@ def main() -> None:
                 if is_agy(model):
                     fine, why, retry = agy_paced(model, agy_usage())
                 else:
-                    fine, why, retry = budget_ok(LAST_WINDOWS.get(model, {}))
+                    fine, why, retry = budget_ok(LAST_WINDOWS.get(model, {}), model=model)
                 cooldown[model] = retry if not fine else time.time() + 1800
                 notify(f"{model} reached its share ({why}); session stopped, paused until "
                        f"{time.strftime('%a %H:%M', time.localtime(cooldown[model]))}.")
