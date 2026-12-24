@@ -34,6 +34,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/microsoft/typescript-go/pts/driver"
+	"github.com/microsoft/typescript-go/pts/toolchain"
 	"gotest.tools/v3/assert"
 )
 
@@ -1112,5 +1113,49 @@ func TestFetchHTTPSPublicSite(t *testing.T) {
 		}
 		got := runTLSProgram(t, env, exe, "https://"+publicSite+"/")
 		assert.Check(t, got.stdout == want && got.exitCode == 0, "%v: got exit code %d, stdout %q, want %q; stderr:\n%s", env, got.exitCode, got.stdout, want, got.stderr)
+	}
+}
+
+func TestMacOSSystemRootAnchorLoader(t *testing.T) {
+	t.Parallel()
+	tc, err := toolchain.New()
+	assert.NilError(t, err)
+	dir := t.TempDir()
+	ca := newAuthority(t, "PTS macOS Anchor Test CA", "p256", nil, nil)
+	derPath := filepath.Join(dir, "ca.der")
+	assert.NilError(t, os.WriteFile(derPath, ca.cert.Raw, 0o600))
+
+	want := strings.Join([]string{
+		"mode=0 ok=1 has_cert=1 live_refs=0",
+		"mode=1 ok=0 has_cert=0 live_refs=0",
+		"mode=2 ok=0 has_cert=0 live_refs=0",
+		"mode=3 ok=0 has_cert=0 live_refs=0",
+		"mode=4 ok=0 has_cert=0 live_refs=0",
+		"mode=5 ok=1 has_cert=1 live_refs=0",
+		"mode=6 ok=0 has_cert=0 live_refs=0",
+		"mode=7 ok=0 has_cert=0 live_refs=0",
+		"mode=8 ok=0 has_cert=0 live_refs=0",
+		"mode=9 ok=0 has_cert=0 live_refs=0",
+		"mode=10 ok=0 has_cert=0 live_refs=0",
+	}, "\n") + "\n"
+
+	for _, profile := range []struct {
+		name string
+		p    toolchain.Profile
+	}{
+		{"release", toolchain.Release},
+		{"sanitize", toolchain.Sanitize},
+	} {
+		t.Run(profile.name, func(t *testing.T) {
+			rt, err := tc.Runtime(t.Context(), profile.p)
+			assert.NilError(t, err)
+			rt.IncludeDirs = append(rt.IncludeDirs, filepath.Join(tc.Home, "pts/runtime/src"))
+			exe := filepath.Join(dir, "roots-"+profile.name)
+			assert.NilError(t, tc.CompileProgram(t.Context(), rt, []string{"testdata/macos_roots/roots.c"}, exe))
+			got := execute(t, dir, nil, exe, derPath)
+			assert.Equal(t, got.exitCode, 0, "stdout:\n%s\nstderr:\n%s", got.stdout, got.stderr)
+			assert.Equal(t, got.stdout, want, "stderr:\n%s", got.stderr)
+			assert.Equal(t, got.stderr, "")
+		})
 	}
 }
