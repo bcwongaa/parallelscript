@@ -411,7 +411,7 @@ class BudgetTests(unittest.TestCase):
         m = "claude-bryan/claude-opus-5-6"
         with patch.object(driver, "NO_LOCAL_LIMITS", True), patch.object(driver, "RUN_UNTIL", now + 100):
             self.assertTrue(driver.budget_ok(hot, now, m)[0])
-            self.assertTrue(driver.agy_paced("agy/gemini-4-neon-xhigh", gem, now)[0])
+            self.assertFalse(driver.agy_paced("agy/gemini-4-neon-xhigh", gem, now)[0])  # Neon keeps its daily share
             with patch.object(driver.time, "time", return_value=now):
                 self.assertIsNone(driver.over_caps(hot, m))
             self.assertFalse(driver.budget_ok(hot, now + 200, m)[0])      # past the deadline: caps return

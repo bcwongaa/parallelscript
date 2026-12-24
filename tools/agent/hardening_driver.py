@@ -73,7 +73,8 @@ USAGE_POLL = 300            # seconds between Claude account usage checks during
 FALLBACK_SESSIONS_PER_DAY = int(os.environ.get("PTS_PROXY_SESSIONS_PER_DAY", "3"))
 RUN_UNTIL = float(os.environ.get("PTS_HARDENING_UNTIL", "0")) or None
 # Owner 2026-12-24 22:49 HKT: "continue with all limit removed before 25 Dec 1500 GMT+8".
-# Lifts the driver's own usage caps and daily-share pacing (Claude and agy Gemini) for a bounded run
+# Lifts the driver's own Claude usage caps and daily-share pacing for a bounded run (agy Gemini keeps
+# its daily share: owner 2026-12-24 23:15 "For neon you just need to follow the daily usage")
 # only; provider limits, paid-overage blocks, refusal pauses and the deadline still apply.
 NO_LOCAL_LIMITS = os.environ.get("PTS_NO_LOCAL_LIMITS") == "1"
 
@@ -497,8 +498,8 @@ def agy_paced(model: str, usage: dict | None, now: float | None = None) -> tuple
     now = time.time() if now is None else now
     if agy_quota_group(model) == "claude":
         return True, "owner exempted agy Claude models from local pacing", now
-    if local_limits_off(now):
-        return True, "owner removed local limits until the run deadline", now
+    # Owner 2026-12-24 23:15 HKT: "For neon you just need to follow the daily usage" -- the
+    # PTS_NO_LOCAL_LIMITS switch lifts Claude's caps only; Gemini keeps its daily share.
     d = lambda x: x if isinstance(x, dict) else {}
     groups = d(d(d(usage).get("command")).get("data")).get("groups")
     for g in groups if isinstance(groups, list) else []:
