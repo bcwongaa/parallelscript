@@ -374,8 +374,9 @@ static size_t queued(connection *c) { return uv_stream_get_write_queue_size((uv_
 /* The phase fixture substitutes a count. -1 reads the socket. Nothing else writes it. */
 static long pts_http_unacked_stand_in = -1;
 
-/* Bytes the peer has not acknowledged. Linux TIOCOUTQ (SIOCOUTQ) is write_seq - snd_una,
-   unsent plus unacked. A failure falls back to the libuv queue alone. */
+/* Bytes the peer has not acknowledged: Linux TIOCOUTQ (SIOCOUTQ) is write_seq - snd_una,
+   and macOS SO_NWRITE is so->so_snd.sb_cc (unsent plus unacked). A failure falls back to
+   the libuv queue alone. */
 static size_t kernel_unacked(connection *c) {
   if (pts_http_unacked_stand_in >= 0) {
     return (size_t)pts_http_unacked_stand_in;
@@ -385,9 +386,16 @@ static size_t kernel_unacked(connection *c) {
     return 0;
   }
   int pending = 0;
+#if defined(__APPLE__) && defined(__MACH__)
+  socklen_t len = sizeof pending;
+  if (getsockopt((int)fd, SOL_SOCKET, SO_NWRITE, &pending, &len) != 0 || pending < 0) {
+    return 0;
+  }
+#else
   if (ioctl((int)fd, TIOCOUTQ, &pending) != 0 || pending < 0) {
     return 0;
   }
+#endif
   return (size_t)pending;
 }
 
