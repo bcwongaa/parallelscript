@@ -1644,21 +1644,29 @@ func (l *lowerer) isNewArrayIn(node *ast.Node, fn *ast.Node) bool {
 			return false
 		}
 		return newArrayMethods[method] || sameArrayMethods[method] && l.isNewArrayIn(callee.Expression(), fn)
-	case ast.KindIdentifier:
-		if fn != nil {
-			initializer := l.constMadeIn(node, fn)
-			return initializer != nil && l.isNewArrayIn(initializer, fn)
+	case ast.KindConditionalExpression:
+		conditional := node.AsConditionalExpression()
+		return l.isNewOrNullish(conditional.WhenTrue, fn) && l.isNewOrNullish(conditional.WhenFalse, fn)
+	case ast.KindBinaryExpression:
+		binary := node.AsBinaryExpression()
+		switch binary.OperatorToken.Kind {
+		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+			return l.isNewOrNullish(binary.Left, fn) && l.isNewOrNullish(binary.Right, fn)
+		case ast.KindAmpersandAmpersandToken, ast.KindCommaToken:
+			return l.isNewArrayIn(binary.Right, fn) // a falsy left is no array
 		}
-		return l.isSingleUseConst(node)
+	case ast.KindIdentifier:
+		initializer := l.constMadeIn(node, fn)
+		return initializer != nil && l.isNewArrayIn(initializer, fn)
 	}
 	return false
 }
 
-// isSingleUseConst reports whether node names a local const whose initializer makes a
-// new array (isNewArray) and which node is the only use of.
-func (l *lowerer) isSingleUseConst(node *ast.Node) bool {
-	initializer := l.singleUseConstInitializer(node)
-	return initializer != nil && l.isNewArray(initializer)
+// isNewOrNullish reports whether node, whose value an operator may give, makes a new array
+// (isNewArrayIn) or is null or undefined.
+func (l *lowerer) isNewOrNullish(node *ast.Node, fn *ast.Node) bool {
+	node = ast.SkipParentheses(node)
+	return node.Kind == ast.KindNullKeyword || node.Kind == ast.KindVoidExpression || isUndefined(node) || l.isNewArrayIn(node, fn)
 }
 
 // singleUseConstInitializer is the initializer of the local const node names if node is its
@@ -1703,17 +1711,17 @@ func (l *lowerer) valueSymbolAt(name *ast.Node) *ast.Symbol {
 }
 
 // constMadeIn is the initializer of the local const node names if node is its only use and
-// fn makes it each time it runs node: fn declares it, and no loop or function between the
-// declaration and node runs node again with the same const (a loop doesn't run a returned
-// value again). A const of the enclosing code is the same at each of flatMap's calls of fn
-// (H05 review round 6).
+// each time node runs the const was made for it: fn (nil: any function) declares it, and no
+// loop or function between the declaration and node runs node again with the same const (a
+// loop doesn't run a returned value again). A const of the enclosing code is the same at
+// each call of a function that names it (H05 review round 6, H19c).
 func (l *lowerer) constMadeIn(node *ast.Node, fn *ast.Node) *ast.Node {
 	initializer := l.singleUseConstInitializer(node)
 	if initializer == nil {
 		return nil
 	}
 	declaration := initializer.Parent
-	if declaration.Pos() < fn.Pos() || declaration.End() > fn.End() {
+	if fn != nil && (declaration.Pos() < fn.Pos() || declaration.End() > fn.End()) {
 		return nil
 	}
 	returned := false
@@ -1774,6 +1782,28 @@ func (l *lowerer) isReadOnlyArgument(node *ast.Node) bool {
 		return false
 	}
 	return l.onlyReads(fn, l.checker.GetSymbolAtLocation(param.Name()))
+}
+
+// isFlattened reports whether node is an array that a function written as flatMap's callback
+// returns: flatMap reads its elements and keeps no reference to it, so that it is copied
+// can't be told (its elements that are arrays themselves are keepsLeaf's to check).
+func (l *lowerer) isFlattened(node *ast.Node) bool {
+	node = valueConsumer(node)
+	for node.Parent.Kind == ast.KindConditionalExpression && node.Parent.AsConditionalExpression().Condition != node {
+		node = valueConsumer(node.Parent)
+	}
+	fn := ast.GetContainingFunction(node)
+	if fn == nil || fn.Kind != ast.KindArrowFunction && fn.Kind != ast.KindFunctionExpression || node.Parent != fn && node.Parent.Kind != ast.KindReturnStatement {
+		return false
+	}
+	callback := valueConsumer(fn)
+	call := callback.Parent
+	if call.Kind != ast.KindCallExpression || slices.Index(call.Arguments(), callback) != 0 {
+		return false
+	}
+	callee := ast.SkipParentheses(call.Expression())
+	_, method, _ := strings.Cut(l.libMemberName(callee), ".")
+	return callee.Kind == ast.KindPropertyAccessExpression && method == "flatMap"
 }
 
 // onlyReads reports whether every use of the array parameter param in the body of fn

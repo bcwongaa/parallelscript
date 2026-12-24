@@ -644,25 +644,126 @@ func (l *lowerer) placeType(node *ast.Node) ir.Type {
 	return l.irTypeOrNone(contextual, node)
 }
 
+// literalIsWrittenAsOwn reports whether objectLiteral will lower literal with
+// l.literalAsWritten = true because an enclosing accessor or spread object literal
+// lowers its property via expressionAsWritten (matching objects.go:458-466, 569).
+func (l *lowerer) literalIsWrittenAsOwn(literal *ast.Node) bool {
+	if l.literalAsWritten {
+		return true
+	}
+	parent := literal.Parent
+	for parent != nil && (parent.Kind == ast.KindParenthesizedExpression || parent.Kind == ast.KindSatisfiesExpression) {
+		parent = parent.Parent
+	}
+	if parent == nil || parent.Kind != ast.KindPropertyAssignment || parent.Initializer() == nil {
+		return false
+	}
+	if skipParensAndSatisfies(parent.Initializer()) != literal {
+		return false
+	}
+	outer := parent.Parent
+	if outer == nil || outer.Kind != ast.KindObjectLiteralExpression {
+		return false
+	}
+	if l.literalIsWrittenAsOwn(outer) {
+		return true
+	}
+	if l.recordContext(outer) != nil {
+		return false
+	}
+	props := outer.AsObjectLiteralExpression().Properties.Nodes
+	hasSpread := slices.ContainsFunc(props, isSpreadAssignment)
+	hasAccessor := len(l.literalAccessors(l.literalType(outer))) > 0
+	if !hasSpread && !hasAccessor {
+		return false
+	}
+	fieldType := l.literalFieldType(parent)
+	return fieldType != nil && !isRecordType(fieldType) && l.recordContext(literal) != nil
+}
+
 // literalFieldType is the type of the field that property, of an object literal, gives
-// a value of the shape or hash-map type objectLiteral makes it as (madeLiterals):
-// `column?: string` of an Agg for `{ kind, column }`, the value type of a
-// `Record<string, unknown>`; nil for a computed name, or a field that isn't a union
-// where tsc's type has one (a `Partial<Record<K, V>>`'s).
+// a value of the shape or hash-map type objectLiteral makes it as (madeLiterals, or the
+// exact same recordContext / literalType resolution when hoisted before objectLiteral
+// runs): `column?: string` of an Agg for `{ kind, column }`, the value type of a
+// `Record<string, unknown>`, or nil for a dynamic computed name on a non-record shape.
 func (l *lowerer) literalFieldType(property *ast.Node) ir.Type {
-	literal, name := property.Parent, property.Name()
-	if literal.Kind != ast.KindObjectLiteralExpression || name.Kind != ast.KindIdentifier && name.Kind != ast.KindStringLiteral && name.Kind != ast.KindNumericLiteral {
+	literal := property.Parent
+	if literal == nil || literal.Kind != ast.KindObjectLiteralExpression {
 		return nil
 	}
-	switch made := l.madeLiterals[literal].(type) {
-	case *ir.MapType:
-		return made.Value
-	case *ir.Class:
-		if field := made.Field(name.Text()); field != nil {
-			return field.Type
+	if made := l.madeLiterals[literal]; made != nil {
+		switch made := made.(type) {
+		case *ir.MapType:
+			return made.Value
+		case *ir.Class:
+			if field := l.writtenField(made, property); field != nil {
+				return field.Type
+			}
 		}
+		return nil
 	}
-	return nil // not being made by objectLiteral (a value read before a yield)
+	// Hoisted before objectLiteral runs: match expressionAsWritten when an enclosing
+	// accessor or spread literal will lower this nested literal as its own type, and
+	// resolve the exact record or shape field type objectLiteral will make (quietly).
+	if l.literalIsWrittenAsOwn(literal) {
+		saved := l.literalAsWritten
+		l.literalAsWritten = true
+		defer func() { l.literalAsWritten = saved }()
+	}
+	if rt := l.recordContext(literal); rt != nil {
+		var value ir.Type
+		l.quietly(func() bool {
+			if mt, _ := l.recordType(rt, literal); mt != nil {
+				value = mt.Value
+			}
+			return false
+		})
+		return value
+	}
+	name := property.Name()
+	if name == nil {
+		return nil
+	}
+	lit := l.literalType(literal)
+	var prop *ast.Symbol
+	if isIteratorName(name) {
+		want := memberName(property)
+		for _, p := range l.checker.GetPropertiesOfType(lit) {
+			if propertyName(p) == want {
+				prop = p
+				break
+			}
+		}
+	} else {
+		var propName string
+		switch name.Kind {
+		case ast.KindComputedPropertyName:
+			constant, ok := l.constantName(name)
+			if !ok {
+				return nil
+			}
+			propName = constant
+		default:
+			if sym := l.checker.GetSymbolAtLocation(name); sym != nil {
+				propName = sym.Name
+			} else {
+				propName = name.Text()
+			}
+		}
+		prop = l.checker.GetPropertyOfType(lit, propName)
+	}
+	if prop == nil || prop.Flags&ast.SymbolFlagsMethod != 0 {
+		return nil
+	}
+	var fieldType ir.Type
+	l.quietly(func() bool {
+		fieldType = l.propertyType(prop, literal)
+		if fieldType != nil && prop.Flags&ast.SymbolFlagsOptional != 0 {
+			fieldType = l.withUndefined(fieldType)
+		}
+		return false
+	})
+	return fieldType
 }
 
 // callsProgramFunction reports whether call calls a function of the program, not a
@@ -762,14 +863,18 @@ func (l *lowerer) looseValue(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr 
 func (l *lowerer) looseUse(x ir.Expr, narrow ir.Type, node *ast.Node, symbol *ast.Symbol) ir.Expr {
 	shortCircuit := l.holdsShortCircuit(symbol)
 	switch {
-	case !shortCircuit && l.goesWhereUndefinedGoes(node):
+	case l.goesWhereUndefinedGoes(node):
 		return l.looseValue(x, narrow, node)
 	case l.isTestedOperand(node):
 		return x
 	case shortCircuit && l.takesFalsy(node, ir.Undefined):
 		return l.looseValue(x, narrow, node)
 	case shortCircuit && holdsMember(narrow, ir.Bool) && isUnion(x.Type()):
-		return missingAsFalse(x, narrow, []ir.Type{ir.Undefined})
+		read := l.looseRead(x, narrow, node) // checked: a call may have changed what narrow leaves out
+		if read == nil {
+			return nil
+		}
+		return &ir.Conditional{Cond: &ir.IsNullish{X: x, Only: ir.Undefined}, Then: falseAs(narrow), Else: read}
 	}
 	return l.looseRead(x, narrow, node)
 }

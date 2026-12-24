@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"gotest.tools/v3/assert"
 )
 
@@ -237,13 +236,13 @@ func waitAcked(t *testing.T, tcp *net.TCPConn) {
 	assert.NilError(t, err)
 	deadline := time.Now().Add(time.Second)
 	for {
-		var info *unix.TCPInfo
+		var unacked uint32
 		var infoErr error
 		assert.NilError(t, raw.Control(func(fd uintptr) {
-			info, infoErr = unix.GetsockoptTCPInfo(int(fd), unix.SOL_TCP, unix.TCP_INFO)
+			unacked, infoErr = tcpUnacked(fd)
 		}))
 		assert.NilError(t, infoErr)
-		if info.Unacked == 0 {
+		if unacked == 0 {
 			return
 		}
 		if time.Now().After(deadline) {

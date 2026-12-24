@@ -4,7 +4,7 @@
 import { serve, type Server, type ServeOptions, type TLSOptions } from "pts:http";
 
 const large = "w".repeat(8 * 1024 * 1024);
-const medium = "m".repeat(256 * 1024);
+const medium = "m".repeat(Number(process.env.H14_MEDIUM_BYTES ?? 256 * 1024)); // fits the kernel's buffers, not the client's
 const slowHandlerMilliseconds = 1200;
 
 type ConnectionServeOptions = ServeOptions & {

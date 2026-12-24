@@ -255,11 +255,19 @@ func (l *lowerer) recordKey(node *ast.Node) ir.Expr {
 // type tsc gives node. nil if it fails (reported).
 func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallback *ast.Node, nullish bool) ir.Expr {
 	record, key := l.recordElementOperands(element)
-	if isDiscarded(node) {
+	if l.isDiscarded(node) {
 		if record == nil {
 			return nil
 		}
 		mt := record.Type().(*ir.MapType)
+		fb := l.expression(fallback)
+		if fb == nil {
+			return nil
+		}
+		if mt.Value == ir.Null || mt.Value == ir.Undefined || mt.Value == ir.Void {
+			// A null or undefined value is always nullish and always falsy, whether present or missing.
+			return &ir.Sequence{X: &ir.Sequence{X: record, Y: key}, Y: discard(fb, &ir.UndefinedConst{})}
+		}
 		value := l.newLocal("value", mt.Value)
 		ref := &ir.LocalRef{Local: value}
 		var found ir.Expr = &ir.MapCall{Op: ir.MapGetInto, Args: []ir.Expr{record, key, ref}, Map: mt}
@@ -268,10 +276,6 @@ func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallb
 			found = &ir.Logical{Op: ir.And, X: found, Y: truthOf(ref)}
 		case nullish && isDynamic(t):
 			found = &ir.Logical{Op: ir.And, X: found, Y: &ir.Unary{Op: ir.Not, X: &ir.IsNullish{X: ref}}}
-		}
-		fb := l.expression(fallback)
-		if fb == nil {
-			return nil
 		}
 		return &ir.Bind{Local: value, Value: &ir.LeftOut{T: mt.Value}, In: &ir.Conditional{Cond: found, Then: &ir.UndefinedConst{}, Else: discard(fb, &ir.UndefinedConst{})}}
 	}
@@ -291,7 +295,7 @@ func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallb
 		return nil
 	}
 	result = l.withFalsyOf(result, value.Type(), node)
-	x := l.recordFallback(record, key, nullish, result, node, func(t ir.Type) ir.Expr {
+	x := l.recordFallback(record, key, nullish, result, element, node, func(t ir.Type) ir.Expr {
 		return l.convert(value, t, fallback)
 	})
 	if x != nil && t != required && !l.takesUndefined(node) {
@@ -308,8 +312,15 @@ func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallb
 // recordFallback is, as type result, the value of the key in record if it has one (that
 // is truthy, unless nullish; not null or undefined, if nullish), else what fallback makes
 // of type result (at node, for errors).
-func (l *lowerer) recordFallback(record ir.Expr, key ir.Expr, nullish bool, result ir.Type, node *ast.Node, fallback func(ir.Type) ir.Expr) ir.Expr {
+func (l *lowerer) recordFallback(record ir.Expr, key ir.Expr, nullish bool, result ir.Type, element *ast.Node, node *ast.Node, fallback func(ir.Type) ir.Expr) ir.Expr {
 	mt := record.Type().(*ir.MapType)
+	if mt.Value == ir.Null || mt.Value == ir.Undefined || mt.Value == ir.Void {
+		otherwise := fallback(result)
+		if otherwise == nil {
+			return nil
+		}
+		return &ir.Sequence{X: &ir.Sequence{X: record, Y: key}, Y: otherwise}
+	}
 	value := l.newLocal("value", mt.Value)
 	ref := &ir.LocalRef{Local: value}
 	var found ir.Expr = &ir.MapCall{Op: ir.MapGetInto, Args: []ir.Expr{record, key, ref}, Map: mt}
@@ -319,10 +330,13 @@ func (l *lowerer) recordFallback(record ir.Expr, key ir.Expr, nullish bool, resu
 	case nullish && isDynamic(t):
 		found = &ir.Logical{Op: ir.And, X: found, Y: &ir.Unary{Op: ir.Not, X: &ir.IsNullish{X: ref}}}
 	}
-	var then ir.Expr = ref
+	var then ir.Expr // a value the test let through
 	if isUnion(mt.Value) {
-		then = fromUnion(ref, result) // a value the test let through
-	} else if then = l.convert(ref, result, node); then == nil {
+		then = l.keptOperand(false, ref, result, element)
+	} else {
+		then = l.convert(ref, result, node)
+	}
+	if then == nil {
 		return nil
 	}
 	otherwise := fallback(result)
@@ -338,7 +352,7 @@ func (l *lowerer) recordFallback(record ir.Expr, key ir.Expr, nullish bool, resu
 func (l *lowerer) recordElementOrSet(node *ast.Node, target place, valueNode *ast.Node, nullish bool) ir.Expr {
 	return l.withObject(target, func(target place) ir.Expr {
 		t := target.valueType()
-		x := l.recordFallback(target.object, target.key, nullish, t, valueNode, func(ir.Type) ir.Expr {
+		x := l.recordFallback(target.object, target.key, nullish, t, valueNode.Parent.AsBinaryExpression().Left, valueNode, func(ir.Type) ir.Expr {
 			value := l.expression(valueNode)
 			if value == nil {
 				return nil

@@ -390,6 +390,7 @@ type lowerer struct {
 	helpers              map[helperKey]*ir.Func             // the helpers of the array methods that take callbacks; nil if one failed
 	copyShapesOptional   bool                               // prepareDynamicTarget leaves an object type it can't make a copy shape for without one (prepareCheckedUnion)
 	literalAsWritten     bool                               // an accessor literal's property is lowered as its own type, not as a contextual record (H16)
+	quiet                int                                // depth inside quietly(): speculative failures must not cache nil in shapesByType/interfacesByType
 	mapTypes             []*ir.MapType                      // the map and set types met
 	unions               []*ir.Union                        // the union types met
 	chainObjects         map[*ast.Node]chainObject          // the objects of the `?.` links whose chains are being lowered
@@ -1098,6 +1099,9 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 	case value.Type() == ir.Value:
 		return l.dynamicConversion(value, target, node)
 	case isUnion(target):
+		if widened := l.widenNumber(value, target.(*ir.Union)); widened != nil {
+			return widened
+		}
 		return l.toUnion(value, target.(*ir.Union), node)
 	case ir.IsNumeric(value.Type()) && ir.IsNumeric(target):
 		return &ir.Convert{X: value, To: target}
@@ -1111,7 +1115,7 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 		return &ir.NewArray{Array: target.(*ir.Array)} // `[]` nested in a literal, typed never[], fits any array type
 	case isDynamicArray(value.Type()) && isArray(target):
 		return l.dynamicConversion(box(value), target, node) // an any[] (`new Array(n).fill(0)`, `Array.from(…, () => [])`) copied and checked, as dynamic data is (D-071)
-	case (isArray(value.Type()) || isTuple(value.Type())) && isArray(target) && (l.isNewArray(node) || l.isReadOnlyArgument(node)) && !l.copiesInstanceElements(target, node):
+	case (isArray(value.Type()) || isTuple(value.Type())) && isArray(target) && (l.isNewArray(node) || l.isReadOnlyArgument(node) || l.isFlattened(node)) && !l.copiesInstanceElements(target, node):
 		if isTuple(value.Type()) {
 			return l.tupleAsArray(value, target.(*ir.Array), node)
 		}
@@ -1126,6 +1130,38 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 		l.notSupportedYet(node, fmt.Sprintf("converting %s to %s is", value.Type(), target))
 		return nil
 	}
+}
+
+// widenNumber is value, a number of one type or null or undefined, as u, which holds a
+// number of another type: `i32 | undefined` as a `number | undefined`. nil if it isn't one.
+// The semantic pass rejected the conversions that lose something.
+func (l *lowerer) widenNumber(value ir.Expr, u *ir.Union) ir.Expr {
+	from, to := numericMember(value.Type()), numericMember(u)
+	if from == nil || to == nil || from == to || slices.ContainsFunc(value.Type().(*ir.Union).Members, func(m ir.Type) bool { return m != from && !(isNullish(m) && u.Has(m)) }) {
+		return nil
+	}
+	tmp := l.newLocal("value", value.Type())
+	ref := &ir.LocalRef{Local: tmp}
+	number := &ir.ToUnion{X: &ir.Convert{X: fromUnion(ref, from), To: to}, To: u}
+	return &ir.Bind{Local: tmp, Value: value, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: fromUnion(ref, u), Else: number}}
+}
+
+// numericMember is the one numeric member of t, a union, or nil.
+func numericMember(t ir.Type) ir.Type {
+	u, ok := t.(*ir.Union)
+	if !ok {
+		return nil
+	}
+	var number ir.Type
+	for _, m := range u.Members {
+		if ir.IsNumeric(m) {
+			if number != nil {
+				return nil
+			}
+			number = m
+		}
+	}
+	return number
 }
 
 // copiesFetchInit reports whether u has a RequestInit or ResponseInit member, whose values
@@ -3050,7 +3086,7 @@ func (l *lowerer) elementEquality(op ir.BinaryOp, loose bool, element *ast.Node,
 	if s == nil || t == nil {
 		return nil
 	}
-	if !elementFirst && !(isPure(s) && isPure(i)) { // the element's own operands may assign what other reads
+	if !elementFirst && !(isPure(t) && isPure(s) && isPure(i)) { // other runs first, and the element's operands may assign what it reads
 		left := l.newLocal("left", ir.String)
 		var equals ir.Expr = &ir.CallBuiltin{Builtin: ir.StringElementEquals, Args: []ir.Expr{s, i, &ir.LocalRef{Local: left}}}
 		if op == ir.Ne {
@@ -3239,7 +3275,7 @@ func (l *lowerer) assignment(node *ast.Node) ir.Expr {
 // an erased type (D-078) keeps it dynamic, as it holds what the caller passed (a
 // `number[]` where `[]` is an `any[]`).
 func (l *lowerer) assignmentValue(target place, stored ir.Expr, node *ast.Node) ir.Expr {
-	if stored == nil || isDiscarded(node) {
+	if stored == nil || l.isDiscarded(node) {
 		return stored
 	}
 	left := node.AsBinaryExpression().Left
@@ -3305,7 +3341,7 @@ func (l *lowerer) compoundAssignment(node *ast.Node) ir.Expr {
 			}
 			stored := target.store(value, false)
 			if stored.Type() != current.Type() { // a read tsc narrowed: a dynamic place's, a loose local's
-				if _, kept := l.keptCurrent[node]; isDiscarded(node) && !kept {
+				if _, kept := l.keptCurrent[node]; l.isDiscarded(node) && !kept {
 					current = target.read() // nothing uses the value, so nothing checks what was stored
 				} else if stored = l.checkedConversion(stored, current.Type(), expr.Right); stored == nil {
 					return nil
@@ -3700,15 +3736,37 @@ func one(t ir.Type) ir.Expr {
 	return &ir.NumberConst{Value: 1}
 }
 
-// conditional lowers `cond ? a : b`; the branches must have one type.
+// conditional lowers `cond ? a : b`; the branches must have one type unless discarded.
 func (l *lowerer) conditional(node *ast.Node) ir.Expr {
 	expr := node.AsConditionalExpression()
 	cond := l.condition(expr.Condition)
+	if cond == nil {
+		return nil
+	}
+	if l.isDiscarded(node) {
+		then, otherwise := l.discardedBranch(expr.WhenTrue), l.discardedBranch(expr.WhenFalse)
+		if then == nil || otherwise == nil {
+			return nil
+		}
+		return &ir.Conditional{Cond: cond, Then: then, Else: otherwise}
+	}
 	then, otherwise := l.sameType(node, expr.WhenTrue, expr.WhenFalse)
-	if cond == nil || then == nil {
+	if then == nil {
 		return nil
 	}
 	return &ir.Conditional{Cond: cond, Then: then, Else: otherwise}
+}
+
+// discardedBranch lowers a branch of a discarded conditional, preserving dead-operand traps.
+func (l *lowerer) discardedBranch(branch *ast.Node) ir.Expr {
+	if trap := l.deadOperand(branch); trap != nil {
+		return l.convert(trap, ir.Undefined, branch)
+	}
+	x := l.expression(branch)
+	if x == nil {
+		return nil
+	}
+	return discard(x, &ir.UndefinedConst{})
 }
 
 // branch lowers a branch of a conditional whose result may be undefined: an element it
@@ -3725,7 +3783,7 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 	if trap := l.deadOperand(right); trap != nil {
 		return l.logicalWithDeadRight(node, op, left, trap)
 	}
-	if isDiscarded(node) {
+	if l.isDiscarded(node) {
 		cond, y := l.condition(left), l.expression(right)
 		if cond == nil || y == nil {
 			return nil
@@ -3915,7 +3973,13 @@ func (l *lowerer) sameTypeOf(node, a, b *ast.Node, x, y ir.Expr, deadX, deadY bo
 		}
 	}
 	if !deadX && !deadY && (isUnion(x.Type()) || isUnion(y.Type())) { // an undefined that a `&&` in an operand kept, where node's place takes it
-		if t := l.irTypeOrNone(l.typeAt(node), node); t != nil {
+		t := l.irTypeOrNone(l.typeAt(node), node)
+		for _, pair := range [2][2]ir.Expr{{x, y}, {y, x}} { // `c ? new Map() : u && u.m` is a Map<any, any> to tsc, though it is made as u.m's type
+			if u, ok := pair[1].Type().(*ir.Union); ok && l.withoutUndefined(u) == pair[0].Type() {
+				t = pair[0].Type()
+			}
+		}
+		if t != nil {
 			if wide := l.withFalsyOf(l.withFalsyOf(t, x.Type(), node), y.Type(), node); wide != t {
 				if x, y = l.convert(x, wide, a), l.convert(y, wide, b); x == nil || y == nil {
 					return nil, nil
@@ -4014,18 +4078,36 @@ func (l *lowerer) asContextualInterface(node *ast.Node, x ir.Expr, y ir.Expr) (i
 	return &ir.ClassCast{X: x, To: iface}, &ir.ClassCast{X: y, To: iface}
 }
 
+// skipParensAndSatisfies unwraps parentheses and `satisfies` assertions, which have no
+// run-time effect on the value.
+func skipParensAndSatisfies(node *ast.Node) *ast.Node {
+	for {
+		node = ast.SkipParentheses(node)
+		if node.Kind == ast.KindSatisfiesExpression {
+			node = node.Expression()
+			continue
+		}
+		return node
+	}
+}
+
 // condition lowers an expression tested for truth: if and loop conditions, ?:, !, Boolean.
 // Any value can be tested, so s[i] keeps JS's undefined out of range (D-015), and short-
 // circuit / conditional expressions test truth directly without converting their unused
 // non-boolean value to tsc's narrowed type (e.g. `if (last && lo <= last[1] + 1)`).
 func (l *lowerer) condition(node *ast.Node) ir.Expr {
-	if x, ok := l.kept[node]; ok {
-		return l.truthOfExpr(x, node)
+	for {
+		if x, ok := l.kept[node]; ok {
+			return l.truthOfExpr(x, node)
+		}
+		switch node.Kind {
+		case ast.KindParenthesizedExpression, ast.KindSatisfiesExpression:
+			node = node.Expression()
+			continue
+		}
+		break
 	}
-	inner := ast.SkipParentheses(node)
-	if x, ok := l.kept[inner]; ok {
-		return l.truthOfExpr(x, inner)
-	}
+	inner := node
 	switch inner.Kind {
 	case ast.KindBinaryExpression:
 		expr := inner.AsBinaryExpression()
@@ -4107,7 +4189,7 @@ func (l *lowerer) conditionLogical(op ir.LogicalOp, left *ast.Node, right *ast.N
 // === isNullish(a) ? ToBoolean(b) : ToBoolean(a).
 func (l *lowerer) conditionNullish(left *ast.Node, right *ast.Node) ir.Expr {
 	var x ir.Expr
-	if inner := ast.SkipParentheses(left); l.isArrayElement(inner) || l.isTypedArrayElement(inner) || l.isStringElement(inner) || l.isRecordElement(inner) || ast.IsAccessExpression(inner) && l.isNarrowedDynamic(inner.Expression()) {
+	if inner := skipParensAndSatisfies(left); l.isArrayElement(inner) || l.isTypedArrayElement(inner) || l.isStringElement(inner) || l.isRecordElement(inner) || ast.IsAccessExpression(inner) && l.isNarrowedDynamic(inner.Expression()) {
 		x = l.valueExpression(inner)
 	} else {
 		x = l.expression(left)
@@ -4116,7 +4198,7 @@ func (l *lowerer) conditionNullish(left *ast.Node, right *ast.Node) ir.Expr {
 		return nil
 	}
 	switch t := x.Type(); {
-	case t == ir.Null || t == ir.Undefined:
+	case t == ir.Null || t == ir.Undefined || t == ir.Void:
 		y := l.conditionBranch(right)
 		if y == nil {
 			return nil

@@ -1,0 +1,199 @@
+// Regression tests for H19c Review-4 findings (F1–F4) and non-discarded Record<string, null|undefined>.
+// expect:
+// f1-sync:1:1|hi|hello:hello|xy
+// f1-hoisted:ok:1
+// f2-u2:GOT:5|c=1
+// f2-u3:ERR:true
+// f2-comp:undefined:7|undefined|7|undefined|7|undefined|7|c=3
+// f3:false|false|true|F|0|b|3=>false|true
+// f4:12|13|14
+// rec-null:10|20|30|v1,v2,assign,v3
+
+const out: string[] = [];
+
+// --- F1: Narrowed container unions in || / ?? (valid + stale runtime TypeError) ---
+{
+  const b1: { v: Map<string, number> | Set<string> | null } = { v: new Set(["hi"]) };
+  let r1 = "no";
+  if (b1.v instanceof Set) {
+    const s: Set<string> = b1.v || new Set();
+    const s2: Set<string> = b1.v ?? new Set();
+    r1 = s.size + ":" + s2.size;
+  }
+
+  const b2: { v: Record<string, number> | Map<string, string> | null } = { v: new Map([["a", "hi"]]) };
+  let r2 = "no";
+  if (b2.v instanceof Map) {
+    const m: Map<string, string> = b2.v || new Map();
+    r2 = m.get("a") ?? "none";
+  }
+
+  const b3: { v: number[] | string[] | null } = { v: ["hello"] };
+  function isStrArr(x: number[] | string[] | null): x is string[] {
+    return x !== null && x.length > 0 && typeof (x as any)[0] === "string";
+  }
+  let r3 = "no";
+  if (isStrArr(b3.v)) {
+    const a: string[] = b3.v || ["fb"];
+    const a2: string[] = b3.v ?? ["fb"];
+    r3 = a.join(",") + ":" + a2.join(",");
+  }
+
+  const b4: { v: [number, number] | [string, string] | null } = { v: ["x", "y"] };
+  function isStrTup(x: [number, number] | [string, string] | null): x is [string, string] {
+    return x !== null && typeof x[0] === "string";
+  }
+  let r4 = "no";
+  if (isStrTup(b4.v)) {
+    const t: [string, string] = b4.v || ["a", "b"];
+    r4 = t[0] + t[1];
+  }
+
+  out.push("f1-sync:" + [r1, r2, r3, r4].join("|"));
+}
+
+function* f1Hoisted(): Generator<number, string, number> {
+  const b1: { v: Map<string, number> | Set<string> | null } = { v: new Set(["hi"]) };
+  if (b1.v instanceof Set) {
+    const s: Set<string> = b1.v || (yield 1, new Set());
+    return "ok:" + s.size;
+  }
+  return "no";
+}
+{
+  const it = f1Hoisted();
+  const s = it.next();
+  out.push("f1-hoisted:" + s.value);
+}
+
+// --- F2: Hoisted union object literal (no SIGSEGV, no PTS1001) + computed keys ---
+{
+  type U2 = { a?: number; b: number } | { a: number; c: number };
+  const nums: number[] = [10];
+  const [n] = nums;
+  let c = 0;
+  const tick = (): number => ++c;
+  function* gU2(): Generator<number, string, number> {
+    const o: U2 = { a: (tick(), n && 4), c: yield 1 };
+    if ("c" in o) {
+      return "GOT:" + (o.a + 1) + "|c=" + c;
+    }
+    return "other";
+  }
+  const it = gU2();
+  it.next();
+  out.push("f2-u2:" + it.next(7).value);
+}
+
+{
+  type U3 = { a?: string | number; b: number } | { a: string | number; c: number };
+  const xs: string[] = [];
+  const [a] = xs;
+  let c = 0;
+  const tick = (): number => ++c;
+  function* gU3(): Generator<number, string, number> {
+    const o: U3 = { a: (tick(), a && 4), c: yield 1 };
+    if ("c" in o) {
+      const s = o.a;
+      if (typeof s === "number") return "NUM:" + (s + 1);
+      return "STR:" + s.length;
+    }
+    return "other";
+  }
+  let res = "none";
+  try {
+    const it = gU3();
+    it.next();
+    res = String(it.next(7).value);
+  } catch (e) {
+    res = "ERR:" + (e instanceof TypeError);
+  }
+  out.push("f2-u3:" + res);
+}
+
+const enum Key { P = "p" }
+{
+  const xs: string[] = [];
+  const [a] = xs;
+  const nums: number[] = [];
+  const [n] = nums;
+  let c = 0;
+  const tick = (): number => ++c;
+
+  const oSync: { p?: string | number; q: number } = { ["p"]: a && 4, q: 7 };
+
+  function* gComp(): Generator<number, string, number> {
+    const o1: { p?: string | number; q: number } = { ["p"]: (tick(), a && 4), q: yield 1 };
+    const o2: { p?: string | number; q: number } = { [Key.P]: (tick(), a && 4), q: yield 2 };
+    const k = "dyn";
+    const o3: Partial<Record<string, number>> = { [k]: (tick(), n && 4), q: yield 3 };
+    return [String(o1.p), o1.q, String(o2.p), o2.q, String(o3[k]), o3["q"], "c=" + c].join("|");
+  }
+  const it = gComp();
+  let step = it.next();
+  while (!step.done) step = it.next(7);
+  out.push("f2-comp:" + String(oSync.p) + ":" + oSync.q + "|" + step.value);
+}
+
+// --- F3: condition() unwraps satisfies in sync, hoisted, while/for, and discarded ---
+{
+  const ranges: [number, number][] = [];
+  const last = ranges[ranges.length - 1];
+  const m = "a".match(/(a)(b)?/)!;
+  const log: string[] = [];
+  const hit = (t: string): number => { log.push(t); return 1; };
+
+  let c1 = false;
+  if ((last && last[1] > 0) satisfies boolean | [number, number] | undefined) c1 = true;
+  const c2 = Boolean((last && last[1] > 0) satisfies boolean | [number, number] | undefined);
+  const c3 = !((last && last[1] > 0) satisfies boolean | [number, number] | undefined);
+  const c4 = ((last && last[1] > 0) satisfies boolean | [number, number] | undefined) ? "T" : "F";
+  let loops = 0;
+  while ((last && last[1] > 0) satisfies boolean | [number, number] | undefined) { loops++; break; }
+  for (; (last && last[1] > 0) satisfies boolean | [number, number] | undefined; ) { loops++; break; }
+  ((m[2] && m[2].length > 0) satisfies string | boolean | undefined) && hit("a");
+  ((m[2] && m[2].length > 0) satisfies string | boolean | undefined) || hit("b");
+
+  function* gSat(): Generator<number, string, number> {
+    let r1 = false;
+    let r2 = false;
+    if (((last && last[1] > 0) satisfies boolean | [number, number] | undefined) && (yield 1) > 0) r1 = true;
+    if (((last && (yield 2) > 0) satisfies boolean | [number, number] | undefined) || (yield 3) > 0) r2 = true;
+    return r1 + "|" + r2;
+  }
+  const it = gSat();
+  const ys: number[] = [];
+  let s = it.next();
+  while (!s.done) { ys.push(s.value); s = it.next(5); }
+
+  out.push("f3:" + [c1, c2, c3, c4, loops, log.join(","), ys.join(",") + "=>" + s.value].join("|"));
+}
+
+// --- F4: Fresh unkept subtype arrays in nullable conditionals ---
+class F4Base { constructor(public a: number) {} }
+class F4Sub extends F4Base { constructor(a: number, public b: string) { super(a); } }
+{
+  const flag = true;
+  const r1: F4Base[] = (flag ? [new F4Sub(12, "y")] : null) || [new F4Base(9)];
+  const r2: F4Base[] = (flag ? [1].map(() => new F4Sub(13, "z")) : null) || [new F4Base(9)];
+  const xs: F4Sub[] = [new F4Sub(14, "w")];
+  const r3: F4Base[] = (xs.length > 0 ? xs.slice() : null) ?? [new F4Base(9)];
+  out.push("f4:" + [r1[0].a, r2[0].a, r3[0].a].join("|"));
+}
+
+// --- Companion: non-discarded Record<string, null|undefined> ?? / || / ??= ---
+{
+  const log: string[] = [];
+  const hitNumNull = (tag: string, v: number | null): number | null => { log.push(tag); return v; };
+  const hitNull = (tag: string): null => { log.push(tag); return null; };
+  const hitNumUndef = (tag: string, v: number | undefined): number | undefined => { log.push(tag); return v; };
+  const rn: Record<string, null> = { a: null };
+  const v1: number | null = rn["a"] ?? hitNumNull("v1", 10);
+  const v2: number | null = rn["a"] || hitNumNull("v2", 20);
+  rn["a"] ??= hitNull("assign");
+  const ru: Record<string, undefined> = { a: undefined };
+  const v3: number | undefined = ru["a"] ?? hitNumUndef("v3", 30);
+  out.push("rec-null:" + [v1, v2, v3, log.join(",")].join("|"));
+}
+
+console.log(out.join("\n"));

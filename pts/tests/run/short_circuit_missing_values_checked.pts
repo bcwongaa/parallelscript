@@ -56,3 +56,36 @@ attempt("parameter", () => { const u = users["bob"]; return lengthOf(u && u.name
 attempt("literal of its own type", () => { const u = users["bob"]; return JSON.stringify({ name: u && u.name }); });
 attempt("a use of the local", () => { const u = users["bob"]; const name = u && u.name; return name.length; });
 attempt("a mapped array", () => ["bob"].map((id) => { const u = users[id]; return u && u.name; }));
+attempt("a spread", () => { const u = users["bob"]; return JSON.stringify({ a: 1, ...(u && { b: 2 }) }); });
+attempt("an object in an array", () => { const u = users["bob"]; const o: { n: string }[] = [{ n: u && u.name }]; return o.length; });
+
+// A narrowing that a call made stale is checked where the value is used, never taken as it is.
+interface City {
+  city: string;
+}
+interface Holder {
+  value: boolean | City | null;
+  names: Record<string, string | number>;
+}
+const holders: Record<string, Holder> = { a: { value: { city: "c" }, names: { k: "x" } } };
+const cityOf = (c: City | boolean): string => (typeof c === "boolean" ? "a boolean" : c.city);
+attempt("a stale local", () => {
+  const h = holders["a"];
+  let v = h && h.value;
+  const change = (): void => { v = null; };
+  if (v !== null) {
+    change();
+    return cityOf(v);
+  }
+  return "null";
+});
+attempt("a stale entry", () => {
+  const h = holders["a"];
+  const change = (): void => { h.names["k"] = 5; };
+  if (typeof h.names["k"] === "string") {
+    change();
+    const text: string = h.names["k"] || "none";
+    return text;
+  }
+  return "a number";
+});

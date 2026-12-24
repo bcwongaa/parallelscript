@@ -645,7 +645,7 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		return l.expression(expr.Right)
 	}
 	switch t := x.Type(); {
-	case t == ir.Null || t == ir.Undefined:
+	case t == ir.Null || t == ir.Undefined || t == ir.Void:
 		y := right()
 		if y == nil {
 			return nil
@@ -656,7 +656,7 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 	case !isDynamic(t):
 		return x // never null or undefined, so y is never evaluated
 	}
-	if isDiscarded(node) {
+	if l.isDiscarded(node) {
 		y := right()
 		if y == nil {
 			return nil
@@ -851,7 +851,7 @@ func (l *lowerer) nullishAssignment(target place, valueNode *ast.Node) ir.Expr {
 // a variable or field without a value holds undefined outside its type (D-141). A value
 // nothing uses (`x &&= v;`) is left as it is.
 func (l *lowerer) assignedValue(target place, x ir.Expr, node *ast.Node) ir.Expr {
-	if x == nil || isDiscarded(node) || l.hasTypeFlags(node, checker.TypeFlagsNever) {
+	if x == nil || l.isDiscarded(node) || l.hasTypeFlags(node, checker.TypeFlagsNever) {
 		return x
 	}
 	var p ir.Type // the place's type
@@ -898,25 +898,53 @@ func (l *lowerer) assignedValueType(p ir.Type, node *ast.Node) ir.Type {
 	return p
 }
 
-// isDiscarded reports whether nothing uses node's value: it is an expression statement, a
-// comma's left operand (or right, if the comma's value is discarded), void's operand or a
-// for loop's update.
-func isDiscarded(node *ast.Node) bool {
+// isDiscarded reports whether nothing uses node's value: it is an expression statement,
+// void's operand, a for loop's initializer or update, a comma's left operand, the right
+// operand of a discarded comma/&&/||/??, a branch of a discarded conditional, or the body/
+// return expression of a void-returning function.
+func (l *lowerer) isDiscarded(node *ast.Node) bool {
 	child, parent := node, node.Parent
-	for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
-		child, parent = parent, parent.Parent
-	}
-	if parent == nil {
-		return false
-	}
-	switch parent.Kind {
-	case ast.KindExpressionStatement, ast.KindVoidExpression:
-		return true
-	case ast.KindBinaryExpression:
-		comma := parent.AsBinaryExpression()
-		return comma.OperatorToken.Kind == ast.KindCommaToken && (comma.Left == child || isDiscarded(parent))
-	case ast.KindForStatement:
-		return parent.AsForStatement().Incrementor == child
+	for parent != nil {
+		switch parent.Kind {
+		case ast.KindParenthesizedExpression, ast.KindSatisfiesExpression:
+			child, parent = parent, parent.Parent
+			continue
+		case ast.KindExpressionStatement, ast.KindVoidExpression:
+			return true
+		case ast.KindForStatement:
+			f := parent.AsForStatement()
+			return f.Initializer == child || f.Incrementor == child
+		case ast.KindBinaryExpression:
+			b := parent.AsBinaryExpression()
+			switch b.OperatorToken.Kind {
+			case ast.KindCommaToken:
+				if b.Left == child {
+					return true
+				}
+				child, parent = parent, parent.Parent
+				continue
+			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+				if b.Right == child {
+					child, parent = parent, parent.Parent
+					continue
+				}
+				return false
+			}
+			return false
+		case ast.KindConditionalExpression:
+			cond := parent.AsConditionalExpression()
+			if cond.WhenTrue == child || cond.WhenFalse == child {
+				child, parent = parent, parent.Parent
+				continue
+			}
+			return false
+		case ast.KindArrowFunction:
+			return parent.Body() == child && l.function != nil && l.function.Result == ir.Void
+		case ast.KindReturnStatement:
+			return parent.Expression() == child && l.function != nil && l.function.Result == ir.Void
+		default:
+			return false
+		}
 	}
 	return false
 }

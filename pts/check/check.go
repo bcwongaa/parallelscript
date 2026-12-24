@@ -606,6 +606,16 @@ func (c *pass) compoundAssignment(node *ast.Node) Numeric {
 // operands of && and ||, a switch value and a case. Either may already be typed (aType
 // non-nil, for a switch's value). The type is recorded for node and returned.
 func (c *pass) pair(node *ast.Node, a *ast.Node, aType *Numeric, b *ast.Node, expected *Numeric, what string) Numeric {
+	if aType == nil && (what == "&&" || what == "||" || what == "??") { // an operand that is never a number has no say: `user && user.age` is age's type
+		if c.isNeverNumber(a) {
+			c.expr(a, nil)
+			return c.expr(b, expected)
+		}
+		if c.isNeverNumber(b) {
+			c.expr(b, nil)
+			return c.expr(a, expected)
+		}
+	}
 	var result Numeric
 	aUntyped, bUntyped := aType == nil && numeric.IsUntyped(a), numeric.IsUntyped(b)
 	if aType == nil && !aUntyped && what == "??" {

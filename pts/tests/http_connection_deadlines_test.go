@@ -7,14 +7,12 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"gotest.tools/v3/assert"
 )
 
@@ -38,15 +36,13 @@ const (
 	connectionStopUnreadAfter = 2 * time.Second
 	// A body the socket buffer can accept whole. The 8 MiB tests never see this:
 	// their libuv queue stays non-zero, so they pass while this body is unacked.
-	connectionKernelBody          = 256 * 1024
+	connectionKernelBody          = kernelHeldBytes
 	connectionKernelWriteBudget   = 800 * time.Millisecond
 	connectionUnackedWriteBudget  = 5 * time.Second
 	connectionUnackedKeepAlive    = 400 * time.Millisecond
 	connectionUnackedHold         = 1200 * time.Millisecond
 	connectionFollowerWriteBudget = 1500 * time.Millisecond
 	connectionFollowerFirstLook   = 900 * time.Millisecond
-	// linux/tcp_states.h TCP_ESTABLISHED. unix has no constant for the TCP_INFO state.
-	tcpEstablished = 1
 )
 
 type connectionDeadlinePolicy struct {
@@ -70,6 +66,7 @@ func startConnectionEndpoint(t *testing.T, exe string, secure bool, threads int,
 		"H14_REUSE_PORT=1",
 		"H14_KEEPALIVE_TIMEOUT=" + keepAlive,
 		"H14_WRITE_TIMEOUT=" + write,
+		fmt.Sprintf("H14_MEDIUM_BYTES=%d", connectionKernelBody),
 	}
 	protocol := "http"
 	var config *tls.Config
@@ -204,26 +201,6 @@ func wholeLargeBody(r connectionRead) bool {
 		}
 	}
 	return true
-}
-
-func tcpInfoState(conn net.Conn) (uint8, error) {
-	sys, ok := conn.(syscall.Conn)
-	if !ok {
-		return 0, fmt.Errorf("%T has no raw socket", conn)
-	}
-	raw, err := sys.SyscallConn()
-	if err != nil {
-		return 0, err
-	}
-	var info *unix.TCPInfo
-	var sockErr error
-	err = raw.Control(func(fd uintptr) {
-		info, sockErr = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
-	})
-	if err != nil {
-		return 0, err
-	}
-	return info.State, sockErr
 }
 
 // peerClosed is a kernel-visible end (FIN or reset), not a userspace read.
@@ -534,28 +511,58 @@ func TestHTTPServerStopFinishesQueuedBodyUnderWriteTimeout(t *testing.T) {
 	})
 }
 
-// serverPeerSnapshot is the server's TCP row for this client's port (ss dport),
-// not the client's TCP_INFO. A FIN sitting behind unread data leaves the client
-// ESTABLISHED, so the client's state cannot see a write timeout.
-func serverPeerSnapshot(t *testing.T, client net.Conn) (state string, sendQ int, raw string) {
-	t.Helper()
-	_, port, err := net.SplitHostPort(client.LocalAddr().String())
-	assert.NilError(t, err)
-	out, err := exec.Command("ss", "-tin", "dport", "=", ":"+port).CombinedOutput()
-	assert.NilError(t, err)
-	raw = string(out)
+// parseDarwinNetstatPeer reads the server TCP row from macOS `netstat -an -p tcp`.
+// ESTABLISHED is normalised to ESTAB to match Linux ss output.
+func parseDarwinNetstatPeer(raw, localAddr, foreignAddr string) (state string, sendQ int) {
 	for _, row := range strings.Split(raw, "\n") {
 		fields := strings.Fields(row)
-		if len(fields) < 3 || fields[0] == "State" {
+		if len(fields) < 5 || !strings.HasPrefix(fields[0], "tcp") {
+			continue
+		}
+		if fields[3] != localAddr || fields[4] != foreignAddr {
 			continue
 		}
 		q, conv := strconv.Atoi(fields[2])
 		if conv != nil {
 			continue
 		}
-		return fields[0], q, raw
+		if len(fields) >= 6 {
+			state = fields[5]
+			if state == "ESTABLISHED" {
+				state = "ESTAB"
+			}
+		}
+		return state, q
 	}
-	return "", 0, raw
+	return "", 0
+}
+
+func TestParseDarwinNetstatPeer(t *testing.T) {
+	t.Parallel()
+	sample := strings.Join([]string{
+		"Active Internet connections (including servers)",
+		"Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)",
+		"tcp4       0      0  127.0.0.1.51234        *.*                    LISTEN",
+		"tcp4    4096      0  127.0.0.1.51235        127.0.0.1.51234        ESTABLISHED",
+		"tcp4       0 131072  127.0.0.1.51234        127.0.0.1.51235        ESTABLISHED",
+		"tcp4       0 131073  127.0.0.1.51234        127.0.0.1.51236        FIN_WAIT_1",
+		"tcp4       0      0  127.0.0.1.51234        127.0.0.1.51237",
+	}, "\n")
+	state, q := parseDarwinNetstatPeer(sample, "127.0.0.1.51234", "127.0.0.1.51235")
+	assert.Equal(t, state, "ESTAB")
+	assert.Equal(t, q, 131072)
+
+	state, q = parseDarwinNetstatPeer(sample, "127.0.0.1.51234", "127.0.0.1.51236")
+	assert.Equal(t, state, "FIN_WAIT_1")
+	assert.Equal(t, q, 131073)
+
+	state, q = parseDarwinNetstatPeer(sample, "127.0.0.1.51234", "127.0.0.1.51237")
+	assert.Equal(t, state, "")
+	assert.Equal(t, q, 0)
+
+	state, q = parseDarwinNetstatPeer(sample, "127.0.0.1.51234", "127.0.0.1.59999")
+	assert.Equal(t, state, "")
+	assert.Equal(t, q, 0)
 }
 
 func collectServerLines(lines <-chan string, d time.Duration) []string {

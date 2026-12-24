@@ -199,6 +199,9 @@ var suspensionFixedBodies = []string{
 	`const xs = [10, 20]; const r = xs[(SUS 4) & 1]; log.push("r:" + show(r));`,
 	`const xs = [10, 20]; xs[(SUS 4) & 1] = tick("V"); log.push("r:" + xs.join(","));`,
 	`const o = { a: 3, b: 5 }; const r = (tick("O"), o)[(SUS 4) > 5 ? "a" : "b"]; log.push("r:" + show(r));`,
+	`const ranges: [number, number][] = []; const last = ranges[ranges.length - 1]; if ((last && last[1] > 0) && (SUS 4) > 0) { log.push("hit"); } else { log.push("miss"); }`,
+	`const m = "a".match(/(a)(b)?/)!; const seen: string[] = []; m[2] && m[2].length > 0 && seen.push(m[2] + (SUS 4)); log.push("r:" + seen.length);`,
+	`const xs: string[] = []; const [a] = xs; const o: { p?: string | number; q: number } = { p: (tick("P"), a && 4), q: SUS 4 }; log.push("r:" + String(o.p) + "," + o.q);`,
 }
 
 var suspensionOps = []string{"+", "-", "*"}

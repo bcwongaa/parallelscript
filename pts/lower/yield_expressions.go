@@ -194,7 +194,7 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 		return nil, false
 	}
 	at := l.pos(node)
-	if isDiscarded(node) {
+	if l.isDiscarded(node) {
 		then, thenOK := l.hoistedDiscardedBranch(expr.WhenTrue)
 		otherwise, otherwiseOK := l.hoistedDiscardedBranch(expr.WhenFalse)
 		if !thenOK || !otherwiseOK {
@@ -261,7 +261,7 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	}
 	at := l.pos(node)
 	alwaysRight := isNullish(left.Type()) && op != ast.KindAmpersandAmpersandToken || op == ast.KindAmpersandAmpersandToken && neverFalsy(left.Type())
-	if isDiscarded(node) {
+	if l.isDiscarded(node) {
 		then, ok := l.hoistedDiscardedBranch(expr.Right)
 		if !ok {
 			return nil, false
@@ -399,6 +399,10 @@ func (l *lowerer) shortCircuitTest(op ast.Kind, leftNode *ast.Node, left ir.Expr
 // yield. unset reports that the kept value is an object field read as unset (Raw), so
 // `??` takes the right while it is NULL.
 func (l *lowerer) keepShortCircuitLeft(expr *ast.BinaryExpression) (stmts []ir.Stmt, unset bool, ok bool) {
+	if expr.OperatorToken.Kind != ast.KindQuestionQuestionToken && (l.isTruthTested(expr.AsNode()) || l.isDiscarded(expr.AsNode())) {
+		stmts, ok = l.keepEvaluated(expr.Left, func() ir.Expr { return l.condition(expr.Left) })
+		return stmts, false, ok
+	}
 	if l.softNullishLeft(expr) {
 		stmts, ok = l.keepEvaluated(expr.Left, func() ir.Expr { return l.valueExpression(expr.Left) })
 		return stmts, false, ok
@@ -548,7 +552,7 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 	if stored == nil {
 		return nil, false
 	}
-	if isDiscarded(node) {
+	if l.isDiscarded(node) {
 		l.hoisted(node)
 		l.kept[node] = &ir.UndefinedConst{}
 		then = append(then, &ir.ExprStmt{At: at, X: stored})

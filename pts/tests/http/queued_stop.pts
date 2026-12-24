@@ -7,7 +7,7 @@
 import { serve, type Server, type ServeOptions, type TLSOptions } from "pts:http";
 
 const body = "q".repeat(8 * 1024 * 1024);
-const windowBody = "q".repeat(2 * 1024 * 1024);
+const windowBody = "q".repeat(Number(process.env.H14_WINDOW_BYTES ?? 2 * 1024 * 1024)); // leaves libuv's queue while the client reads nothing
 const certFile = process.env.H14_TLS_CERT_FILE ?? "";
 const tls: TLSOptions | undefined = certFile === "" ? undefined : {
   certFile,

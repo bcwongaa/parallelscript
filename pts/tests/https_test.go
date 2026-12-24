@@ -1082,6 +1082,24 @@ func TestFetchHTTPSNameConstraints(t *testing.T) {
 // publicSite is the site TestFetchHTTPSPublicSite fetches.
 const publicSite = "example.com"
 
+// systemBundleVerifies reports whether Go's TLS client verifies host with the certificates of
+// macOS's /etc/ssl/cert.pem alone, the only system store the runtime reads there (D-223).
+func systemBundleVerifies(t *testing.T, host string) bool {
+	t.Helper()
+	bundle, err := os.ReadFile("/etc/ssl/cert.pem")
+	assert.NilError(t, err)
+	roots := x509.NewCertPool()
+	assert.Assert(t, roots.AppendCertsFromPEM(bundle))
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", host+":443", &tls.Config{RootCAs: roots, ServerName: host})
+	if err != nil {
+		var unknown x509.UnknownAuthorityError
+		assert.Assert(t, errors.As(err, &unknown), "%s: %v", host, err)
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 // TestFetchHTTPSPublicSite fetches https://example.com/ (H33) with the system's CAs, also
 // when NODE_EXTRA_CA_CERTS adds one and when SSL_CERT_FILE names a file that doesn't exist
 // (the system's directories are still read), and requires a 200, as Node gets. It skips
@@ -1100,6 +1118,9 @@ func TestFetchHTTPSPublicSite(t *testing.T) {
 		if got.stdout != want {
 			t.Skipf("Node can't fetch %s either: %s%s", publicSite, got.stdout, got.stderr)
 		}
+	}
+	if runtime.GOOS == "darwin" && !systemBundleVerifies(t, publicSite) {
+		t.Skipf("macOS's /etc/ssl/cert.pem has no root for %s, and pts reads no other store there (C447)", publicSite)
 	}
 	dir := t.TempDir()
 	extra := writePEM(t, dir, "extra.pem", newAuthority(t, "PTS Extra CA", "p256", nil, nil).cert)

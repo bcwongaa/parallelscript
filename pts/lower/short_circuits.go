@@ -98,7 +98,7 @@ func (l *lowerer) withFalsyOf(result ir.Type, operand ir.Type, node *ast.Node) i
 // the left of `||` and `??`); or it is the value of an operator, a conditional or a comma
 // expression whose own place takes m.
 func (l *lowerer) takesFalsy(node *ast.Node, m ir.Type) bool {
-	if isDiscarded(node) || l.isTruthTested(node) {
+	if l.isDiscarded(node) || l.isTruthTested(node) {
 		return true
 	}
 	node = valueConsumer(node)
@@ -129,18 +129,24 @@ func (l *lowerer) takesFalsy(node *ast.Node, m ir.Type) bool {
 			return binary.Right == node && l.takesNaN(parent)
 		}
 	case ast.KindVariableDeclaration:
-		if name := parent.Name(); m == ir.Undefined && name.Kind == ast.KindIdentifier && parent.Initializer() == node && l.isLooseIdentifier(name) {
-			return true
+		if name := parent.Name(); name.Kind == ast.KindIdentifier && parent.Initializer() == node {
+			if m == ir.Undefined && l.isLooseIdentifier(name) {
+				return true
+			}
+			t := l.irTypeOrNone(l.typeAt(name), name) // also inferred: `const t = flag ? s && 4 : undefined`
+			return t != nil && holdsMember(t, m)
 		}
 	case ast.KindPrefixUnaryExpression:
 		return l.numericType(parent) == nil || l.numericType(parent) == ir.Number // `-n`: NaN
-	case ast.KindConditionalExpression, ast.KindSatisfiesExpression:
+	case ast.KindConditionalExpression:
 		return l.takesFalsy(parent, m) // a conditional's branch: its condition is tested for truth
 	case ast.KindAsExpression:
 		t := l.irTypeOrNone(l.typeAt(parent), parent)
 		return t != nil && holdsMember(t, m)
-	case ast.KindTemplateSpan, ast.KindTypeOfExpression, ast.KindSwitchStatement, ast.KindAwaitExpression, ast.KindThrowStatement:
+	case ast.KindTemplateSpan, ast.KindTypeOfExpression, ast.KindSwitchStatement, ast.KindCaseClause, ast.KindAwaitExpression, ast.KindThrowStatement:
 		return true
+	case ast.KindSpreadAssignment, ast.KindSpreadElement:
+		return false // spread as its type, whatever the literal goes to
 	case ast.KindReturnStatement, ast.KindArrowFunction:
 		if l.function.Result == ir.Void {
 			return true // evaluated for its effects
@@ -155,7 +161,7 @@ func (l *lowerer) takesFalsy(node *ast.Node, m ir.Type) bool {
 		}
 	}
 	if isPlaceValue(node) {
-		if t := l.placeOf(node); t != nil {
+		if t := l.placeType(node); t != nil {
 			return holdsMember(t, m)
 		}
 		if parent.Kind == ast.KindArrayLiteralExpression || parent.Kind == ast.KindPropertyAssignment {
@@ -211,36 +217,6 @@ func (l *lowerer) takesNaN(operator *ast.Node) bool {
 	return !sized || numericTypes[n] == ir.Number
 }
 
-// placeOf is the type of the place node, a place's value (isPlaceValue), goes to, as
-// placeType gives it, or for a property of an object literal that isn't being made yet (a
-// value read before a yield), the type the literal's property will have.
-func (l *lowerer) placeOf(node *ast.Node) ir.Type {
-	if t := l.placeType(node); t != nil {
-		return t
-	}
-	property := node.Parent
-	if property.Kind != ast.KindPropertyAssignment || property.Parent.Kind != ast.KindObjectLiteralExpression || property.Name().Kind == ast.KindComputedPropertyName {
-		return nil
-	}
-	literal := property.Parent
-	if record := l.recordContext(literal); record != nil {
-		mt, _ := l.irTypeOrNone(record, literal).(*ir.MapType)
-		if mt == nil {
-			return nil
-		}
-		return mt.Value
-	}
-	member := l.checker.GetPropertyOfType(l.literalType(literal), property.Name().Text())
-	if member == nil {
-		return nil
-	}
-	t := l.irTypeOrNone(l.typeOfSymbol(member), node)
-	if t != nil && member.Flags&ast.SymbolFlagsOptional != 0 {
-		return l.withUndefined(t)
-	}
-	return t
-}
-
 // keptOperand converts x, the value of node, the left operand that a short-circuit operator
 // keeps, to target. With falsy (`&&`, `&&=`) x is falsy, and otherwise (`||`, `??` and their
 // assignments) it isn't null or undefined. What x may still hold that target doesn't is
@@ -256,13 +232,35 @@ func (l *lowerer) keptOperand(falsy bool, x ir.Expr, target ir.Type, node *ast.N
 	case falsy:
 		return l.keptFalsy(x, target, node)
 	}
-	if u, ok := x.Type().(*ir.Union); ok && !slices.ContainsFunc(u.Members, func(m ir.Type) bool { return !isNullish(m) && !holdsMember(target, m) }) {
-		return fromUnion(x, target)
+	if u, ok := x.Type().(*ir.Union); ok {
+		others := slices.DeleteFunc(slices.Clone(u.Members), func(m ir.Type) bool { return isNullish(m) || holdsMember(target, m) })
+		if len(others) == 0 {
+			return fromUnion(x, target)
+		}
+		if !l.mayCopyKept(x, others, target, node) {
+			return nil
+		}
 	}
 	if isUnion(x.Type()) || !l.isDynamicSource(node) {
 		return l.checkedProgramConversion(x, target, node)
 	}
 	return l.checkedConversion(x, target, node)
+}
+
+// mayCopyKept reports whether the arrays, tuples and maps among members, the types of x that
+// target doesn't hold, may convert to target by a copy (D-094: a new array, or an argument
+// only read), and reports the first that may not. x is the value of node, the left of a
+// `||` or `??`; a member tsc narrowed out doesn't count.
+func (l *lowerer) mayCopyKept(x ir.Expr, members []ir.Type, target ir.Type, node *ast.Node) bool {
+	whole := valueConsumer(node).Parent // `f(maybe || [])`, an argument that f only reads
+	copied := (l.isNewArray(node) || l.isReadOnlyArgument(valueConsumer(whole))) && !l.copiesInstanceElements(target, node)
+	narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(node)), node)
+	return !slices.ContainsFunc(members, func(m ir.Type) bool {
+		if narrowed == nil || !holdsMember(narrowed, m) || !isArray(m) && !isTuple(m) && !isMap(m) || !isMap(m) && copied {
+			return false
+		}
+		return l.convert(fromUnion(x, m), target, whole) == nil
+	})
 }
 
 // keptFalsy is keptOperand for x, a union or a dynamic value known to be falsy.
@@ -314,7 +312,16 @@ func missingAsFalse(x ir.Expr, target ir.Type, missing []ir.Type) ir.Expr {
 	if len(missing) == 1 {
 		test.Only = missing[0]
 	}
-	return &ir.Conditional{Cond: test, Then: &ir.ToUnion{X: &ir.BoolConst{Value: false}, To: target.(*ir.Union)}, Else: fromUnion(x, target)}
+	return &ir.Conditional{Cond: test, Then: falseAs(target), Else: fromUnion(x, target)}
+}
+
+// falseAs is false as t, boolean or a union that holds it.
+func falseAs(t ir.Type) ir.Expr {
+	no := &ir.BoolConst{Value: false}
+	if u, ok := t.(*ir.Union); ok {
+		return &ir.ToUnion{X: no, To: u}
+	}
+	return no
 }
 
 // writesShortCircuit reports whether value, written to a variable, may be an undefined
@@ -395,12 +402,12 @@ func (l *lowerer) holdsShortCircuit(symbol *ast.Symbol) bool {
 	return symbol.ValueDeclaration.Kind == ast.KindVariableDeclaration && slices.ContainsFunc(l.writtenValues(symbol), l.mayBeShortCircuited)
 }
 
-// valueConsumer walks up parentheses and comma right operands to the node whose parent
-// consumes node's value (`(a, node)` passes node's value to its parent).
+// valueConsumer walks up parentheses, `satisfies` and comma right operands to the node whose
+// parent consumes node's value (`(a, node)` passes node's value to its parent).
 func valueConsumer(node *ast.Node) *ast.Node {
 	for node.Parent != nil {
 		switch node.Parent.Kind {
-		case ast.KindParenthesizedExpression:
+		case ast.KindParenthesizedExpression, ast.KindSatisfiesExpression:
 			node = node.Parent
 		case ast.KindBinaryExpression:
 			if binary := node.Parent.AsBinaryExpression(); binary.OperatorToken.Kind == ast.KindCommaToken && binary.Right == node {
@@ -448,7 +455,7 @@ func (l *lowerer) isTruthTested(node *ast.Node) bool {
 	child, parent := node, node.Parent
 	for parent != nil {
 		switch parent.Kind {
-		case ast.KindParenthesizedExpression:
+		case ast.KindParenthesizedExpression, ast.KindSatisfiesExpression:
 			child, parent = parent, parent.Parent
 			continue
 		case ast.KindBinaryExpression:
@@ -461,7 +468,7 @@ func (l *lowerer) isTruthTested(node *ast.Node) bool {
 				child, parent = parent, parent.Parent
 				continue
 			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
-				if b.Left == child && isDiscarded(parent) {
+				if b.Left == child && l.isDiscarded(parent) {
 					return true // `a && b();`
 				}
 				child, parent = parent, parent.Parent

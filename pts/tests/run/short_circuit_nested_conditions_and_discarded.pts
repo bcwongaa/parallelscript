@@ -1,0 +1,274 @@
+// Regression tests for H19c Review-3 findings (F1–F6) and elementEquality order.
+// expect:
+// f1-y:5,7=>false|false|false|F|T|F|F|T|false|c1,c2
+// f1-a:false|false|true
+// f1-stale:1=>false
+// f2-sync:or2|2|7
+// f2-y:2=>or:5
+// f2-a:len=0
+// f3-sync:T|true|false|T|42|a,b,c,d,e
+// f3-y:1=>T|y
+// f4-sync:nq,no,uq,uo
+// f4-y:1,2=>q5,o5
+// f5:2|22|11
+// f6-sync:undefined|undefined|99|undefined|99|undefined|undefined|fb|undefined|99|undefined|undefined|undefined|undefined
+// f6-y:1,3=>undefined|5|undefined|5|undefined|undefined|99|c=1
+// elem-mut:true|true|false|b|b|b
+
+const out: string[] = [];
+
+function drive(label: string, gen: Generator<number, string, number>, onStep?: (v: number) => void): void {
+  const ys: number[] = [];
+  let step = gen.next();
+  while (!step.done) {
+    ys.push(step.value);
+    if (onStep) onStep(step.value);
+    step = gen.next(5);
+  }
+  out.push(label + ":" + ys.join(",") + "=>" + step.value);
+}
+
+// --- F1: Hoisted truth-tested &&/|| with nested loose, match, ternary, comma, unset field ---
+class Leaf { constructor(public tag: string) {} }
+class Tree { a!: Leaf; }
+
+function* f1Yield(): Generator<number, string, number> {
+  const ranges: [number, number][] = [];
+  const last = ranges[ranges.length - 1];
+  const m = "a".match(/(a)(b)?/)!;
+  const ticks: string[] = [];
+  const tick = (tag: string): number => { ticks.push(tag); return 1; };
+  const flag = true;
+
+  let h1 = false;
+  if ((last && last[1] > 0) && (yield 1) > 0) h1 = true;
+
+  let h2 = false;
+  if ((m[2] && m[2].length) && (yield 2) > 0) h2 = true;
+
+  let h3 = false;
+  if ((flag ? (last && last[1] > 0) : false) && (yield 3) > 0) h3 = true;
+
+  const h4 = ((tick("c1"), last && last[1] > 0) && (yield 4) > 0) ? "T" : "F";
+
+  const ranges2: [number, number][] = [[1, 10]];
+  const last2 = ranges2[ranges2.length - 1];
+  const h5 = ((tick("c2"), last2 && last2[1] > 0) && (yield 5) > 0) ? "T" : "F";
+
+  const t = new Tree();
+  const u1 = (t.a && true) ? "T" : "F";
+  const u2 = (t.a && (yield 6) > 0) ? "T" : "F";
+  t.a = new Leaf("ok");
+  const u3 = (t.a && (yield 7) > 0) ? "T" : "F";
+
+  let h6 = false;
+  if ((last && (yield 8) > 0) && (yield 9) > 0) h6 = true;
+
+  return [h1, h2, h3, h4, h5, u1, u2, u3, h6, ticks.join(",")].join("|");
+}
+drive("f1-y", f1Yield());
+
+async function f1Await(): Promise<string> {
+  const ranges: [number, number][] = [];
+  const last = ranges[ranges.length - 1];
+  const m = "a".match(/(a)(b)?/)!;
+  let h1 = false;
+  if ((last && last[1] > 0) && (await Promise.resolve(5)) > 0) h1 = true;
+  let h2 = false;
+  if ((m[2] && m[2].length > 0) && (await Promise.resolve(5)) > 0) h2 = true;
+  const ranges2: [number, number][] = [[1, 10]];
+  const last2 = ranges2[ranges2.length - 1];
+  let h3 = false;
+  if ((last2 && last2[1] > 0) && (await Promise.resolve(5)) > 0) h3 = true;
+  return [h1, h2, h3].join("|");
+}
+out.push("f1-a:" + (await f1Await()));
+
+let staleObj: { a: number } | null = { a: 1 };
+function* f1Stale(): Generator<number, string, number> {
+  if (staleObj !== null) {
+    yield 1;
+    let h = false;
+    if ((staleObj && staleObj.a > 0) && (yield 2) > 0) h = true;
+    return String(h);
+  }
+  return "nope";
+}
+drive("f1-stale", f1Stale(), () => { staleObj = null; });
+
+// --- F2: Chained and nested discarded expressions ---
+{
+  const m = "a".match(/(a)(b)?/)!;
+  const xs: string[] = [];
+  const [a] = xs;
+  const seen: string[] = [];
+
+  m[2] && m[2].length > 0 && seen.push(m[2]);
+  m[2] || m[2] || seen.push("or2");
+
+  let i = 0;
+  for (m[2] && seen.push(m[2]); i < 2; i++, m[2] && m[2].length > 0 && seen.push(m[2])) {}
+
+  void (m[2] && m[2].length > 0 && seen.push(m[2]));
+  const cval = (m[2] && m[2].length > 0 && seen.push(m[2]), 7);
+
+  const flag = true;
+  flag ? (m[2] && seen.push(m[2])) : 0;
+  !flag ? 0 : (m[2] && m[2].length > 0 && seen.push(m[2]));
+
+  const u: number | undefined = undefined;
+  u ?? (m[2] && seen.push(m[2]));
+  true && (m[2] && seen.push(m[2]));
+  false || (m[2] && seen.push(m[2]));
+
+  const h: () => void = () => a && seen.push(a);
+  h();
+  [1, 2].forEach(() => m[2] && seen.push(m[2]));
+
+  out.push("f2-sync:" + seen.join(",") + "|" + i + "|" + cval);
+}
+
+function* f2Yield(): Generator<number, string, number> {
+  const m = "a".match(/(a)(b)?/)!;
+  const seen: string[] = [];
+  m[2] && m[2].length > 0 && seen.push(m[2] + (yield 1));
+  m[2] || m[2] || seen.push("or:" + (yield 2));
+  const flag = true;
+  flag ? (m[2] && seen.push(m[2])) : (yield 3);
+  const u: number | undefined = undefined;
+  u ?? (m[2] && seen.push(m[2] + (yield 4)));
+  return seen.join(",");
+}
+drive("f2-y", f2Yield());
+
+async function f2Await(): Promise<string> {
+  const m = "a".match(/(a)(b)?/)!;
+  const seen: string[] = [];
+  m[2] && m[2].length > 0 && seen.push(m[2] + (await Promise.resolve(1)));
+  return "len=" + seen.length;
+}
+out.push("f2-a:" + (await f2Await()));
+
+// --- F3: void ?? ... in conditions and values ---
+{
+  const log: string[] = [];
+  function vf(tag: string): void { log.push(tag); }
+  const r1 = (vf("a") ?? true) ? "T" : "F";
+  const r2 = Boolean(vf("b") ?? true);
+  const r3 = !(vf("c") ?? true);
+  let r4 = "F";
+  if (vf("d") ?? true) r4 = "T";
+  const r5 = vf("e") ?? 42;
+  out.push("f3-sync:" + [r1, r2, r3, r4, r5, log.join(",")].join("|"));
+}
+
+function* f3Yield(): Generator<number, string, number> {
+  const log: string[] = [];
+  function vf(tag: string): void { log.push(tag); }
+  let r = "F";
+  if (vf("y") ?? (yield 1) > 0) r = "T";
+  return r + "|" + log.join(",");
+}
+drive("f3-y", f3Yield());
+
+// --- F4: Record<string, null> and Record<string, undefined> discarded ?? / || ---
+{
+  const log: string[] = [];
+  function hit(tag: string): number { log.push(tag); return 1; }
+  const rn: Record<string, null> = { a: null };
+  rn["a"] ?? hit("nq");
+  rn["a"] || hit("no");
+  const ru: Record<string, undefined> = { a: undefined };
+  ru["a"] ?? hit("uq");
+  ru["a"] || hit("uo");
+  out.push("f4-sync:" + log.join(","));
+}
+
+function* f4Yield(): Generator<number, string, number> {
+  const log: string[] = [];
+  function hit(tag: string): number { log.push(tag); return 1; }
+  const rn: Record<string, null> = { a: null };
+  rn["a"] ?? hit("q" + (yield 1));
+  rn["a"] || hit("o" + (yield 2));
+  return log.join(",");
+}
+drive("f4-y", f4Yield());
+
+// --- F5: Same-type container identity preserved, read-only subtype copy allowed ---
+{
+  const g2 = { get x(): number { return 3; } };
+  const subG = { get x(): number { return 11; }, y: 2 };
+  const sameArr = [g2];
+  function maybeSame(b: boolean): (typeof g2)[] | null { return b ? sameArr : null; }
+  const keptSame: (typeof g2)[] = maybeSame(true) || [g2];
+  sameArr.push({ get x(): number { return 22; } });
+
+  const subArr = [subG];
+  function maybeSubArr(b: boolean): (typeof subG)[] | null { return b ? subArr : null; }
+  function readFirst(xs: readonly (typeof g2)[]): number { return xs[0].x; }
+  const roVal = readFirst(maybeSubArr(true) || [g2]);
+  out.push("f5:" + keptSame.length + "|" + keptSame[1].x + "|" + roVal);
+}
+
+// --- F6: satisfies, hoisted optional fields, ternary & nested &&/||/?? in undef contexts ---
+{
+  const xs: string[] = [];
+  const [a] = xs;
+  const nums: number[] = [];
+  const [numLoose] = nums;
+  const n = 1;
+  const flag = true;
+  const missing: string | null = null;
+  const undef: string | undefined = undefined;
+
+  const s1 = String((a && 4) satisfies string | number | undefined);
+  const s2: string | number | undefined = (a && 4) satisfies string | number | undefined;
+  const s3 = ((a && 4) satisfies string | number | undefined) ?? 99;
+
+  const t1 = String(flag ? (a && 4) : 0);
+  const t2 = (flag ? (a && 4) : 0) ?? 99;
+  const t3: string | number | undefined = flag ? (a && 4) : 0;
+  const t4 = flag ? (a && 4) : undefined;
+  const t5 = (flag ? (a && 4) : 0) || "fb";
+
+  const a1 = String(n && (a && 4));
+  const a2 = (n && (a && 4)) ?? 99;
+  const a3: string | number | undefined = n && (a && 4);
+  const a4 = String(n && (numLoose && 4));
+  const a5 = String(missing || (a && 4));
+  const a6 = String(undef ?? (a && 4));
+
+  out.push("f6-sync:" + [s1, String(s2), s3, t1, t2, String(t3), String(t4), t5, a1, a2, String(a3), a4, a5, a6].join("|"));
+}
+
+function* f6Yield(): Generator<number, string, number> {
+  const xs: string[] = [];
+  const [a] = xs;
+  let c = 0;
+  const tick = (): number => ++c;
+  const flag = true;
+  const n = 1;
+
+  const o1: { p?: string | number; q: number } = { p: (tick(), a && 4), q: yield 1 };
+  const o2: { p?: string | number; q: number } = { p: a && (yield 2), q: yield 3 };
+  const t1 = String(flag ? (a && (yield 4)) : 0);
+  const a1 = String(n && (a && (yield 5)));
+  const a2 = (n && (a && (yield 6))) ?? 99;
+  return [String(o1.p), o1.q, String(o2.p), o2.q, t1, a1, a2, "c=" + c].join("|");
+}
+drive("f6-y", f6Yield());
+
+// --- elementEquality pure-left mutated by receiver/index ---
+{
+  const s = "a";
+  let x = "a";
+  const r1 = x === s[(x = "b", 0)];
+  let y = "a";
+  const getIdx = (): number => { y = "b"; return 0; };
+  const r2 = y === s[getIdx()];
+  let z = "a";
+  const r3 = z !== s[(z = "b", 0)];
+  out.push("elem-mut:" + [r1, r2, r3, x, y, z].join("|"));
+}
+
+console.log(out.join("\n"));

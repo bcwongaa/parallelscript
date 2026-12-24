@@ -7,3 +7,7 @@ parameter TypeError: Expected string, got undefined
 literal of its own type TypeError: Expected string, got undefined
 a use of the local TypeError: Expected string, got undefined
 a mapped array TypeError: Expected string, got undefined
+a spread TypeError: Expected {b: number}
+an object in an array TypeError: Expected string, got undefined
+a stale local TypeError: Expected boolean | {city: string}, got null
+a stale entry TypeError: Expected string, got number

@@ -21,7 +21,7 @@ const queuedStopBytes = 8 * 1024 * 1024
 
 // windowStopBytes is small enough that a tight receive window leaves a tail queued while a
 // pipelined follower is already in flight (MAX_QUEUED is 1 MiB; an 8 MiB answer stays in draining).
-const windowStopBytes = 2 * 1024 * 1024
+const windowStopBytes = windowHeldBytes
 
 // queuedRead is one HTTP response read without failing the test on a short body.
 type queuedRead struct {
@@ -63,7 +63,7 @@ type queuedServer struct {
 
 func startQueuedStop(t *testing.T, exe string, secure bool, threads int, extra ...string) *queuedServer {
 	t.Helper()
-	env := append([]string{fmt.Sprintf("PTS_THREADS=%d", threads)}, extra...)
+	env := append([]string{fmt.Sprintf("PTS_THREADS=%d", threads), fmt.Sprintf("H14_WINDOW_BYTES=%d", windowStopBytes)}, extra...)
 	var config *tls.Config
 	if threads > 1 {
 		env = append(env, "H14_REUSE_PORT=1")

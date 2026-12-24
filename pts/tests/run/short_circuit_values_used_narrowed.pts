@@ -1,0 +1,122 @@
+// What `user && user.name` keeps, held by a local and used where a test narrowed it, as an
+// integer, in a switch, a spread, a conditional and a hash-map fallback (H19c, D-246).
+// expect:
+// typeof i7 none
+// null nk none
+// guard i7 2
+// instanceof hi kk
+// method i7
+// int 7 8 14 true t 7 -7
+// i64 5 6 true
+// int places 7 7 7 5
+// int mixed 7 1 7 7
+// int literal 6 4
+// case dflt hit
+// map 0 undefined
+// spread {"a":1,"b":2} {"a":1,"b":2} ["t"]
+// spread any {"a":1,"b":2} {"a":1,"b":3}
+// record x {"b":1} none
+// kept same true 2
+
+class K {
+  constructor(public s: string) {}
+  hi(): string {
+    return "hi " + this.s;
+  }
+}
+class M {
+  put(t?: string): string {
+    return t ?? "none";
+  }
+}
+interface User {
+  name: string;
+  id: string | number;
+  nick: string | null;
+  k: K | string;
+  c: i32;
+  big: i64;
+  tags: string[];
+}
+const some: User[] = [{ name: "n", id: "i7", nick: "nk", k: new K("kk"), c: 7, big: 5, tags: ["t"] }];
+const none: User[] = [];
+const show = (t?: string): string => t ?? "none";
+const isString = (x: unknown): x is string => typeof x === "string";
+const u = some[0];
+const missing = none[0];
+if (missing) console.log("unreachable");
+
+{
+  const id = u && u.id;
+  const nick = u && u.nick;
+  const k = u && u.k;
+  const noNick = missing && missing.nick;
+  console.log("typeof", typeof id === "string" ? show(id) : "number", show());
+  console.log("null", nick !== null ? show(nick) : "null", noNick !== null ? show(noNick) : "null");
+  if (isString(id)) console.log("guard", show(id), id.length);
+  if (k instanceof K) console.log("instanceof", k.hi());
+  if (typeof id === "string") console.log("method", new M().put(id));
+}
+{
+  const c = u && u.c;
+  console.log("int", c, c + 1, c * 2, c === 7, c ? "t" : "f", c | 0, -c);
+  const big = u && u.big;
+  console.log("i64", big, big + 1, big === 5);
+  const place: number | undefined = u && u.c;
+  const field: { n?: number } = { n: u && u.c };
+  const parameter = (n?: number): number => n ?? -1;
+  let written = u && u.c;
+  written = 5;
+  console.log("int places", place, field.n, parameter(u && u.c), written);
+  const yes = some.length > 0;
+  const both = yes ? u && u.c : u && u.big;
+  const one = yes ? 1 : u && u.c;
+  const wide: number | undefined = yes ? u && u.c : 2.5;
+  const counts = new Map<string, number>();
+  const fallback: number | undefined = counts.get("a") ?? (u && u.c);
+  console.log("int mixed", both, one, wide, fallback);
+  const small: i32[] = [5];
+  const first = small[0];
+  const next = first && first + 1;
+  const vs: i32[] = [4];
+  const other = u && vs[0];
+  console.log("int literal", next, other);
+}
+{
+  const pick = (x: string | undefined, user: User): string => {
+    switch (x) {
+      case user && user.name:
+        return "hit";
+      default:
+        return "dflt";
+    }
+  };
+  console.log("case", pick(undefined, u), pick("n", u));
+}
+{
+  const mapOf = (yes: boolean): Map<string, number> | undefined => {
+    const holders: { m: Map<string, number> }[] = [];
+    const h = holders[0];
+    return yes ? new Map() : h && h.m;
+  };
+  console.log("map", mapOf(true)?.size, mapOf(false)?.size);
+}
+{
+  const extra = u && { b: 2 };
+  const tags = u && u.tags;
+  console.log("spread", JSON.stringify({ a: 1, ...(u && { b: 2 }) }), JSON.stringify({ a: 1, ...extra }), JSON.stringify([...tags]));
+  const made = (): any => ({ a: 1, ...(u && { b: 2 }) });
+  console.log("spread any", JSON.stringify(made()), JSON.stringify({ a: 1, ...(none.length > 0 ? u && { b: 2 } : { b: 3 }) }));
+}
+{
+  const names: Record<string, string | null> = { a: "x", b: null };
+  const objects: Record<string, { b: number } | null> = { a: { b: 1 } };
+  console.log("record", names["a"] ?? "none", JSON.stringify(objects["a"] ?? { b: 2 }), names["b"] || "none");
+}
+{
+  const kept = [new K("a")];
+  const maybe = (yes: boolean): K[] | null => (yes ? kept : null);
+  const same = maybe(true) || [];
+  kept.push(new K("b"));
+  console.log("kept same", same === kept, same.length);
+}
