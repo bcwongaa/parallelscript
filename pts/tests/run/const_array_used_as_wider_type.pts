@@ -1,0 +1,56 @@
+// A const array used once, as an array of a wider type, is made as that type: every use has
+// the one array, so nothing is copied and no change is lost (D-094, C448).
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+interface Leaf { value: number }
+
+const once = [new Sub(1, "a")];
+function all(): Base[] {
+  return once;
+}
+all().push(new Base(3));
+console.log(all().length, all() === all(), all().map((base) => base.a), all()[0] instanceof Sub);
+
+const words = ["a", "b"];
+function wider(): void {
+  const list: (string | null)[] = words;
+  list.push(null);
+  console.log(list.length, list);
+}
+wider();
+wider();
+
+const defaults = [{ value: 4, name: "d" }];
+function get(): readonly Leaf[] {
+  return defaults;
+}
+console.log(get().length, get()[0].value, get() === get());
+
+const pair = [{ value: 7, name: "c" }, { value: 8, name: "d" }];
+function sum(): number {
+  let total = 0;
+  for (const leaf of pair as Leaf[]) total += leaf.value;
+  return total;
+}
+console.log(sum() + sum());
+
+const fallback = [{ value: 1, name: "f" }];
+const pick = (leaves?: Leaf[]): Leaf[] => leaves ?? fallback;
+pick().push({ value: 2 });
+console.log(pick().length, pick([]).length, pick() === pick());
+
+for (let i = 0; i < 2; i++) {
+  const inner = [new Sub(i, "s")];
+  const grow = (): Base[] => inner;
+  grow().push(new Base(9));
+  console.log(grow().length, grow()[0].a);
+}
+const empty: Sub[] = [];
+const bases: Base[] = empty;
+bases.push(new Base(5));
+console.log(bases.length);
+function generic<T>(items: T[]): number {
+  return items.length;
+}
+const three = [1, 2, 3];
+console.log(generic<number | string>(three));

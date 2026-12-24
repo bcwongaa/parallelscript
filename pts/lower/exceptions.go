@@ -277,6 +277,9 @@ func (l *lowerer) narrowedDynamic(node *ast.Node) bool {
 	if l.isInstanceofNestedObject(node) || l.isInstanceofContainer(node) || l.holdsInstanceofContainer(node) {
 		return true // `c.matrix[0]`, `c.meta.tags`, `c.store.get(k)!` (H10a); `[...c.matrix]`, `it.next()` (C285)
 	}
+	if l.keepsOtherArray(node) {
+		return true // `(subs ?? bases).map(f)`, the array that it keeps
+	}
 	if !l.storedDynamic(node) {
 		return false
 	}

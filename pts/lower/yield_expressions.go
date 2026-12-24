@@ -323,6 +323,9 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 			t = n
 		}
 	}
+	if l.keepsOtherArray(node) {
+		wide, t = required, ir.Value
+	}
 	// Null and undefined are falsy, so `??` and `||` take the right side. A never-falsy
 	// left of `&&` (an object, array, function or map) takes the right side too.
 	if alwaysRight {

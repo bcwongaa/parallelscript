@@ -1670,9 +1670,18 @@ func (l *lowerer) isNewOrNullish(node *ast.Node, fn *ast.Node) bool {
 }
 
 // singleUseConstInitializer is the initializer of the local const node names if node is its
-// only use, nil otherwise: an exported const's other uses may be in other files.
+// only use, nil otherwise.
 func (l *lowerer) singleUseConstInitializer(node *ast.Node) *ast.Node {
 	symbol := l.valueSymbolAt(node)
+	if l.onlyUseOfConst(symbol) == nil {
+		return nil
+	}
+	return symbol.ValueDeclaration.Initializer()
+}
+
+// onlyUseOfConst is the only identifier that names symbol, a const with an initializer; nil
+// if symbol isn't one or has other uses (an exported const's may be in other files).
+func (l *lowerer) onlyUseOfConst(symbol *ast.Symbol) *ast.Node {
 	if symbol == nil || symbol.ValueDeclaration == nil || symbol.ValueDeclaration.Kind != ast.KindVariableDeclaration {
 		return nil
 	}
@@ -1680,19 +1689,42 @@ func (l *lowerer) singleUseConstInitializer(node *ast.Node) *ast.Node {
 	if declaration.Parent.Flags&ast.NodeFlagsConst == 0 || declaration.Initializer() == nil || ast.HasSyntacticModifier(declaration.Parent.Parent, ast.ModifierFlagsExport) {
 		return nil
 	}
+	var use *ast.Node
 	uses := 0
 	var visit func(n *ast.Node) bool
 	visit = func(n *ast.Node) bool {
-		if n.Kind == ast.KindIdentifier && n != declaration.Name() && n.Text() == node.Text() && l.valueSymbolAt(n) == symbol {
+		if n.Kind == ast.KindIdentifier && n != declaration.Name() && n.Text() == symbol.Name && l.valueSymbolAt(n) == symbol {
+			use = n
 			uses++
 		}
 		return uses > 1 || n.ForEachChild(visit)
 	}
-	ast.GetSourceFileOfNode(node).AsNode().ForEachChild(visit)
+	ast.GetSourceFileOfNode(declaration).AsNode().ForEachChild(visit)
 	if uses != 1 {
 		return nil
 	}
-	return declaration.Initializer()
+	return use
+}
+
+// arrayTypeOfOnlyUse is the array type that the place of symbol's only use asks for, where
+// symbol is a const that a new array initializes (`const once = [new Sub()]; function all():
+// Base[] { return once; }`); nil if there is none. The const holds an array of that type
+// from the start, so its use needn't copy it: a copy for each run of the use would lose what
+// the last one changed (D-094, C448).
+func (l *lowerer) arrayTypeOfOnlyUse(symbol *ast.Symbol) ir.Type {
+	use := l.onlyUseOfConst(symbol)
+	if use == nil || use.Parent.Kind == ast.KindShorthandPropertyAssignment || !l.isNewArray(symbol.ValueDeclaration.Initializer()) {
+		return nil
+	}
+	contextual := l.contextualType(use)
+	if contextual == nil {
+		return nil
+	}
+	contextual = l.checker.GetNonNullableType(contextual)
+	if !l.checker.IsArrayType(contextual) || l.checker.PtsCouldContainTypeVariables(contextual) || !l.checker.IsTypeAssignableTo(l.typeOfSymbol(symbol), contextual) {
+		return nil
+	}
+	return l.irTypeOrNone(contextual, use)
 }
 
 // valueSymbolAt is the symbol of the value an identifier names: in a shorthand property
@@ -1804,44 +1836,6 @@ func (l *lowerer) isFlattened(node *ast.Node) bool {
 	callee := ast.SkipParentheses(call.Expression())
 	_, method, _ := strings.Cut(l.libMemberName(callee), ".")
 	return callee.Kind == ast.KindPropertyAccessExpression && method == "flatMap"
-}
-
-// isUnchangedConst reports whether node names a const whose only use it is and whose
-// initializer makes a new array, and goes where that array is only read. Nothing changes the
-// array then, so a copy can't be told from it, though each run of node copies it again
-// (constMadeIn).
-func (l *lowerer) isUnchangedConst(node *ast.Node) bool {
-	for node.Kind == ast.KindAsExpression || node.Kind == ast.KindSatisfiesExpression || node.Kind == ast.KindParenthesizedExpression {
-		node = node.Expression()
-	}
-	if node.Kind != ast.KindIdentifier {
-		return false
-	}
-	initializer := l.singleUseConstInitializer(node)
-	if initializer == nil || !l.isNewArray(initializer) {
-		return false
-	}
-	place := operatorPlace(node)
-	if isArrayRead(place) {
-		return true
-	}
-	if contextual := l.contextualType(place); contextual != nil && l.checker.IsArrayType(contextual) && contextual.Symbol().Name == "ReadonlyArray" {
-		return true
-	}
-	declaration := place.Parent
-	if declaration.Kind != ast.KindVariableDeclaration || declaration.Name().Kind != ast.KindIdentifier || ast.HasSyntacticModifier(declaration.Parent.Parent, ast.ModifierFlagsExport) {
-		return false
-	}
-	symbol, onlyRead := l.checker.GetSymbolAtLocation(declaration.Name()), true
-	var visit func(n *ast.Node) bool
-	visit = func(n *ast.Node) bool {
-		if n.Kind == ast.KindIdentifier && n != declaration.Name() && n.Text() == declaration.Name().Text() && l.valueSymbolAt(n) == symbol {
-			onlyRead = isArrayRead(n)
-		}
-		return !onlyRead || n.ForEachChild(visit)
-	}
-	ast.GetSourceFileOfNode(node).AsNode().ForEachChild(visit)
-	return onlyRead
 }
 
 // onlyReads reports whether every use of the array parameter param in the body of fn

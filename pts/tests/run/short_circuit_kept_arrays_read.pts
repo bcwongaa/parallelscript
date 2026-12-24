@@ -1,34 +1,95 @@
-// An array of a narrower type that `??` or `||` keeps, or a const array of the enclosing code,
-// may be copied where it is only read: no one can tell (D-094, H19c review 6).
+// An array of a narrower type that `??` or `||` keeps is read as it is, not copied, where the
+// whole is used at once (D-094, D-246): what the loop, a callback or an argument changes in
+// the array is seen, as in Node (H19c reviews 6 and 7).
 interface Leaf { value: number }
 interface Named extends Leaf { name: string }
-const named = (yes: boolean): Named[] | undefined => (yes ? [{ value: 1, name: "a" }, { value: 2, name: "b" }] : undefined);
+const make = (): Named[] => [{ value: 1, name: "a" }, { value: 2, name: "b" }, { value: 3, name: "c" }];
+const named = (yes: boolean): Named[] | undefined => (yes ? make() : undefined);
 const leaves: Leaf[] = [{ value: 5 }];
 
 for (const yes of [true, false]) {
   let total = 0;
   for (const leaf of named(yes) ?? leaves) total += leaf.value;
   for (const leaf of named(yes) || leaves) total += leaf.value;
+  for (const { value } of named(yes) || leaves) total += value;
+  for (const [i, leaf] of (named(yes) ?? leaves).entries()) total += i * leaf.value;
   console.log(total, (named(yes) ?? leaves).length, (named(yes) || leaves).map((leaf) => leaf.value));
   console.log([...(named(yes) ?? leaves)].length, (named(yes) ?? leaves)[0].value, (named(yes) || leaves).some((leaf) => leaf.value > 2));
+  console.log((named(yes) ?? leaves).slice(1).length, (named(yes) ?? leaves).filter((leaf) => leaf.value > 1), (named(yes) ?? leaves).reduce((sum, leaf) => sum + leaf.value, 0));
+  console.log((named(yes) ?? leaves).at(-1)?.value, (named(yes) ?? leaves).find((leaf) => leaf.value > 9)?.value, (named(yes) ?? named(!yes) ?? leaves).length);
+  console.log(Math.max(...(named(yes) ?? leaves).map((leaf) => leaf.value)), (await Promise.resolve(named(yes)) ?? leaves).length);
 }
 
-const words = ["a", "b"];
-function main(): void {
-  const list: (string | null)[] = words;
-  console.log(list.length, list[1]);
+const queue = make();
+function enqueue(value: number): void {
+  if (queue.length < 6) queue.push({ value, name: "n" });
 }
-main();
-main();
-const pair: Named[] = [{ value: 7, name: "c" }];
-function sum(): number {
+function throughCall(list: Named[] | null): void {
+  let count = 0;
+  for (const leaf of list ?? leaves) {
+    count++;
+    enqueue(leaf.value);
+  }
+  console.log("a call pushes", count);
+}
+throughCall(queue);
+function throughAlias(list: Named[] | null): void {
+  const same = list;
+  let count = 0;
+  for (const leaf of list || leaves) {
+    count++;
+    if (same && same.length < 8) same.push({ value: leaf.value, name: "m" });
+  }
+  console.log("an alias pushes", count);
+}
+throughAlias(queue);
+function direct(list: Named[] | null): void {
+  let count = 0;
+  for (const leaf of list ?? leaves) {
+    count += leaf.value;
+    if (list && list.length < 10) list.push({ value: 10, name: "d" });
+  }
+  console.log("the body pushes", count);
+}
+direct(queue);
+class Bus {
+  items = make();
+  current: Named[] | null = this.items;
+  add(): void {
+    if (this.items.length < 5) this.items.push({ value: 2, name: "y" });
+  }
+  run(): void {
+    let total = 0;
+    for (const leaf of this.current ?? leaves) {
+      total += leaf.value;
+      this.add();
+    }
+    console.log("a method pushes", total);
+  }
+}
+new Bus().run();
+async function later(list: Named[] | null): Promise<void> {
   let total = 0;
-  for (const leaf of pair as Leaf[]) total += leaf.value;
-  return total;
+  for (const leaf of list ?? leaves) {
+    total += leaf.value;
+    await null;
+  }
+  console.log("pushed while it waits", total);
 }
-console.log(sum() + sum());
-const defaults = [{ value: 4, name: "d" }];
-function get(): readonly Leaf[] {
-  return defaults;
+const shared = make();
+const waiting = later(shared);
+shared.push({ value: 10, name: "t" });
+await waiting;
+
+const list = make();
+function callbacks(maybe: Named[] | null): void {
+  (maybe ?? leaves).forEach((leaf, i) => {
+    console.log(leaf.value);
+    if (i === 0) list[1] = { value: 77, name: "r" };
+  });
+  const grow = (): number => list.push({ value: 9, name: "z" }) - 1;
+  console.log((maybe ?? leaves).at(grow())?.value, (maybe ?? leaves)[grow()].value);
+  console.log((maybe ?? leaves).slice(0, ((list[1] = { value: 6, name: "k" }), 2)).map((leaf) => leaf.value));
 }
-console.log(get().length, get()[0].value);
+callbacks(list);
+console.log(list.indexOf((named(false) ?? list)[2]), (named(false) ?? list).includes(list[0]));

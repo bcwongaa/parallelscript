@@ -895,6 +895,11 @@ func (l *lowerer) bindingType(symbol *ast.Symbol, node *ast.Node) ir.Type {
 	if t != nil && l.isLoose(symbol) {
 		return l.withUndefined(t) // D-090
 	}
+	if isArray(t) {
+		if wider := l.arrayTypeOfOnlyUse(symbol); wider != nil {
+			return wider
+		}
+	}
 	return l.unionWith(t, l.keptFalsyTypes(symbol))
 }
 
@@ -1116,7 +1121,7 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 		return &ir.NewArray{Array: target.(*ir.Array)} // `[]` nested in a literal, typed never[], fits any array type
 	case isDynamicArray(value.Type()) && isArray(target):
 		return l.dynamicConversion(box(value), target, node) // an any[] (`new Array(n).fill(0)`, `Array.from(…, () => [])`) copied and checked, as dynamic data is (D-071)
-	case (isArray(value.Type()) || isTuple(value.Type())) && isArray(target) && (l.isNewArray(node) || l.isReadOnlyArgument(node) || l.isFlattened(node) || l.isUnchangedConst(node)) && !l.copiesInstanceElements(target, node):
+	case (isArray(value.Type()) || isTuple(value.Type())) && isArray(target) && (l.isNewArray(node) || l.isReadOnlyArgument(node) || l.isFlattened(node)) && !l.copiesInstanceElements(target, node):
 		if isTuple(value.Type()) {
 			return l.tupleAsArray(value, target.(*ir.Array), node)
 		}
@@ -3835,6 +3840,9 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 	x, y := l.expression(left), l.expression(right)
 	if x == nil || y == nil {
 		return nil
+	}
+	if l.keepsOtherArray(node) {
+		return l.unionLogicalAs(node, op, x, y, ir.Value, right)
 	}
 	if op == ir.Or && neverFalsy(x.Type()) && x.Type() != y.Type() {
 		return x // `obj || other` is obj, whatever other is

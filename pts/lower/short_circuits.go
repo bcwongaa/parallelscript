@@ -166,11 +166,16 @@ func (l *lowerer) takesFalsy(node *ast.Node, m ir.Type) bool {
 			return parent.QuestionDotToken() != nil && isNullish(m) // a kept 0 would be read as the object
 		}
 	}
+	return l.placeHolds(node, m)
+}
+
+// placeHolds reports whether the type of the place node's value goes to holds m.
+func (l *lowerer) placeHolds(node *ast.Node, m ir.Type) bool {
 	if isPlaceValue(node) {
 		if t := l.placeType(node); t != nil {
 			return holdsMember(t, m)
 		}
-		if parent.Kind == ast.KindArrayLiteralExpression || parent.Kind == ast.KindPropertyAssignment {
+		if node.Parent.Kind == ast.KindArrayLiteralExpression || node.Parent.Kind == ast.KindPropertyAssignment {
 			return false // a literal made as its own type, whatever it goes to
 		}
 	}
@@ -311,9 +316,8 @@ func (l *lowerer) keptOperand(falsy bool, x ir.Expr, target ir.Type, node *ast.N
 // only read), and reports the first that may not. x is the value of node, the left of a
 // `||` or `??`; a member tsc narrowed out doesn't count.
 func (l *lowerer) mayCopyKept(x ir.Expr, members []ir.Type, target ir.Type, node *ast.Node) bool {
-	whole := valueConsumer(node).Parent
-	place := operatorPlace(whole) // `f(maybe || [])`, an argument that f only reads; `(maybe || []).length`
-	copied := (l.isNewArray(node) || l.isReadOnlyArgument(place) || isArrayRead(place) && !l.changesWhileIterated(node, place)) && !l.copiesInstanceElements(target, node)
+	whole := valueConsumer(node).Parent // `f(maybe || [])`, an argument that f only reads
+	copied := (l.isNewArray(node) || l.isReadOnlyArgument(valueConsumer(whole))) && !l.copiesInstanceElements(target, node)
 	narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(node)), node)
 	return !slices.ContainsFunc(members, func(m ir.Type) bool {
 		if narrowed == nil || !holdsMember(narrowed, m) || !isArray(m) && !isTuple(m) && !isMap(m) || !isMap(m) && copied {
@@ -323,53 +327,111 @@ func (l *lowerer) mayCopyKept(x ir.Expr, members []ir.Type, target ir.Type, node
 	})
 }
 
-// operatorPlace walks up from node, through the operators, conditionals and assertions whose
-// value may be node's, to the node whose parent is the place that value goes to.
-func operatorPlace(node *ast.Node) *ast.Node {
-	for {
-		node = valueConsumer(node)
-		switch parent := node.Parent; parent.Kind {
-		case ast.KindAsExpression, ast.KindNonNullExpression:
-		case ast.KindBinaryExpression:
-			switch parent.AsBinaryExpression().OperatorToken.Kind {
-			case ast.KindBarBarToken, ast.KindQuestionQuestionToken, ast.KindAmpersandAmpersandToken:
-			default:
-				return node
-			}
-		case ast.KindConditionalExpression:
-			if parent.AsConditionalExpression().Condition == node {
-				return node
-			}
-		default:
-			return node
-		}
-		node = node.Parent
+// keepsOtherArray reports whether node is a `||` or `??` one of whose operands may be an
+// array of another type than the whole's (a Sub[] for `subs ?? bases`), other than a new
+// one, and whose place takes the array itself (takesArrayItself). A copy of that array
+// wouldn't show what changes in it meanwhile (D-094), so the value is a dynamic value that
+// tsc narrowed (isNarrowedDynamic), whose members are found at run time.
+func (l *lowerer) keepsOtherArray(node *ast.Node) bool {
+	node = skipParensAndSatisfies(node)
+	if !isFallback(node) || !l.checker.IsArrayType(l.typeAt(node)) || !l.takesArrayItself(node) {
+		return false
 	}
+	whole, ok := l.irTypeOrNone(l.typeAt(node), node).(*ir.Array)
+	return ok && (l.isOtherArray(node.AsBinaryExpression().Left, whole) || l.isOtherArray(node.AsBinaryExpression().Right, whole))
 }
 
-// changesWhileIterated reports whether place is what a `for…of` iterates and the loop's body
-// may change array, the variable or property whose value it is: the loop sees the changes
-// (`for (const n of queue ?? []) queue.push(…)`), which it wouldn't in a copy.
-func (l *lowerer) changesWhileIterated(array *ast.Node, place *ast.Node) bool {
-	if place.Parent.Kind != ast.KindForOfStatement {
+// isFallback reports whether node is a `||` or `??` expression.
+func isFallback(node *ast.Node) bool {
+	return ast.IsBinaryExpression(node) && (node.AsBinaryExpression().OperatorToken.Kind == ast.KindBarBarToken || node.AsBinaryExpression().OperatorToken.Kind == ast.KindQuestionQuestionToken)
+}
+
+// isOtherArray reports whether the value of operand may be an array of another type than
+// whole that something else may hold.
+func (l *lowerer) isOtherArray(operand *ast.Node, whole *ir.Array) bool {
+	if l.keepsOtherArray(operand) {
+		return true
+	}
+	t := l.checker.GetNonNullableType(l.typeAt(operand))
+	if !l.checker.IsArrayType(t) || l.isNewArray(operand) {
 		return false
 	}
-	var name *ast.Symbol
-	switch array = skipParensAndSatisfies(array); array.Kind {
-	case ast.KindIdentifier, ast.KindPropertyAccessExpression:
-		name = l.target(array)
+	array := l.irTypeOrNone(t, operand)
+	return array != nil && array != whole
+}
+
+// takesArrayItself reports whether the place of node's value, or of the `||` and `??` around
+// it, takes an array of any type: a place for any value (`console.log(subs ?? bases)`), or
+// one that only reads it there: a loop, a spread, an array pattern, an element, its length,
+// a method (isArrayRead), or a library function (readsArgument).
+func (l *lowerer) takesArrayItself(node *ast.Node) bool {
+	for node.Parent.Kind == ast.KindParenthesizedExpression || node.Parent.Kind == ast.KindSatisfiesExpression || isFallback(node.Parent) {
+		node = node.Parent
 	}
-	if name == nil {
-		return false
+	switch parent := node.Parent; {
+	case isArrayRead(node):
+		return parent.Kind != ast.KindPropertyAccessExpression || parent.Parent.Kind != ast.KindCallExpression || parent.Parent.Expression() != parent || l.isDynamicArrayRead(parent)
+	case isDestructuringSource(node):
+		return parent.Kind == ast.KindVariableDeclaration && parent.Name().Kind == ast.KindArrayBindingPattern
+	case (parent.Kind == ast.KindCallExpression || parent.Kind == ast.KindNewExpression) && l.readsArgument(parent, node):
+		return true
 	}
-	var changes func(node *ast.Node) bool
-	changes = func(node *ast.Node) bool {
-		if (node.Kind == ast.KindIdentifier || node.Kind == ast.KindPropertyAccessExpression) && l.target(node) == name && !isArrayRead(node) {
+	switch node.Parent.Kind {
+	case ast.KindTemplateSpan, ast.KindTypeOfExpression:
+		return true
+	case ast.KindBinaryExpression:
+		switch node.Parent.AsBinaryExpression().OperatorToken.Kind {
+		case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken, ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken:
 			return true
+		case ast.KindEqualsToken:
+		default:
+			return l.isTruthTested(node) // `&&` gives a value of its own type
 		}
-		return node.ForEachChild(changes)
+	case ast.KindConditionalExpression:
+		return l.isTruthTested(node) // so does `?:`
 	}
-	return changes(place.Parent.Statement())
+	return l.isTruthTested(node) || l.placeHolds(node, ir.Value)
+}
+
+// readsArgument reports whether call, a call or a `new`, is one of a library function that
+// only reads its first argument, an array, which node is.
+func (l *lowerer) readsArgument(call *ast.Node, node *ast.Node) bool {
+	if arguments := call.Arguments(); len(arguments) == 0 || arguments[0] != node {
+		return false
+	}
+	if call.Kind == ast.KindNewExpression {
+		collection, ok := l.libCollection(l.typeAt(call))
+		return ok && collection == "Set"
+	}
+	switch l.libMemberName(ast.SkipParentheses(call.Expression())) {
+	case "ArrayConstructor.from", "ObjectConstructor.keys", "ObjectConstructor.values", "ObjectConstructor.entries":
+		return true
+	}
+	return false
+}
+
+// isDynamicArrayRead reports whether the call of callee, a method that doesn't change its
+// array, does on the array as a dynamic value what it does on one of its type: `with` and
+// `toSpliced` put values of the wider type in an array of the narrower one, and a callback
+// that takes the array too gets a copy, so it may only read it.
+func (l *lowerer) isDynamicArrayRead(callee *ast.Node) bool {
+	array := 2 // `(item, index, array) => …`
+	switch callee.Name().Text() {
+	case "with", "toSpliced":
+		return false
+	case "reduce", "reduceRight":
+		array = 3
+	}
+	return !slices.ContainsFunc(callee.Parent.Arguments(), func(argument *ast.Node) bool {
+		if fn := ast.SkipParentheses(argument); ast.IsFunctionExpressionOrArrowFunction(fn) {
+			parameters := fn.Parameters()
+			return len(parameters) > array && (parameters[array].Name().Kind != ast.KindIdentifier || !l.onlyReads(fn, l.checker.GetSymbolAtLocation(parameters[array].Name()))) ||
+				slices.ContainsFunc(parameters, func(p *ast.Node) bool { return p.AsParameterDeclaration().DotDotDotToken != nil })
+		}
+		return slices.ContainsFunc(l.checker.GetSignaturesOfType(l.typeAt(argument), checker.SignatureKindCall), func(signature *checker.Signature) bool {
+			return len(signature.Parameters()) > array || signature.HasRestParameter()
+		})
+	})
 }
 
 // keptFalsy is keptOperand for x, a union or a dynamic value known to be falsy.

@@ -692,6 +692,10 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 	if result == nil || y == nil {
 		return nil
 	}
+	keepsOtherArray := l.keepsOtherArray(node)
+	if keepsOtherArray {
+		result = ir.Value
+	}
 	result = l.withFalsyOf(result, y.Type(), node)
 	if u, ok := x.Type().(*ir.Union); ok { // a 0 that a `&&` in x kept
 		result = l.withTaken(result, slices.DeleteFunc(slices.Clone(u.Members), func(m ir.Type) bool { return isNullish(m) || neverFalsy(m) }), node)
@@ -706,7 +710,7 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		return nil
 	}
 	coalesced := &ir.Bind{Local: tmp, Value: x, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: y, Else: value}}
-	if t != required && !l.takesUndefined(node) {
+	if t != required && !keepsOtherArray && !l.takesUndefined(node) {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != result {
 			if isUnion(coalesced.Type()) || !l.isDynamicSource(expr.Left) {
 				return l.checkedProgramConversion(coalesced, requiredType, node)

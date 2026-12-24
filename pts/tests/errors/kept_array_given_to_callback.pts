@@ -1,0 +1,13 @@
+// D-094: a callback that takes the array itself and changes it would change a copy where
+// `??` keeps an array of a narrower type, so that is refused (H19c review 7).
+// error: where it may be changed or kept
+
+interface Leaf { value: number }
+interface Named extends Leaf { name: string }
+const others: Leaf[] = [];
+function grow(list: Named[] | null): void {
+  (list ?? others).forEach((leaf, i, all) => {
+    if (i === 0) all.push({ value: leaf.value + 1 });
+  });
+}
+grow([{ value: 1, name: "a" }]);
