@@ -1806,6 +1806,44 @@ func (l *lowerer) isFlattened(node *ast.Node) bool {
 	return callee.Kind == ast.KindPropertyAccessExpression && method == "flatMap"
 }
 
+// isUnchangedConst reports whether node names a const whose only use it is and whose
+// initializer makes a new array, and goes where that array is only read. Nothing changes the
+// array then, so a copy can't be told from it, though each run of node copies it again
+// (constMadeIn).
+func (l *lowerer) isUnchangedConst(node *ast.Node) bool {
+	for node.Kind == ast.KindAsExpression || node.Kind == ast.KindSatisfiesExpression || node.Kind == ast.KindParenthesizedExpression {
+		node = node.Expression()
+	}
+	if node.Kind != ast.KindIdentifier {
+		return false
+	}
+	initializer := l.singleUseConstInitializer(node)
+	if initializer == nil || !l.isNewArray(initializer) {
+		return false
+	}
+	place := operatorPlace(node)
+	if isArrayRead(place) {
+		return true
+	}
+	if contextual := l.contextualType(place); contextual != nil && l.checker.IsArrayType(contextual) && contextual.Symbol().Name == "ReadonlyArray" {
+		return true
+	}
+	declaration := place.Parent
+	if declaration.Kind != ast.KindVariableDeclaration || declaration.Name().Kind != ast.KindIdentifier || ast.HasSyntacticModifier(declaration.Parent.Parent, ast.ModifierFlagsExport) {
+		return false
+	}
+	symbol, onlyRead := l.checker.GetSymbolAtLocation(declaration.Name()), true
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if n.Kind == ast.KindIdentifier && n != declaration.Name() && n.Text() == declaration.Name().Text() && l.valueSymbolAt(n) == symbol {
+			onlyRead = isArrayRead(n)
+		}
+		return !onlyRead || n.ForEachChild(visit)
+	}
+	ast.GetSourceFileOfNode(node).AsNode().ForEachChild(visit)
+	return onlyRead
+}
+
 // onlyReads reports whether every use of the array parameter param in the body of fn
 // reads it: its elements, its length, the methods that don't change it, `for…of` and
 // spreads, in fn itself or in callbacks of array methods, which can't keep it.

@@ -194,7 +194,7 @@ func programWith(ctx context.Context, program *frontend.Program, info *check.Inf
 		mapsInProgress: map[*checker.Type]bool{}, chainObjects: map[*ast.Node]chainObject{}, chainRests: map[*ast.Node]bool{}, instanceofInstances: map[instanceofKey]instanceofResult{}, instanceofLocals: map[instanceofLocal]bool{}, anyMentions: map[*checker.Type]bool{}, generics: map[*ast.Symbol]*genericFunc{}, tableMethodNames: map[string]bool{}, classReceivers: map[*ast.Node]bool{},
 		genericClasses: map[*ast.Symbol]*genericClass{}, classIdentities: map[string]classIdentity{}, classComputed: map[*genericClass]*classComputed{}, computingDecls: map[*ast.Node]*declarationTypes{}, genericStatics: map[*ast.Node]*genericFunc{}, classInstances: map[*ir.Class]*classInstance{}, membersStarted: map[*ir.Class]bool{},
 		tuples: map[string]*ir.Class{}, inKeys: map[string]bool{}, tuplesInProgress: map[*checker.Type]bool{}, bindings: map[*ir.Func][]*parameterBinding{}, paramLocals: map[*ir.Func][]*ir.Local{}, rests: map[*ir.Array]*ir.Rest{}, libObjectTypes: map[*ast.Symbol]bool{},
-		looseSymbols: map[*ast.Symbol]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
+		looseSymbols: map[*ast.Symbol]bool{}, keptBySymbol: map[instanceSymbol][]ir.Type{}, madeLiterals: map[*ast.Node]ir.Type{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
 		genericConstNodes: map[*ast.Node]*genericFunc{}, instanceCounts: map[recursionBudget]int{}, specialized: map[[3]int]bool{}, droppedFuncs: map[*ir.Func]bool{}, instanceAdapters: map[*ir.Func]*ir.Func{}, instanceKeys: map[string]string{}, receives: map[receiving]bool{}, deadTests: map[*substitution]*substitution{}, funcUses: map[*ir.Func]use{}}
 	l.injectedFailure, l.injectedFailureLeft = diagnostic.InjectedFailure(ctx, "lowering"), diagnostic.InjectedFailure(ctx, "after lowering")
 	defer diagnostic.Locate("lowering", func() (diagnostic.Diagnostic, []diagnostic.Diagnostic) {
@@ -423,17 +423,18 @@ type lowerer struct {
 	externs              map[string]*ir.Func                // the runtime functions calls reach directly, by C name and types (extern)
 	libObjectTypes       map[*ast.Symbol]bool               // the library's interfaces that are object types: ErrorOptions
 	errors               []diagnostic.Diagnostic
-	undefinedTested      map[*ast.Symbol]bool        // variables the program tests for undefined (collectUndefinedTests)
-	assignedValues       map[*ast.Symbol][]*ast.Node // what the program's assignments (`=`, `??=`, `||=`, `&&=`) store in each variable (collectUndefinedTests)
-	patternWrites        map[*ast.Symbol][]*ast.Node // the elements of array assignment patterns that assign each variable (`[h, s] = r`'s s)
-	looseSymbols         map[*ast.Symbol]bool        // loose locals and the variables known not to be (isLoose)
-	decidingLooseness    int                         // isLoose is deciding: typeAt gives tsc's own types, the same in every instance
-	madeLiterals         map[*ast.Node]ir.Type       // the shape or hash-map type an object literal being lowered makes (literalFieldType)
-	intrinsics           map[*ast.Symbol]*ir.Func    // the extern functions of the pts: modules' intrinsics (D-116); nil if reported
-	globalBindings       map[*ast.Symbol]*ast.Symbol // the globals that are a pts: module's default export, with the module's binding
-	assignedOutside      map[*ast.Symbol]bool        // variables a function other than their own assigns, whose narrowed reads are checked (D-140)
-	assignedAnywhere     map[*ast.Symbol]bool        // variables assigned after their declarations, anywhere (D-145)
-	classReady           map[*ir.Class]*ir.Local     // the binding each class's declaration sets, which `new` checks (D-141)
+	undefinedTested      map[*ast.Symbol]bool         // variables the program tests for undefined (collectUndefinedTests)
+	assignedValues       map[*ast.Symbol][]*ast.Node  // what the program's assignments (`=`, `??=`, `||=`, `&&=`) store in each variable (collectUndefinedTests)
+	patternWrites        map[*ast.Symbol][]*ast.Node  // the elements of array assignment patterns that assign each variable (`[h, s] = r`'s s)
+	looseSymbols         map[*ast.Symbol]bool         // loose locals and the variables known not to be (isLoose)
+	keptBySymbol         map[instanceSymbol][]ir.Type // keptFalsyTypes's
+	decidingLooseness    int                          // isLoose is deciding: typeAt gives tsc's own types, the same in every instance
+	madeLiterals         map[*ast.Node]ir.Type        // the shape or hash-map type an object literal being lowered makes (literalFieldType)
+	intrinsics           map[*ast.Symbol]*ir.Func     // the extern functions of the pts: modules' intrinsics (D-116); nil if reported
+	globalBindings       map[*ast.Symbol]*ast.Symbol  // the globals that are a pts: module's default export, with the module's binding
+	assignedOutside      map[*ast.Symbol]bool         // variables a function other than their own assigns, whose narrowed reads are checked (D-140)
+	assignedAnywhere     map[*ast.Symbol]bool         // variables assigned after their declarations, anywhere (D-145)
+	classReady           map[*ir.Class]*ir.Local      // the binding each class's declaration sets, which `new` checks (D-141)
 }
 
 // jumpTarget is a statement that break (and for a loop, continue) can target.
@@ -894,7 +895,7 @@ func (l *lowerer) bindingType(symbol *ast.Symbol, node *ast.Node) ir.Type {
 	if t != nil && l.isLoose(symbol) {
 		return l.withUndefined(t) // D-090
 	}
-	return t
+	return l.unionWith(t, l.keptFalsyTypes(symbol))
 }
 
 // ---------------------------------------------------------------- modules
@@ -1115,7 +1116,7 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 		return &ir.NewArray{Array: target.(*ir.Array)} // `[]` nested in a literal, typed never[], fits any array type
 	case isDynamicArray(value.Type()) && isArray(target):
 		return l.dynamicConversion(box(value), target, node) // an any[] (`new Array(n).fill(0)`, `Array.from(…, () => [])`) copied and checked, as dynamic data is (D-071)
-	case (isArray(value.Type()) || isTuple(value.Type())) && isArray(target) && (l.isNewArray(node) || l.isReadOnlyArgument(node) || l.isFlattened(node)) && !l.copiesInstanceElements(target, node):
+	case (isArray(value.Type()) || isTuple(value.Type())) && isArray(target) && (l.isNewArray(node) || l.isReadOnlyArgument(node) || l.isFlattened(node) || l.isUnchangedConst(node)) && !l.copiesInstanceElements(target, node):
 		if isTuple(value.Type()) {
 			return l.tupleAsArray(value, target.(*ir.Array), node)
 		}
@@ -3706,23 +3707,50 @@ func (l *lowerer) increment(node *ast.Node, operand *ast.Node, operator ast.Kind
 		}
 		return l.dynamicIncrement(target, op, postfix)
 	}
+	op := ir.Add
+	if operator == ast.KindMinusMinusToken {
+		op = ir.Sub
+	}
 	if u, ok := t.(*ir.Union); ok { // a union that tsc narrowed to its numeric member here
 		if n := l.irType(l.typeAt(operand), operand); n != nil && ir.IsNumeric(n) && u.Has(n) {
-			t = n
+			return l.readAndStore(target, func(target place) ir.Expr { return l.unionIncrement(target, n, operand, op, postfix) })
 		}
 	}
 	if !ir.IsNumeric(t) {
 		l.notSupportedYet(node, fmt.Sprintf("%s on %s is", describe(node), target.valueType()))
 		return nil
 	}
-	op := ir.Add
-	if operator == ast.KindMinusMinusToken {
-		op = ir.Sub
-	}
 	return l.readAndStore(target, func(target place) ir.Expr {
-		value := l.convert(&ir.Binary{Op: op, X: fromUnion(target.read(), t), Y: one(t)}, target.valueType(), node)
-		return target.store(value, postfix)
+		return target.store(&ir.Binary{Op: op, X: target.read(), Y: one(t)}, postfix)
 	})
+}
+
+// unionIncrement is ++ or -- (op) on target, a place of a union that tsc narrowed to its
+// member n at operand. Its value is a number, as in JS, whatever the place holds: undefined
+// that a `&&` kept is NaN (D-246), or a TypeError where n has none.
+func (l *lowerer) unionIncrement(target place, n ir.Type, operand *ast.Node, op ir.BinaryOp, postfix bool) ir.Expr {
+	read := l.narrowed(operand, target.read())
+	switch {
+	case read == nil:
+		return nil
+	case n == ir.Number:
+		read = toNumber(read)
+	case read.Type() != n:
+		if read = l.checkedConversion(read, n, operand); read == nil {
+			return nil
+		}
+	}
+	old := l.newLocal("old", n)
+	next := &ir.Binary{Op: op, X: &ir.LocalRef{Local: old}, Y: one(n)}
+	stored := l.convert(next, target.valueType(), operand)
+	if stored == nil {
+		return nil
+	}
+	var result ir.Expr = next
+	if postfix {
+		result = &ir.LocalRef{Local: old}
+	}
+	return &ir.Bind{Local: old, Value: read, In: &ir.Sequence{X: target.store(stored, false), Y: result}}
 }
 
 // one is the constant 1 of a numeric type.
@@ -4205,7 +4233,7 @@ func (l *lowerer) conditionNullish(left *ast.Node, right *ast.Node) ir.Expr {
 		}
 		return discard(x, y)
 	case isObject(t) || isFunction(t) || isMap(t):
-		if field, ok := x.(*ir.FieldRef); ok && isPure(field.X) && l.checker.IsTypeAssignableTo(l.typeAt(right), l.typeAt(left)) {
+		if _, ok := x.(*ir.FieldRef); ok { // it may be unset (`a!: A`)
 			y := l.conditionBranch(right)
 			if y == nil {
 				return nil

@@ -252,6 +252,7 @@ func (l *lowerer) contextualFuncType(node *ast.Node) *ir.FuncType {
 	if contextual == nil {
 		return nil
 	}
+	contextual = l.functionMember(contextual) // `run(f?: (i: number) => string | undefined)`
 	errors, uses := l.errors, l.errorUses
 	ft, ok := l.functionType(contextual, node)
 	l.errors, l.errorUses = errors, uses

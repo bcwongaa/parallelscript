@@ -92,6 +92,9 @@ func (l *lowerer) iteratorResultShape(value ir.Type) *ir.Class {
 // generatorType is the type of the generator objects the current generator function
 // makes: what tsc says it returns.
 func (l *lowerer) generatorType() *checker.Type {
+	if result := l.resultOfContext(l.funcNodes[l.function]); result != nil && l.isIteratorType(result) {
+		return result // `const g: () => Generator<string | undefined> = function* () { … }`
+	}
 	return l.returnTypeOf(l.checker.GetSignatureFromDeclaration(l.funcNodes[l.function]))
 }
 

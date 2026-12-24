@@ -88,9 +88,6 @@ func (l *lowerer) optionalChainFrom(node, link *ast.Node) ir.Expr {
 	objectNode := link.Expression()
 	var object ir.Expr
 	element := l.isElementRead(objectNode)
-	// tsc's type of the object, and so of the chain, may lack the undefined it holds: an
-	// element past the end, or a loose local (`const raw = args[2]; raw?.length`, D-090, D-172).
-	mayBeMissing := element || l.isLooseIdentifier(objectNode) || l.mayBeShortCircuited(objectNode)
 	if element {
 		object = l.valueExpression(objectNode) // `terms[t]?.length` past the end is undefined, as in JS
 	} else {
@@ -147,15 +144,17 @@ func (l *lowerer) optionalChainFrom(node, link *ast.Node) ir.Expr {
 			// isn't: the chain holds either, and converts to its type with a check (C226),
 			// also where a type with undefined goes (`const n: number | undefined = o?.v`).
 			result = l.withUndefined(rest.Type())
-		case mayBeMissing || object.Type() == ir.Value:
-			// A dynamic object may be undefined where tsc says it isn't (`x[0]?.length` of an
-			// x read dynamically, C227), as an element past the end may.
+		default:
+			// tsc's type of the object, and so of the chain, may lack the undefined it holds: an
+			// element past the end, a loose local (`const raw = args[2]; raw?.length`, D-090,
+			// D-172), a dynamic value (`x[0]?.length` of an x read dynamically, C227), or what a
+			// `&&` keeps (`(a.b && a.b.c)?.d` where tsc narrowed `a.b`, D-246).
 			result = l.withUndefined(result)
 		}
 		if whenNullish, whenNot = l.convert(whenNullish, result, node), l.convert(rest, result, node); whenNullish == nil || whenNot == nil {
 			return nil
 		}
-		takesUndefined := l.contextTakesUndefined(node)
+		takesUndefined := l.contextTakesUndefined(node) || l.takesFalsy(node, ir.Undefined)
 		if result != required && !l.takesEveryValue(node) && (narrowedAway || !takesUndefined) {
 			chain := &ir.Bind{Local: tmp, Value: object, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: whenNullish, Else: whenNot}}
 			if contextual := l.contextualType(node); narrowedAway && contextual != nil && takesUndefined {

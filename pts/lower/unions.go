@@ -170,6 +170,14 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 	if narrow == ir.Value {
 		return box(x) // narrowed to a type only dynamic values hold (`E & Error` after `e instanceof Error`, D-095)
 	}
+	if node.Kind == ast.KindIdentifier && narrow != nil {
+		if kept := l.keptFalsyTypes(l.readSymbol(node)); len(kept) > 0 {
+			if !slices.ContainsFunc(kept, func(m ir.Type) bool { return !l.takesFalsy(node, m) }) {
+				return x // what it holds, as the `&&` it was written from would give
+			}
+			return &ir.FromUnion{X: box(x), To: narrow} // checked
+		}
+	}
 	if narrow != nil && isNarrowing(union, narrow) && l.mayHaveChanged(node) && l.testsAnyValue(node) {
 		// A test of what it holds (`typeof o.v`, `o.v instanceof P2`, `o.v === 5`), which a
 		// narrowing kept across a call that changed it mustn't decide: what it holds, as a
@@ -674,6 +682,9 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		t = l.checker.GetUnionType([]*checker.Type{t, l.typeAt(expr.Right)})
 	}
 	result := l.irType(t, node)
+	if n := l.numericType(node); n != nil && result != nil && ir.IsNumeric(result) {
+		result = n // `count ?? 1.5` is a number for an i32 count
+	}
 	if x.Type() == ir.Value && result != nil && l.isInstanceOwnFunction(node) { // also `fn | undefined` (R11-F1)
 		result = ir.Value // `c.maybe ?? c.list[1]`: the instance's own functions, as they are (R10-F2)
 	}
@@ -682,6 +693,9 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		return nil
 	}
 	result = l.withFalsyOf(result, y.Type(), node)
+	if u, ok := x.Type().(*ir.Union); ok { // a 0 that a `&&` in x kept
+		result = l.withTaken(result, slices.DeleteFunc(slices.Clone(u.Members), func(m ir.Type) bool { return isNullish(m) || neverFalsy(m) }), node)
+	}
 	if y = l.convert(y, result, expr.Right); y == nil {
 		return nil
 	}

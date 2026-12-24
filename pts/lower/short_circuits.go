@@ -29,10 +29,8 @@ func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.
 	if result == nil {
 		return nil
 	}
-	if result == ir.Number {
-		if n := l.numericType(node); n != nil {
-			result = n // an integer type stays one: `box.v || (0 as i32)`
-		}
+	if n := l.numericType(node); n != nil && ir.IsNumeric(result) {
+		result = n // an integer type stays one: `box.v || (0 as i32)`; `count || 1.5` is a number
 	}
 	if op == ir.And && y.Type() == ir.Void {
 		y = &ir.Sequence{X: y, Y: &ir.UndefinedConst{}}
@@ -87,8 +85,17 @@ func (l *lowerer) withFalsyOf(result ir.Type, operand ir.Type, node *ast.Node) i
 	case operand == ir.Value: // a keyed element that tsc narrowed: what a typed place takes
 		falsy = []ir.Type{ir.Undefined, ir.Null, ir.Bool, ir.Number, ir.String}
 	}
-	missing := slices.DeleteFunc(falsy, func(m ir.Type) bool { return holdsMember(result, m) || !l.takesFalsy(node, m) })
-	return l.unionWith(result, missing)
+	return l.withTaken(result, falsy, node)
+}
+
+// withTaken is result, the type of node's value, with those of falsy, types of falsy
+// values, that it leaves out and node's place takes. A number converts to the number type
+// that result holds (`count ?? 1.5` for an i32 count).
+func (l *lowerer) withTaken(result ir.Type, falsy []ir.Type, node *ast.Node) ir.Type {
+	holdsNumber := ir.IsNumeric(result) || numericMember(result) != nil
+	return l.unionWith(result, slices.DeleteFunc(falsy, func(m ir.Type) bool {
+		return holdsMember(result, m) || holdsNumber && ir.IsNumeric(m) || !l.takesFalsy(node, m)
+	}))
 }
 
 // takesFalsy reports whether the place node's value goes to takes m, a falsy value that
@@ -118,7 +125,7 @@ func (l *lowerer) takesFalsy(node *ast.Node, m ir.Type) bool {
 			if binary.Right != node {
 				return false
 			}
-			if m == ir.Undefined && l.isLooseIdentifier(binary.Left) {
+			if m == ir.Undefined && l.isLooseIdentifier(binary.Left) || l.keepsFalsy(binary.Left, m) {
 				return true
 			}
 		case !ast.IsAssignmentOperator(operator):
@@ -126,18 +133,18 @@ func (l *lowerer) takesFalsy(node *ast.Node, m ir.Type) bool {
 		case operator == ast.KindPlusEqualsToken && l.hasTypeFlags(parent, checker.TypeFlagsStringLike):
 			return binary.Right == node // `s += user && user.name` appends "undefined"
 		case operator != ast.KindBarBarEqualsToken && operator != ast.KindQuestionQuestionEqualsToken && operator != ast.KindAmpersandAmpersandEqualsToken:
-			return binary.Right == node && l.takesNaN(parent)
+			return l.takesNaN(parent) // `n += 2` too, for the undefined n holds
 		}
 	case ast.KindVariableDeclaration:
 		if name := parent.Name(); name.Kind == ast.KindIdentifier && parent.Initializer() == node {
-			if m == ir.Undefined && l.isLooseIdentifier(name) {
+			if m == ir.Undefined && l.isLooseIdentifier(name) || l.keepsFalsy(name, m) {
 				return true
 			}
 			t := l.irTypeOrNone(l.typeAt(name), name) // also inferred: `const t = flag ? s && 4 : undefined`
 			return t != nil && holdsMember(t, m)
 		}
-	case ast.KindPrefixUnaryExpression:
-		return l.numericType(parent) == nil || l.numericType(parent) == ir.Number // `-n`: NaN
+	case ast.KindPrefixUnaryExpression, ast.KindPostfixUnaryExpression:
+		return l.numericType(parent) == nil || !ir.IsInteger(l.numericType(parent)) // `-n`, `n++`: NaN
 	case ast.KindConditionalExpression:
 		return l.takesFalsy(parent, m) // a conditional's branch: its condition is tested for truth
 	case ast.KindAsExpression:
@@ -152,12 +159,11 @@ func (l *lowerer) takesFalsy(node *ast.Node, m ir.Type) bool {
 			return true // evaluated for its effects
 		}
 		if l.function.Async {
-			t := l.promisedResult(ast.GetContainingFunction(node))
-			return t != nil && holdsMember(t, m)
+			return l.promiseTakes(ast.GetContainingFunction(node), m)
 		}
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression, ast.KindCallExpression:
 		if parent.Expression() == node {
-			return parent.QuestionDotToken() != nil
+			return parent.QuestionDotToken() != nil && isNullish(m) // a kept 0 would be read as the object
 		}
 	}
 	if isPlaceValue(node) {
@@ -171,18 +177,71 @@ func (l *lowerer) takesFalsy(node *ast.Node, m ir.Type) bool {
 	return l.takesEveryValue(node)
 }
 
-// promisedResult is the type of what the promise that fn, an async function, returns
-// resolves to, nil if it has none (reported nowhere).
-func (l *lowerer) promisedResult(fn *ast.Node) ir.Type {
-	result := l.instantiate(l.checker.GetReturnTypeOfSignature(l.checker.GetSignatureFromDeclaration(fn)))
-	if result.ObjectFlags()&checker.ObjectFlagsReference == 0 {
+// promiseTakes reports whether the promise that fn, an async function, returns may resolve
+// to m: its type, or that of its context where it leaves its result to tsc to infer, holds m
+// (`const f: () => Promise<string | undefined> = async () => user && user.name`).
+func (l *lowerer) promiseTakes(fn *ast.Node, m ir.Type) bool {
+	result := l.resultOfContext(fn)
+	if result == nil {
+		result = l.instantiate(l.checker.GetReturnTypeOfSignature(l.checker.GetSignatureFromDeclaration(fn)))
+	}
+	for _, t := range result.Distributed() { // `Promise<string | undefined> | string` too
+		if t.ObjectFlags()&checker.ObjectFlagsReference == 0 {
+			continue
+		}
+		if arguments := l.checker.GetTypeArguments(t); len(arguments) == 1 {
+			resolved := l.irTypeOrNone(arguments[0], fn)
+			return resolved != nil && holdsMember(resolved, m)
+		}
+	}
+	return false
+}
+
+// resultOfContext is the result that the context of fn, a function expression or an object
+// literal's method without a result type, declares; nil if none does.
+func (l *lowerer) resultOfContext(fn *ast.Node) *checker.Type {
+	if fn.Type() != nil {
 		return nil
 	}
-	arguments := l.checker.GetTypeArguments(result)
-	if len(arguments) != 1 {
+	var contextual *checker.Type
+	switch {
+	case fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindFunctionExpression:
+		contextual = l.contextualType(fn)
+	case fn.Kind == ast.KindMethodDeclaration && fn.Parent.Kind == ast.KindObjectLiteralExpression:
+		if literal := l.contextualType(fn.Parent); literal != nil {
+			if method := l.checker.GetPropertyOfType(l.checker.GetNonNullableType(literal), fn.Symbol().Name); method != nil {
+				contextual = l.typeOfSymbol(method)
+			}
+		}
+	}
+	if contextual == nil {
 		return nil
 	}
-	return l.irTypeOrNone(arguments[0], fn)
+	signatures := l.checker.GetSignaturesOfType(l.functionMember(contextual), checker.SignatureKindCall)
+	if len(signatures) != 1 || len(signatures[0].TypeParameters()) > 0 {
+		return nil
+	}
+	return l.instantiate(l.checker.GetReturnTypeOfSignature(signatures[0]))
+}
+
+// functionMember is the one member of contextual, a function's contextual type, that has a
+// call signature (`((i: number) => string) | string`, an optional parameter's), or
+// contextual itself.
+func (l *lowerer) functionMember(contextual *checker.Type) *checker.Type {
+	var found *checker.Type
+	for _, t := range contextual.Distributed() {
+		if len(l.checker.GetSignaturesOfType(t, checker.SignatureKindCall)) == 0 {
+			continue
+		}
+		if found != nil {
+			return contextual
+		}
+		found = t
+	}
+	if found == nil {
+		return contextual
+	}
+	return found
 }
 
 // operatorTakesFalsy reports whether operator, a binary expression that isn't an
@@ -214,7 +273,7 @@ func (l *lowerer) operatorTakesFalsy(operator *ast.Node, operand *ast.Node) bool
 // an integer type has none.
 func (l *lowerer) takesNaN(operator *ast.Node) bool {
 	n, sized := l.info.OperandType(operator)
-	return !sized || numericTypes[n] == ir.Number
+	return !sized || !ir.IsInteger(numericTypes[n])
 }
 
 // keptOperand converts x, the value of node, the left operand that a short-circuit operator
@@ -252,8 +311,9 @@ func (l *lowerer) keptOperand(falsy bool, x ir.Expr, target ir.Type, node *ast.N
 // only read), and reports the first that may not. x is the value of node, the left of a
 // `||` or `??`; a member tsc narrowed out doesn't count.
 func (l *lowerer) mayCopyKept(x ir.Expr, members []ir.Type, target ir.Type, node *ast.Node) bool {
-	whole := valueConsumer(node).Parent // `f(maybe || [])`, an argument that f only reads
-	copied := (l.isNewArray(node) || l.isReadOnlyArgument(valueConsumer(whole))) && !l.copiesInstanceElements(target, node)
+	whole := valueConsumer(node).Parent
+	place := operatorPlace(whole) // `f(maybe || [])`, an argument that f only reads; `(maybe || []).length`
+	copied := (l.isNewArray(node) || l.isReadOnlyArgument(place) || isArrayRead(place) && !l.changesWhileIterated(node, place)) && !l.copiesInstanceElements(target, node)
 	narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(node)), node)
 	return !slices.ContainsFunc(members, func(m ir.Type) bool {
 		if narrowed == nil || !holdsMember(narrowed, m) || !isArray(m) && !isTuple(m) && !isMap(m) || !isMap(m) && copied {
@@ -261,6 +321,55 @@ func (l *lowerer) mayCopyKept(x ir.Expr, members []ir.Type, target ir.Type, node
 		}
 		return l.convert(fromUnion(x, m), target, whole) == nil
 	})
+}
+
+// operatorPlace walks up from node, through the operators, conditionals and assertions whose
+// value may be node's, to the node whose parent is the place that value goes to.
+func operatorPlace(node *ast.Node) *ast.Node {
+	for {
+		node = valueConsumer(node)
+		switch parent := node.Parent; parent.Kind {
+		case ast.KindAsExpression, ast.KindNonNullExpression:
+		case ast.KindBinaryExpression:
+			switch parent.AsBinaryExpression().OperatorToken.Kind {
+			case ast.KindBarBarToken, ast.KindQuestionQuestionToken, ast.KindAmpersandAmpersandToken:
+			default:
+				return node
+			}
+		case ast.KindConditionalExpression:
+			if parent.AsConditionalExpression().Condition == node {
+				return node
+			}
+		default:
+			return node
+		}
+		node = node.Parent
+	}
+}
+
+// changesWhileIterated reports whether place is what a `for…of` iterates and the loop's body
+// may change array, the variable or property whose value it is: the loop sees the changes
+// (`for (const n of queue ?? []) queue.push(…)`), which it wouldn't in a copy.
+func (l *lowerer) changesWhileIterated(array *ast.Node, place *ast.Node) bool {
+	if place.Parent.Kind != ast.KindForOfStatement {
+		return false
+	}
+	var name *ast.Symbol
+	switch array = skipParensAndSatisfies(array); array.Kind {
+	case ast.KindIdentifier, ast.KindPropertyAccessExpression:
+		name = l.target(array)
+	}
+	if name == nil {
+		return false
+	}
+	var changes func(node *ast.Node) bool
+	changes = func(node *ast.Node) bool {
+		if (node.Kind == ast.KindIdentifier || node.Kind == ast.KindPropertyAccessExpression) && l.target(node) == name && !isArrayRead(node) {
+			return true
+		}
+		return node.ForEachChild(changes)
+	}
+	return changes(place.Parent.Statement())
 }
 
 // keptFalsy is keptOperand for x, a union or a dynamic value known to be falsy.
@@ -335,6 +444,10 @@ func (l *lowerer) writesShortCircuit(value *ast.Node) (bool, []*ast.Symbol) {
 		return missing || otherMissing, append(sources, others...)
 	}
 	switch value.Kind {
+	case ast.KindIdentifier:
+		if symbol := l.target(value); symbol != nil && symbol.ValueDeclaration != nil && l.isWrittenShortCircuit(symbol, map[*ast.Symbol]bool{}) {
+			return false, []*ast.Symbol{symbol} // `const m = n` after `const n = user && user.name`
+		}
 	case ast.KindConditionalExpression:
 		conditional := value.AsConditionalExpression()
 		return either(conditional.WhenTrue, conditional.WhenFalse)
@@ -361,6 +474,100 @@ func (l *lowerer) writesShortCircuit(value *ast.Node) (bool, []*ast.Symbol) {
 	return false, nil
 }
 
+// instanceSymbol is a variable of an instance of generic code.
+type instanceSymbol struct {
+	instance *substitution
+	symbol   *ast.Symbol
+}
+
+// keptFalsyTypes are the types of the falsy values that symbol, a variable of a generic
+// instance, may hold though its type there leaves them out: tsc takes a T to be never falsy
+// in `const s = v && show(v)` for a `v: T | undefined`, though a T that is a number may be 0.
+// The variable's type holds them too (bindingType), and its reads check them (narrowed).
+func (l *lowerer) keptFalsyTypes(symbol *ast.Symbol) []ir.Type {
+	if l.subst == nil || len(l.subst.parameters) == 0 || symbol == nil || symbol.ValueDeclaration == nil || symbol.ValueDeclaration.Kind != ast.KindVariableDeclaration {
+		return nil
+	}
+	key := instanceSymbol{l.subst, symbol}
+	if kept, ok := l.keptBySymbol[key]; ok {
+		return kept
+	}
+	l.keptBySymbol[key] = nil // for a variable written through itself
+	declared := l.irTypeOrNone(l.typeOfSymbol(symbol), symbol.ValueDeclaration)
+	var kept []ir.Type
+	var collect func(value *ast.Node)
+	collect = func(value *ast.Node) {
+		value = skipParensAndSatisfies(value)
+		switch value.Kind {
+		case ast.KindIdentifier:
+			kept = append(kept, l.keptFalsyTypes(l.target(value))...)
+		case ast.KindConditionalExpression:
+			collect(value.AsConditionalExpression().WhenTrue)
+			collect(value.AsConditionalExpression().WhenFalse)
+		case ast.KindBinaryExpression:
+			switch binary := value.AsBinaryExpression(); binary.OperatorToken.Kind {
+			case ast.KindAmpersandAmpersandToken:
+				if left, ok := l.irTypeOrNone(l.typeAt(binary.Left), binary.Left).(*ir.Union); ok {
+					kept = append(kept, slices.DeleteFunc(slices.Clone(left.Members), func(m ir.Type) bool { return neverFalsy(m) || isNullish(m) })...)
+				}
+				collect(binary.Left)
+				collect(binary.Right)
+			case ast.KindQuestionQuestionToken: // `(v && show(v)) ?? "none"` is v's 0
+				collect(binary.Left)
+				collect(binary.Right)
+			case ast.KindBarBarToken, ast.KindCommaToken:
+				collect(binary.Right)
+			}
+		}
+	}
+	if declared != nil && declared != ir.Value {
+		for _, value := range l.writtenValues(symbol) {
+			collect(value)
+		}
+	}
+	kept = slices.DeleteFunc(kept, func(m ir.Type) bool { return holdsMember(declared, m) })
+	l.keptBySymbol[key] = kept
+	return kept
+}
+
+// keepsFalsy reports whether name names a variable that holds m, a falsy value its type
+// leaves out (keptFalsyTypes).
+func (l *lowerer) keepsFalsy(name *ast.Node, m ir.Type) bool {
+	name = ast.SkipParentheses(name)
+	return name.Kind == ast.KindIdentifier && slices.Contains(l.keptFalsyTypes(l.readSymbol(name)), m)
+}
+
+// isWrittenShortCircuit reports whether a `&&` is written to symbol, a variable, directly or
+// through other variables; seen are those already looked at.
+func (l *lowerer) isWrittenShortCircuit(symbol *ast.Symbol, seen map[*ast.Symbol]bool) bool {
+	if seen[symbol] || symbol.ValueDeclaration == nil || symbol.ValueDeclaration.Kind != ast.KindVariableDeclaration {
+		return false
+	}
+	seen[symbol] = true
+	var mayKeep func(value *ast.Node) bool
+	mayKeep = func(value *ast.Node) bool {
+		value = skipParensAndSatisfies(value)
+		switch value.Kind {
+		case ast.KindIdentifier:
+			copied := l.target(value)
+			return copied != nil && l.isWrittenShortCircuit(copied, seen)
+		case ast.KindConditionalExpression:
+			conditional := value.AsConditionalExpression()
+			return mayKeep(conditional.WhenTrue) || mayKeep(conditional.WhenFalse)
+		case ast.KindBinaryExpression:
+			binary := value.AsBinaryExpression()
+			switch binary.OperatorToken.Kind {
+			case ast.KindAmpersandAmpersandToken:
+				return true
+			case ast.KindBarBarToken, ast.KindQuestionQuestionToken, ast.KindCommaToken:
+				return mayKeep(binary.Right)
+			}
+		}
+		return false
+	}
+	return slices.ContainsFunc(l.writtenValues(symbol), mayKeep)
+}
+
 // returnsMissing reports whether fn, a function expression whose type leaves it to tsc to
 // infer its result, may return an undefined the inferred type leaves out (missingSources)
 // to a context that takes any result (`users.filter((id) => { const u = byId[id]; return u
@@ -379,7 +586,7 @@ func (l *lowerer) returnsMissing(fn *ast.Node) bool {
 	}
 	mayBeMissing := func(value *ast.Node) bool {
 		missing, sources := l.missingSources(value)
-		return missing || slices.ContainsFunc(sources, l.isLoose) || l.mayBeShortCircuited(value)
+		return missing || slices.ContainsFunc(sources, l.isLoose) || l.mayBeShortCircuited(value) || mayBeChain(value)
 	}
 	if fn.Body().Kind != ast.KindBlock {
 		return mayBeMissing(fn.Body())
@@ -387,6 +594,25 @@ func (l *lowerer) returnsMissing(fn *ast.Node) bool {
 	return ast.ForEachReturnStatement(fn.Body(), func(statement *ast.Node) bool {
 		return statement.Expression() != nil && mayBeMissing(statement.Expression())
 	})
+}
+
+// mayBeChain reports whether node's value may be that of an optional chain in it, whose
+// undefined tsc's type may lack (`return u?.admin && u.age` for a loose u).
+func mayBeChain(node *ast.Node) bool {
+	node = skipParensAndSatisfies(node)
+	switch node.Kind {
+	case ast.KindConditionalExpression:
+		conditional := node.AsConditionalExpression()
+		return mayBeChain(conditional.WhenTrue) || mayBeChain(conditional.WhenFalse)
+	case ast.KindBinaryExpression:
+		switch binary := node.AsBinaryExpression(); binary.OperatorToken.Kind {
+		case ast.KindAmpersandAmpersandToken:
+			return mayBeChain(binary.Left) || mayBeChain(binary.Right)
+		case ast.KindBarBarToken, ast.KindQuestionQuestionToken, ast.KindCommaToken:
+			return mayBeChain(binary.Right)
+		}
+	}
+	return ast.IsOptionalChain(node)
 }
 
 // mayBeShortCircuited reports whether node may be an undefined a `&&` in it kept

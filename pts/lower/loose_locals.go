@@ -641,7 +641,22 @@ func (l *lowerer) placeType(node *ast.Node) ir.Type {
 	if contextual == nil {
 		return nil
 	}
-	return l.irTypeOrNone(contextual, node)
+	return l.irTypeOrNone(l.withoutPromises(contextual), node)
+}
+
+// withoutPromises is t without the promises of T that a promise for T takes besides T
+// (`resolve(value: T | PromiseLike<T>)`).
+func (l *lowerer) withoutPromises(t *checker.Type) *checker.Type {
+	if t.Flags()&checker.TypeFlagsUnion == 0 {
+		return t
+	}
+	rest := slices.DeleteFunc(slices.Clone(t.Types()), func(member *checker.Type) bool {
+		return member.Symbol() != nil && member.Symbol().Name == "PromiseLike"
+	})
+	if len(rest) == len(t.Types()) {
+		return t
+	}
+	return l.checker.GetUnionType(rest)
 }
 
 // literalIsWrittenAsOwn reports whether objectLiteral will lower literal with
@@ -769,6 +784,11 @@ func (l *lowerer) literalFieldType(property *ast.Node) ir.Type {
 // callsProgramFunction reports whether call calls a function of the program, not a
 // builtin or a library function.
 func (l *lowerer) callsProgramFunction(call *ast.Node) bool {
+	if callee := ast.SkipParentheses(call.Expression()); callee.Kind == ast.KindIdentifier {
+		if symbol := l.target(callee); symbol != nil && symbol.ValueDeclaration != nil && symbol.ValueDeclaration.Kind == ast.KindParameter {
+			return true // a function value, called as its own type: `resolve` of `new Promise((resolve) => …)`
+		}
+	}
 	signature := l.checker.GetResolvedSignature(call)
 	if signature == nil || signature.Declaration() == nil {
 		return false
@@ -802,7 +822,7 @@ func (l *lowerer) goesToTypeArgument(call *ast.Node, argument *ast.Node) bool {
 	if parameter.AsParameterDeclaration().DotDotDotToken != nil && l.checker.IsArrayType(t) {
 		t = l.checker.GetElementTypeOfArrayType(t) // `...items: T[]`
 	}
-	return t != nil && t.Flags()&checker.TypeFlagsTypeParameter != 0
+	return t != nil && l.withoutPromises(t).Flags()&checker.TypeFlagsTypeParameter != 0
 }
 
 // isPlaceValue reports whether node is the value a place takes as it is, converted to the
