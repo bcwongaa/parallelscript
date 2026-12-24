@@ -212,7 +212,8 @@ drive("undef-ctx-y", undefCtxYield());
 
   function maybeSubArr(b: boolean): (typeof subG)[] | null { return b ? [subG] : null; }
   const ma = maybeSubArr(true);
-  const arrOr: (typeof g2)[] = ma || [g2];
+  function readFirst(xs: readonly (typeof g2)[]): number { return xs[0].x; }
+  const arrFirst = readFirst(ma || [g2]);
 
   out.push("getter-sync:" + [
     typeof r1 === "object" ? r1.x : r1,
@@ -220,7 +221,7 @@ drive("undef-ctx-y", undefCtxYield());
     r3, r4, r5, r6, r7,
     subOr.x, subOr === subG,
     subCoalesce.x, subCoalesce === subG,
-    arrOr[0].x,
+    arrFirst,
   ].join("|"));
 }
 

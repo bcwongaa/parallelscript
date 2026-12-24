@@ -1,0 +1,10 @@
+// D-094: a kept array of a subtype inside || / ?? must not be silently copied into a
+// supertype array where later mutations would be lost (H19c Review-3 F5).
+// error: where it may be changed or kept
+
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+const subArr: Sub[] = [new Sub(1, "ok")];
+function maybeSub(b: boolean): Sub[] | null { return b ? subArr : null; }
+const clsOr: Base[] = maybeSub(true) || [new Base(9)];
+console.log(clsOr.length);

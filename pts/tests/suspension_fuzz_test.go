@@ -185,6 +185,9 @@ var suspensionFixedBodies = []string{
 	`const ranges: [number, number][] = []; const last = ranges[ranges.length - 1]; if (last && (SUS 4, last[1] > 0)) { log.push("hit"); } else { log.push("miss"); }`,
 	`const m = "a".match(/(a)(b)?/)!; const seen: string[] = []; m[2] && seen.push(m[2] + (SUS 4)); const r = (m[2] && (SUS 4, m[2].length)) ?? -1; log.push("r:" + seen.length + "," + r);`,
 	`const g1 = { get x(): number { return 9; } }; const g2 = { get x(): number { return 2; } }; const gbox: { v: typeof g1 | null } = { v: g1 }; if (gbox.v !== null) { const r = (gbox.v && (SUS 4, g2)) ?? g1; log.push("r:" + r.x); }`,
+	`const ranges: [number, number][] = []; const last = ranges[ranges.length - 1]; if ((last && last[1] > 0) && (SUS 4) > 0) { log.push("hit"); } else { log.push("miss"); }`,
+	`const m = "a".match(/(a)(b)?/)!; const seen: string[] = []; m[2] && m[2].length > 0 && seen.push(m[2] + (SUS 4)); log.push("r:" + seen.length);`,
+	`const xs: string[] = []; const [a] = xs; const o: { p?: string | number; q: number } = { p: (tick("P"), a && 4), q: SUS 4 }; log.push("r:" + String(o.p) + "," + o.q);`,
 }
 
 var suspensionOps = []string{"+", "-", "*"}

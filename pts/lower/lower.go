@@ -3050,7 +3050,7 @@ func (l *lowerer) elementEquality(op ir.BinaryOp, loose bool, element *ast.Node,
 	if s == nil || t == nil {
 		return nil
 	}
-	if !elementFirst && !isPure(t) {
+	if !elementFirst && (!isPure(t) || !isPure(s) || !isPure(i)) {
 		left := l.newLocal("left", ir.String)
 		var equals ir.Expr = &ir.CallBuiltin{Builtin: ir.StringElementEquals, Args: []ir.Expr{s, i, &ir.LocalRef{Local: left}}}
 		if op == ir.Ne {
@@ -3236,7 +3236,7 @@ func (l *lowerer) assignment(node *ast.Node) ir.Expr {
 // an erased type (D-078) keeps it dynamic, as it holds what the caller passed (a
 // `number[]` where `[]` is an `any[]`).
 func (l *lowerer) assignmentValue(target place, stored ir.Expr, node *ast.Node) ir.Expr {
-	if stored == nil || isDiscarded(node) {
+	if stored == nil || l.isDiscarded(node) {
 		return stored
 	}
 	left := node.AsBinaryExpression().Left
@@ -3302,7 +3302,7 @@ func (l *lowerer) compoundAssignment(node *ast.Node) ir.Expr {
 			}
 			stored := target.store(value, false)
 			if stored.Type() != current.Type() { // a read tsc narrowed: a dynamic place's, a loose local's
-				if _, kept := l.keptCurrent[node]; isDiscarded(node) && !kept {
+				if _, kept := l.keptCurrent[node]; l.isDiscarded(node) && !kept {
 					current = target.read() // nothing uses the value, so nothing checks what was stored
 				} else if stored = l.checkedConversion(stored, current.Type(), expr.Right); stored == nil {
 					return nil
@@ -3697,15 +3697,37 @@ func one(t ir.Type) ir.Expr {
 	return &ir.NumberConst{Value: 1}
 }
 
-// conditional lowers `cond ? a : b`; the branches must have one type.
+// conditional lowers `cond ? a : b`; the branches must have one type unless discarded.
 func (l *lowerer) conditional(node *ast.Node) ir.Expr {
 	expr := node.AsConditionalExpression()
 	cond := l.condition(expr.Condition)
+	if cond == nil {
+		return nil
+	}
+	if l.isDiscarded(node) {
+		then, otherwise := l.discardedBranch(expr.WhenTrue), l.discardedBranch(expr.WhenFalse)
+		if then == nil || otherwise == nil {
+			return nil
+		}
+		return &ir.Conditional{Cond: cond, Then: then, Else: otherwise}
+	}
 	then, otherwise := l.sameType(node, expr.WhenTrue, expr.WhenFalse)
-	if cond == nil || then == nil {
+	if then == nil {
 		return nil
 	}
 	return &ir.Conditional{Cond: cond, Then: then, Else: otherwise}
+}
+
+// discardedBranch lowers a branch of a discarded conditional, preserving dead-operand traps.
+func (l *lowerer) discardedBranch(branch *ast.Node) ir.Expr {
+	if trap := l.deadOperand(branch); trap != nil {
+		return l.convert(trap, ir.Undefined, branch)
+	}
+	x := l.expression(branch)
+	if x == nil {
+		return nil
+	}
+	return discard(x, &ir.UndefinedConst{})
 }
 
 // branch lowers a branch of a conditional whose result may be undefined: an element it
@@ -3722,15 +3744,12 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 	if trap := l.deadOperand(right); trap != nil {
 		return l.logicalWithDeadRight(node, op, left, trap)
 	}
-	if isDiscarded(node) {
-		x, y := l.expression(left), l.expression(right)
-		if x == nil || y == nil {
+	if l.isDiscarded(node) {
+		cond := l.condition(left)
+		y := l.expression(right)
+		if cond == nil || y == nil {
 			return nil
 		}
-		if op == ir.And && neverFalsy(x.Type()) {
-			return &ir.Sequence{X: x, Y: y}
-		}
-		cond := truthOf(x)
 		if op == ir.Or {
 			cond = &ir.Unary{Op: ir.Not, X: cond}
 		}
@@ -3763,7 +3782,7 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 		result := l.shortCircuitAndResult(node, x.Type(), base)
 		return l.unionLogicalResult(node, op, x, y, result, right)
 	}
-	if loose || l.involvesUnion(node, left, right) || l.mayLowerAsDynamicLeft(left) {
+	if loose || l.involvesUnion(node, left, right) || l.mayLowerAsDynamicLeft(left) || l.mayLowerAsDynamicRight(right) {
 		x, y := l.expression(left), l.expression(right)
 		if x == nil || y == nil {
 			return nil
@@ -3902,6 +3921,18 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 	}
 	if x == nil || y == nil {
 		return nil, nil
+	}
+	if !deadX && !deadY && x.Type() != y.Type() && node.Kind == ast.KindConditionalExpression {
+		if base := l.irTypeOrNone(l.typeAt(node), node); base != nil {
+			wide := l.shortCircuitAndResult(node, x.Type(), base)
+			wide = l.shortCircuitAndResult(node, y.Type(), wide)
+			if wide != base {
+				if x, y = l.convert(x, wide, a), l.convert(y, wide, b); x == nil || y == nil {
+					return nil, nil
+				}
+				return x, y
+			}
+		}
 	}
 	if !deadX && !deadY && x.Type() != y.Type() && l.takesOperandsUndefined(node, a, b) {
 		// A loose local's undefined where undefined goes (`out.push(c ? "none" : v)` to an
@@ -4106,7 +4137,7 @@ func (l *lowerer) conditionNullish(left *ast.Node, right *ast.Node) ir.Expr {
 		return nil
 	}
 	switch t := x.Type(); {
-	case t == ir.Null || t == ir.Undefined:
+	case t == ir.Null || t == ir.Undefined || t == ir.Void:
 		y := l.conditionBranch(right)
 		if y == nil {
 			return nil

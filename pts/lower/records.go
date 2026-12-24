@@ -255,11 +255,19 @@ func (l *lowerer) recordKey(node *ast.Node) ir.Expr {
 // type tsc gives node. nil if it fails (reported).
 func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallback *ast.Node, nullish bool) ir.Expr {
 	record, key := l.recordElementOperands(element)
-	if isDiscarded(node) {
+	if l.isDiscarded(node) {
 		if record == nil {
 			return nil
 		}
 		mt := record.Type().(*ir.MapType)
+		fb := l.expression(fallback)
+		if fb == nil {
+			return nil
+		}
+		if mt.Value == ir.Null || mt.Value == ir.Undefined || mt.Value == ir.Void {
+			// A null or undefined value is always nullish and always falsy, whether present or missing.
+			return &ir.Sequence{X: &ir.Sequence{X: record, Y: key}, Y: discard(fb, &ir.UndefinedConst{})}
+		}
 		value := l.newLocal("value", mt.Value)
 		ref := &ir.LocalRef{Local: value}
 		var found ir.Expr = &ir.MapCall{Op: ir.MapGetInto, Args: []ir.Expr{record, key, ref}, Map: mt}
@@ -268,10 +276,6 @@ func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallb
 			found = &ir.Logical{Op: ir.And, X: found, Y: truthOf(ref)}
 		case nullish && isDynamic(t):
 			found = &ir.Logical{Op: ir.And, X: found, Y: &ir.Unary{Op: ir.Not, X: &ir.IsNullish{X: ref}}}
-		}
-		fb := l.expression(fallback)
-		if fb == nil {
-			return nil
 		}
 		return &ir.Bind{Local: value, Value: &ir.LeftOut{T: mt.Value}, In: &ir.Conditional{Cond: found, Then: &ir.UndefinedConst{}, Else: discard(fb, &ir.UndefinedConst{})}}
 	}

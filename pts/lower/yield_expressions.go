@@ -194,7 +194,7 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 		return nil, false
 	}
 	at := l.pos(node)
-	if isDiscarded(node) {
+	if l.isDiscarded(node) {
 		then, thenOK := l.hoistedDiscardedBranch(expr.WhenTrue)
 		otherwise, otherwiseOK := l.hoistedDiscardedBranch(expr.WhenFalse)
 		if !thenOK || !otherwiseOK {
@@ -218,9 +218,16 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 	if t == nil {
 		return nil, false
 	}
+	thenStmts, thenExpr, thenOK := l.hoistedBranchValue(expr.WhenTrue)
+	elseStmts, elseExpr, otherwiseOK := l.hoistedBranchValue(expr.WhenFalse)
+	if !thenOK || !otherwiseOK {
+		return nil, false
+	}
+	t = l.shortCircuitAndResult(node, thenExpr.Type(), t)
+	t = l.shortCircuitAndResult(node, elseExpr.Type(), t)
 	chosen := l.newLocal("chosen", t)
-	then, thenOK := l.hoistedBranch(expr.WhenTrue, chosen)
-	otherwise, otherwiseOK := l.hoistedBranch(expr.WhenFalse, chosen)
+	then, thenOK := l.assignHoistedBranch(thenStmts, thenExpr, expr.WhenTrue, chosen)
+	otherwise, otherwiseOK := l.assignHoistedBranch(elseStmts, elseExpr, expr.WhenFalse, chosen)
 	if !thenOK || !otherwiseOK {
 		return nil, false
 	}
@@ -257,7 +264,7 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	}
 	at := l.pos(node)
 	alwaysRight := isNullish(left.Type()) && op != ast.KindAmpersandAmpersandToken || op == ast.KindAmpersandAmpersandToken && neverFalsy(left.Type())
-	if isDiscarded(node) {
+	if l.isDiscarded(node) {
 		then, ok := l.hoistedDiscardedBranch(expr.Right)
 		if !ok {
 			return nil, false
@@ -324,16 +331,21 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	if alwaysRight {
 		return l.hoistRightOnly(node, stmts, keptLeft, t)
 	}
-	if op == ast.KindAmpersandAmpersandToken {
-		t = l.shortCircuitAndResult(node, left.Type(), t)
-	}
 	test := l.shortCircuitTest(op, expr.Left, left, unset)
-	chosen := l.newLocal("chosen", t)
-	then, ok := l.hoistedBranch(expr.Right, chosen)
+	thenStmts, thenExpr, ok := l.hoistedBranchValue(expr.Right)
 	if test == nil || !ok {
 		return nil, false
 	}
-	result := l.keepShortCircuitValue(left, t, op == ast.KindAmpersandAmpersandToken, expr.Left)
+	if op == ast.KindAmpersandAmpersandToken {
+		t = l.shortCircuitAndResult(node, left.Type(), t)
+	}
+	t = l.shortCircuitAndResult(node, thenExpr.Type(), t)
+	chosen := l.newLocal("chosen", t)
+	then, ok := l.assignHoistedBranch(thenStmts, thenExpr, expr.Right, chosen)
+	if !ok {
+		return nil, false
+	}
+	result := l.keepShortCircuitValue(left, t, op == ast.KindAmpersandAmpersandToken, node, expr.Left)
 	if result == nil {
 		return nil, false
 	}
@@ -394,6 +406,10 @@ func (l *lowerer) shortCircuitTest(op ast.Kind, leftNode *ast.Node, left ir.Expr
 // yield. unset reports that the kept value is an object field read as unset (Raw), so
 // `??` takes the right while it is NULL.
 func (l *lowerer) keepShortCircuitLeft(expr *ast.BinaryExpression) (stmts []ir.Stmt, unset bool, ok bool) {
+	if expr.OperatorToken.Kind != ast.KindQuestionQuestionToken && (l.isTruthTested(expr.AsNode()) || l.isDiscarded(expr.AsNode())) {
+		stmts, ok = l.keepEvaluated(expr.Left, func() ir.Expr { return l.condition(expr.Left) })
+		return stmts, false, ok
+	}
 	if l.softNullishLeft(expr) {
 		stmts, ok = l.keepEvaluated(expr.Left, func() ir.Expr { return l.valueExpression(expr.Left) })
 		return stmts, false, ok
@@ -478,8 +494,14 @@ func (l *lowerer) keepEvaluated(node *ast.Node, read func() ir.Expr) ([]ir.Stmt,
 // the right side: `a ?? b` or `a || b` whose a is null or undefined, or `a && b` whose a
 // is never falsy. b is the value; a is only evaluated.
 func (l *lowerer) hoistRightOnly(node *ast.Node, stmts []ir.Stmt, keptLeft []ir.Stmt, t ir.Type) ([]ir.Stmt, bool) {
+	right := node.AsBinaryExpression().Right
+	branchStmts, branchExpr, ok := l.hoistedBranchValue(right)
+	if !ok {
+		return nil, false
+	}
+	t = l.shortCircuitAndResult(node, branchExpr.Type(), t)
 	chosen := l.newLocal("chosen", t)
-	branch, ok := l.hoistedBranch(node.AsBinaryExpression().Right, chosen)
+	branch, ok := l.assignHoistedBranch(branchStmts, branchExpr, right, chosen)
 	if !ok {
 		return nil, false
 	}
@@ -539,7 +561,7 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 	if stored == nil {
 		return nil, false
 	}
-	if isDiscarded(node) {
+	if l.isDiscarded(node) {
 		l.hoisted(node)
 		l.kept[node] = &ir.UndefinedConst{}
 		then = append(then, &ir.ExprStmt{At: at, X: stored})
@@ -569,7 +591,7 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 		}
 		return &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: x}}
 	}(stored)
-	keptVal := l.keepShortCircuitValue(value, t, expr.OperatorToken.Kind == ast.KindAmpersandAmpersandEqualsToken, node)
+	keptVal := l.keepShortCircuitValue(value, t, expr.OperatorToken.Kind == ast.KindAmpersandAmpersandEqualsToken, node, expr.Left)
 	var assignKept ir.Stmt
 	if keptVal != nil {
 		assignKept = &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: keptVal}}
@@ -622,16 +644,22 @@ func storesNullish(x ir.Expr) ir.Expr {
 	return &ir.BoolConst{Value: false}
 }
 
-// hoistedBranch is a block that evaluates node, its yields included, into the local chosen.
-func (l *lowerer) hoistedBranch(node *ast.Node, chosen *ir.Local) (*ir.Block, bool) {
+// hoistedBranchValue evaluates node, its yields included, returning the hoisted
+// statements and the expression before conversion to the chosen local's type.
+func (l *lowerer) hoistedBranchValue(node *ast.Node) ([]ir.Stmt, ir.Expr, bool) {
 	stmts, ok := l.hoistYields(node)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	x := l.expression(node)
 	if x == nil {
-		return nil, false
+		return nil, nil, false
 	}
+	return stmts, x, true
+}
+
+// assignHoistedBranch converts x to chosen.Type and appends the assignment to stmts.
+func (l *lowerer) assignHoistedBranch(stmts []ir.Stmt, x ir.Expr, node *ast.Node, chosen *ir.Local) (*ir.Block, bool) {
 	if x = l.convert(x, chosen.Type, node); x == nil {
 		return nil, false
 	}
