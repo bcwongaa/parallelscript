@@ -135,14 +135,26 @@ func (l *lowerer) hoistYields(node *ast.Node) (stmts []ir.Stmt, ok bool) {
 			return nil, false
 		}
 		stmts = append(stmts, inner...)
-		if i < last && node.Kind == ast.KindTemplateExpression && !l.isPrimitive(operand) {
+		if i < last && node.Kind == ast.KindTemplateExpression && (!l.isPrimitive(operand) || !l.isSettled(operand)) {
 			kept, ok := l.keepString(operand)
 			if !ok {
 				return nil, false
 			}
 			stmts = append(stmts, kept)
+		} else if i < last && node.Kind == ast.KindObjectLiteralExpression && operand.Parent.Kind == ast.KindComputedPropertyName && !l.isPrimitive(operand) {
+			kept, ok := l.keepPropertyKey(operand)
+			if !ok {
+				return nil, false
+			}
+			stmts = append(stmts, kept...)
 		} else if i < last && !l.isSettled(operand) {
-			kept, ok := l.keep(operand)
+			var kept []ir.Stmt
+			var ok bool
+			if l.keepsValueOperand(node, operand) {
+				kept, ok = l.keepEvaluated(operand, func() ir.Expr { return l.valueExpression(operand) })
+			} else {
+				kept, ok = l.keep(operand)
+			}
 			if !ok {
 				return nil, false
 			}
@@ -196,10 +208,11 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 // hoistShortCircuit lowers `a && b`, `a || b` or `a ?? b` whose right operand holds
 // yields to a, kept in a local, and an if statement whose branches give the expression's
 // value: b, evaluated where JS does, or a. A left that is null or undefined makes
-// `??` and `||` take b (hoistNullishRight), as they do without a yield. A missing array,
-// string, typed-array or record element, and a class field the constructor hasn't set,
-// are read the way the same operator is without a yield (nullishCoalescing,
-// recordElementFallback, unsetFieldFallback): undefined, so b runs.
+// `??` and `||` take b (hoistRightOnly), as does a never-falsy left of `&&`, and a
+// non-nullish left of `??` keeps a without lowering b, matching lowering without a yield.
+// A missing array, string, typed-array or record element, and a class field the
+// constructor hasn't set, are read the way the same operator is without a yield
+// (nullishCoalescing, recordElementFallback, unsetFieldFallback): undefined, so b runs.
 func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	expr := node.AsBinaryExpression()
 	stmts, ok := l.hoistYields(expr.Left)
@@ -210,25 +223,41 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	if !ok {
 		return nil, false
 	}
+	left := l.kept[expr.Left]
+	op := expr.OperatorToken.Kind
+	// A non-nullish left of `??` (other than an unset object field) never evaluates the
+	// right side, matching nullishCoalescing without a yield.
+	if op == ast.KindQuestionQuestionToken && !unset && !isNullish(left.Type()) && !isDynamic(left.Type()) {
+		l.hoisted(node)
+		l.kept[node] = left
+		return append(stmts, keptLeft...), true
+	}
 	required := l.typeAt(node)
 	wide := required
-	// tsc types `digits[i] ?? "none"` as the element's type when it isn't optional. The
-	// element may still be missing, so the right's type is part of the value, as
-	// nullishCoalescing widens it, and a context that wants the narrower type checks.
-	if l.softNullishLeft(expr) && expr.OperatorToken.Kind == ast.KindQuestionQuestionToken && !mayHoldUndefined(l.typeAt(ast.SkipParentheses(expr.Left))) {
+	// tsc types `digits[i] ?? "none"` or a loose local's `a ?? "none"` as the left's type
+	// when it isn't optional. The value may still be missing, so the right's type is part
+	// of the value, as nullishCoalescing widens it, and a context that wants the narrower
+	// type checks.
+	if op == ast.KindQuestionQuestionToken && isDynamic(left.Type()) && !mayHoldUndefined(l.typeAt(expr.Left)) {
 		wide = l.checker.GetUnionType([]*checker.Type{wide, l.typeAt(expr.Right)})
 	}
 	t := l.irType(wide, node)
 	if t == nil {
 		return nil, false
 	}
-	left := l.kept[expr.Left]
-	// Null and undefined are falsy, so `||` takes the right side too. `&&` keeps the left.
-	if isNullish(left.Type()) && expr.OperatorToken.Kind != ast.KindAmpersandAmpersandToken {
-		return l.hoistNullishRight(node, stmts, keptLeft, t)
+	// Null and undefined are falsy, so `??` and `||` take the right side. A never-falsy
+	// left of `&&` (an object, array, function or map) takes the right side too.
+	if isNullish(left.Type()) && op != ast.KindAmpersandAmpersandToken || op == ast.KindAmpersandAmpersandToken && neverFalsy(left.Type()) {
+		return l.hoistRightOnly(node, stmts, keptLeft, t)
+	}
+	// A dynamic ir.Value left of `&&` (such as a stale-narrowed variable boxed by
+	// testsAnyValue) may hold a falsy value outside tsc's narrowed type: keep the result as
+	// ir.Value, matching logical's sameType without a yield.
+	if op == ast.KindAmpersandAmpersandToken && left.Type() == ir.Value && !isDynamic(t) {
+		t = ir.Value
 	}
 	var test ir.Expr
-	switch expr.OperatorToken.Kind {
+	switch op {
 	case ast.KindAmpersandAmpersandToken:
 		test = l.condition(expr.Left)
 	case ast.KindBarBarToken:
@@ -251,7 +280,9 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 		return nil, false
 	}
 	var result ir.Expr
-	if isDynamic(left.Type()) {
+	if op == ast.KindAmpersandAmpersandToken && isDynamic(left.Type()) && !isDynamic(t) {
+		result = l.checkedConversion(left, t, expr.Left) // a falsy loose local's undefined isn't of t
+	} else if isDynamic(left.Type()) {
 		result = fromUnion(left, t) // a union too (`string | null ?? yield` is `string | number`): the same pts_value
 	} else if result = l.convert(left, t, expr.Left); result == nil {
 		return nil, false
@@ -362,12 +393,10 @@ func (l *lowerer) keepEvaluated(node *ast.Node, read func() ir.Expr) ([]ir.Stmt,
 	return append(stmts, &ir.LocalDecl{At: at, Local: local, Init: x}), true
 }
 
-// hoistNullishRight lowers `a ?? b` or `a || b` whose a is null or undefined, as tsc
-// narrowed it (`const missing: string | null = null`). b is the value; a is only
-// evaluated. Converting a to the result type is the PTS1001 the other arm reported
-// (`converting null to string`), and that arm treated a as never nullish, so b would
-// not have run.
-func (l *lowerer) hoistNullishRight(node *ast.Node, stmts []ir.Stmt, keptLeft []ir.Stmt, t ir.Type) ([]ir.Stmt, bool) {
+// hoistRightOnly lowers a hoisted short-circuit expression whose left always yields to
+// the right side: `a ?? b` or `a || b` whose a is null or undefined, or `a && b` whose a
+// is never falsy. b is the value; a is only evaluated.
+func (l *lowerer) hoistRightOnly(node *ast.Node, stmts []ir.Stmt, keptLeft []ir.Stmt, t ir.Type) ([]ir.Stmt, bool) {
 	chosen := l.newLocal("chosen", t)
 	branch, ok := l.hoistedBranch(node.AsBinaryExpression().Right, chosen)
 	if !ok {
@@ -440,10 +469,12 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 		return nil, false
 	}
 	chosen := l.newLocal("chosen", t)
-	assign := func(x ir.Expr) ir.Stmt {
+	assign := func(x ir.Expr, checkFalsy bool) ir.Stmt {
 		switch {
 		case x.Type() == ir.Value && !isDynamic(t):
 			x = l.checkedConversion(x, t, node) // a keyed element's property, read unconverted for the test
+		case checkFalsy && isDynamic(x.Type()) && !isDynamic(t):
+			x = l.checkedConversion(x, t, node) // `&&=` kept a falsy value (a loose local's undefined or a stale null)
 		case isDynamic(x.Type()) && !isDynamic(t):
 			x = fromUnion(x, t) // the test found the value kept to be of the result's type
 		default:
@@ -454,7 +485,8 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 		}
 		return &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: x}}
 	}
-	assignStored, assignKept := assign(stored), assign(value)
+	assignStored := assign(stored, false)
+	assignKept := assign(value, expr.OperatorToken.Kind == ast.KindAmpersandAmpersandEqualsToken)
 	if assignStored == nil || assignKept == nil {
 		return nil, false
 	}
@@ -816,6 +848,15 @@ func (l *lowerer) isSettled(node *ast.Node) bool {
 		}
 		return true
 	}
+	if node.Kind == ast.KindObjectLiteralExpression {
+		for _, property := range node.AsObjectLiteralExpression().Properties.Nodes {
+			if property.Kind == ast.KindPropertyAssignment {
+				if name := property.Name(); name.Kind == ast.KindComputedPropertyName && !isIteratorName(name) && !l.isPrimitive(name.Expression()) {
+					return false // ToPropertyKey runs toString on the key now
+				}
+			}
+		}
+	}
 	operands := evaluationOrder(node)
 	if operands == nil || node.Kind == ast.KindCallExpression || node.Kind == ast.KindNewExpression {
 		return false
@@ -959,13 +1000,21 @@ func (l *lowerer) readsTargetFirst(node *ast.Node) bool {
 // value. isUnchangedWhileSuspended only says that no other function assigns it while this
 // one is suspended.
 func (l *lowerer) keepCurrent(node *ast.Node) ([]ir.Stmt, bool) {
-	target := ast.SkipParentheses(node.AsBinaryExpression().Left)
+	expr := node.AsBinaryExpression()
+	target := ast.SkipParentheses(expr.Left)
 	switch target.Kind {
 	case ast.KindIdentifier, ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 	default:
 		return nil, true
 	}
-	x := l.expression(target)
+	var x ir.Expr
+	if expr.OperatorToken.Kind == ast.KindPlusEqualsToken && l.isLooseIdentifier(target) && l.isStringLike(target) && (l.mayBeMissing(expr.Right) || l.concatenatesWithUndefined(expr.Right)) {
+		// Loose local string `+=` concatenates undefined as "undefined" (compoundAssignment);
+		// keep the unnarrowed union instead of throwing on a checked read before the yield.
+		x = l.valueExpression(target)
+	} else {
+		x = l.expression(target)
+	}
 	if x == nil {
 		return nil, false
 	}
@@ -973,6 +1022,37 @@ func (l *lowerer) keepCurrent(node *ast.Node) ([]ir.Stmt, bool) {
 	l.hoisted(node)
 	l.keptCurrent[node] = &ir.LocalRef{Local: local}
 	return []ir.Stmt{&ir.LocalDecl{At: l.pos(target), Local: local, Init: x}}, true
+}
+
+// keepPropertyKey keeps a computed property name's key as a string before a later yield:
+// JS runs ToPropertyKey when evaluating the property name, before its value runs (H19c).
+func (l *lowerer) keepPropertyKey(node *ast.Node) ([]ir.Stmt, bool) {
+	return l.keepEvaluated(node, func() ir.Expr { return l.recordKey(node) })
+}
+
+// keepsValueOperand reports whether node lowers operand with valueExpression rather than
+// expression, so a missing element stays undefined instead of throwing RangeError when
+// kept before a later yield (H19c).
+func (l *lowerer) keepsValueOperand(node *ast.Node, operand *ast.Node) bool {
+	if node.Kind != ast.KindBinaryExpression {
+		return false
+	}
+	expr := node.AsBinaryExpression()
+	if operand != expr.Left {
+		return false
+	}
+	switch op := expr.OperatorToken.Kind; {
+	case op == ast.KindPlusToken && l.hasTypeFlags(node, checker.TypeFlagsStringLike):
+		return l.mayBeMissing(expr.Left) && l.mayBeMissing(expr.Right) || l.concatenatesWithUndefined(expr.Right)
+	case op == ast.KindEqualsEqualsEqualsToken || op == ast.KindExclamationEqualsEqualsToken:
+		left := ast.SkipParentheses(expr.Left)
+		return (l.isStringElement(left) || l.isArrayElement(left)) && l.isStringTyped(expr.Right)
+	case op == ast.KindEqualsEqualsToken || op == ast.KindExclamationEqualsToken:
+		return l.isStringElement(ast.SkipParentheses(expr.Left)) && l.isStringTyped(expr.Right)
+	case op == ast.KindLessThanToken || op == ast.KindLessThanEqualsToken || op == ast.KindGreaterThanToken || op == ast.KindGreaterThanEqualsToken:
+		return l.isStringElement(ast.SkipParentheses(expr.Left)) || l.isStringElement(ast.SkipParentheses(expr.Right))
+	}
+	return false
 }
 
 // keepString keeps a template's substitution as its string before a later yield: JS

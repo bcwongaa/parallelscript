@@ -24,13 +24,13 @@ var suspensionFuzzParts = []struct {
 // TestGeneratedSuspensionsMatchNode compares seeded yield and await operands with
 // Node (H19c). Each line suspends once or twice. While it is suspended the driver
 // changes the values a late read would see: cell, state, rec.b, base.a, src, f,
-// bag.m and place. A read that runs too early or too late disagrees with Node.
-// A difference is shrunk to the smallest of those lines that still differs. A
+// bag.m, place and staleNull. A read that runs too early or too late disagrees with
+// Node. A difference is shrunk to the smallest of those lines that still differs. A
 // crash, a hang or a compiler error fails; it is not a match.
 func TestGeneratedSuspensionsMatchNode(t *testing.T) {
 	t.Parallel()
 	node := findNode(t)
-	count := exprFuzzCount()
+	count := suspensionFuzzCount()
 	for _, part := range suspensionFuzzParts {
 		t.Run(part.name, func(t *testing.T) {
 			t.Parallel()
@@ -87,6 +87,13 @@ func shrinkSuspension(t *testing.T, node string, lines []exprLine, got, want run
 		}
 	}
 	return suspensionProgram(lines), got, want
+}
+
+// suspensionFuzzCount runs every fixed shape plus at least 16 seeded random lines at
+// the default budget so no fixed shape is silently truncated and every default seed
+// exercises randomSuspensionBody. PTS_FUZZ_CASES may still raise it up to exprFuzzCasesMax.
+func suspensionFuzzCount() int {
+	return max(exprFuzzCount(), len(suspensionFixedBodies)+16)
 }
 
 // suspensionLines emits count blocks. The first are every supported operand shape;
@@ -160,16 +167,28 @@ var suspensionFixedBodies = []string{
 	`const pick: string | null = cell === 1 ? null : "kept"; const r = pick ?? ("p" + (SUS 4)); log.push("r:" + r);`,
 	`const missing: string | null = null; const r = missing || ("p" + (SUS 4)); log.push("r:" + r);`,
 	`const present: string | null = "kept"; const r = present || ("p" + (SUS 4)); log.push("r:" + r);`,
+	`const ko: any = { toString(): string { log.push("k:" + state); return "k" + state; } }; const o: Record<string, number> = { [ko]: SUS 4 }; log.push("r:" + JSON.stringify(o));`,
+	`const ko: any = { toString(): string { log.push("k:" + state); return "k" + state; } }; const pair = [{ [ko]: 1 } as Record<string, number>, SUS 4]; log.push("r:" + JSON.stringify(pair));`,
+	`const xs: string[] = ["a"]; const r = xs[5] === ("p" + (SUS 4)); log.push("r:" + show(r));`,
+	`const s = "a"; const r = s[5] >= ("0" + (SUS 4)); log.push("r:" + show(r));`,
+	`const xs: string[] = ["a"]; const r = xs[5] + ("p" + (SUS 4)); log.push("r:" + r);`,
+	"const xs: string[] = [\"a\"]; const r = `${xs[5]}-${SUS 4}`; log.push(\"r:\" + r);",
+	`const o = { a: 1 }; const r = o && (SUS 4); log.push("r:" + show(r));`,
+	`const n: number = 1; const r = n ?? ("p" + (SUS 4)); log.push("r:" + show(r));`,
+	`const xs: number[] = []; const [a] = xs; const r = String(a ?? ("p" + (SUS 4))); log.push("r:" + r);`,
+	`const xs: string[] = []; let [s] = xs; s += (s = "late", "x" + (SUS 4)); log.push("r:" + s);`,
+	`const a = SUS 1; const b = staleNull ?? (SUS 4); log.push("r:" + a + "," + b);`,
 }
 
 var suspensionOps = []string{"+", "-", "*"}
 var suspensionCmps = []string{"<", "<=", ">", ">=", "===", "!=="}
 
-// randomSuspensionBody is one of the arithmetic, call, array or comma shapes with
-// a fresh operator and literal. It stays inside the fixed shapes' syntax.
+// randomSuspensionBody is one of the arithmetic, call, array, short-circuit, compound,
+// template, object, conditional or comma shapes with a fresh operator and literal.
+// It stays inside the fixed shapes' syntax.
 func randomSuspensionBody(rng *rand.Rand) string {
 	n := 1 + rng.IntN(8)
-	switch rng.IntN(5) {
+	switch rng.IntN(10) {
 	case 0:
 		op := suspensionOps[rng.IntN(len(suspensionOps))]
 		return fmt.Sprintf("const r = tick(\"L\") %s (SUS %d) %s tick(\"R\"); log.push(\"r:\" + show(r));", op, n, op)
@@ -180,8 +199,18 @@ func randomSuspensionBody(rng *rand.Rand) string {
 		return fmt.Sprintf("const called = (a: number, b: number, c: number): number => a + b + c; const r = called(tick(\"A\"), SUS %d, tick(\"C\")); log.push(\"r:\" + show(r));", n)
 	case 3:
 		return fmt.Sprintf("const xs = [tick(\"A\"), SUS %d, tick(\"C\")]; log.push(\"r:\" + xs.join(\",\"));", n)
-	default:
+	case 4:
 		return fmt.Sprintf("const r = (tick(\"A\"), SUS %d, tick(\"C\")); log.push(\"r:\" + show(r));", n)
+	case 5:
+		return fmt.Sprintf("let x = %d; x += (x = %d, SUS %d); log.push(\"r:\" + show(x));", n, n+4, n)
+	case 6:
+		return fmt.Sprintf("const r = `${tick(\"A\")}-${SUS %d}-${cell}`; log.push(\"r:\" + r);", n)
+	case 7:
+		return fmt.Sprintf("const o = { a: tick(\"A\"), b: SUS %d, c: cell }; log.push(\"r:\" + o.a + \",\" + o.b + \",\" + o.c);", n)
+	case 8:
+		return fmt.Sprintf("const pick: number | null = cell === %d ? null : %d; const r = pick ?? (SUS %d); log.push(\"r:\" + show(r));", 1+rng.IntN(2), n+10, n)
+	default:
+		return fmt.Sprintf("const made = new Box(tick(\"A\"), SUS %d); log.push(\"r:\" + made.a + \",\" + made.b);", n)
 	}
 }
 
@@ -207,6 +236,7 @@ const suspensionHead = `{
   let cell = 1;
   let state = 1;
   let place = 3;
+  let staleNull: number | null = null;
   let i = 5;
   const holder = { n: 5 };
   const rec: Record<string, number> = {};
@@ -234,6 +264,7 @@ const yieldDriver = `  const it = g();
     f = (a: number, b: number): number => a + b;
     bag.m = (a: number, b: number): number => a + b;
     place = 5;
+    staleNull = 3;
     step = it.next(7);
     guard++;
   }
@@ -252,6 +283,7 @@ const awaitDriver = `  log.push("sus:i" + i + ":n" + holder.n);
   f = (a: number, b: number): number => a + b;
   bag.m = (a: number, b: number): number => a + b;
   place = 5;
+  staleNull = 3;
   await p;
   console.log(log.join(" "));
 }

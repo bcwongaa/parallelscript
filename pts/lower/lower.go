@@ -2978,13 +2978,13 @@ func (l *lowerer) stringElementOperands(node *ast.Node) (ir.Expr, ir.Expr) {
 }
 
 // elementComparedWithString recognises s[i] compared with a string (either way round)
-// and returns the two sides.
+// and returns the two sides, keeping any parentheses on element so l.kept finds it.
 func (l *lowerer) elementComparedWithString(expr *ast.BinaryExpression) (element *ast.Node, other *ast.Node, ok bool) {
-	element, other = ast.SkipParentheses(expr.Left), expr.Right
-	if !l.isStringElement(element) {
-		element, other = ast.SkipParentheses(expr.Right), expr.Left
+	element, other = expr.Left, expr.Right
+	if !l.isStringElement(ast.SkipParentheses(element)) {
+		element, other = expr.Right, expr.Left
 	}
-	ok = l.isStringElement(element) && l.isStringTyped(other)
+	ok = l.isStringElement(ast.SkipParentheses(element)) && l.isStringTyped(other)
 	return element, other, ok
 }
 
@@ -2996,19 +2996,26 @@ func (l *lowerer) isStringTyped(node *ast.Node) bool {
 }
 
 // arrayElementComparedWithString recognises a[i] compared with a string (either way
-// round) and returns the two sides.
+// round) and returns the two sides, keeping any parentheses on element so l.kept finds it.
 func (l *lowerer) arrayElementComparedWithString(expr *ast.BinaryExpression) (element *ast.Node, other *ast.Node, ok bool) {
-	element, other = ast.SkipParentheses(expr.Left), expr.Right
-	if !l.isArrayElement(element) {
-		element, other = ast.SkipParentheses(expr.Right), expr.Left
+	element, other = expr.Left, expr.Right
+	if !l.isArrayElement(ast.SkipParentheses(element)) {
+		element, other = expr.Right, expr.Left
 	}
-	ok = l.isArrayElement(element) && l.isStringTyped(other)
+	ok = l.isArrayElement(ast.SkipParentheses(element)) && l.isStringTyped(other)
 	return element, other, ok
 }
 
 // elementEquality lowers s[i] === t (or !==) so that an index out of range makes it
 // false (true for !==), as undefined does in JS (D-015).
 func (l *lowerer) elementEquality(op ir.BinaryOp, element *ast.Node, other *ast.Node) ir.Expr {
+	if x, ok := l.kept[element]; ok { // evaluated before a yield in other (H19c)
+		t := l.expression(other)
+		if t == nil {
+			return nil
+		}
+		return unionEquality(op, box(x), box(t))
+	}
 	t := l.expression(other)
 	if t != nil && t.Type() != ir.String { // a loose local, which may be undefined (D-090)
 		x := l.valueExpression(element)
@@ -3017,7 +3024,7 @@ func (l *lowerer) elementEquality(op ir.BinaryOp, element *ast.Node, other *ast.
 		}
 		return unionEquality(op, box(x), box(t))
 	}
-	s, i := l.stringElementOperands(element)
+	s, i := l.stringElementOperands(ast.SkipParentheses(element))
 	if s == nil || t == nil {
 		return nil
 	}
@@ -3247,6 +3254,7 @@ func (l *lowerer) compoundAssignment(node *ast.Node) ir.Expr {
 	}
 	return l.readKeptAndStore(target, l.keptCurrent[node], func(target place) ir.Expr {
 		current, t := l.narrowed(expr.Left, target.read()), target.valueType()
+		isString := t == ir.String || current.Type() == ir.String // before keptCurrent replaces a loose local's narrowed read with its union
 		if kept, ok := l.keptCurrent[node]; ok {
 			current = kept // read before a yield in the right side (D-145)
 		}
@@ -3270,11 +3278,11 @@ func (l *lowerer) compoundAssignment(node *ast.Node) ir.Expr {
 		}
 		var value ir.Expr
 		switch op, ok := binaryOps[operator]; {
-		case operator == ast.KindPlusToken && (t == ir.String || current.Type() == ir.String) && l.isLooseIdentifier(expr.Left) && l.mayBeMissing(expr.Right):
+		case operator == ast.KindPlusToken && isString && l.isLooseIdentifier(expr.Left) && l.mayBeMissing(expr.Right):
 			if y := l.valueExpression(expr.Right); y != nil { // `s += w[0]` for an undefined s is "undefineda", as `+` makes it
 				value = l.missingConcatenation(unnarrowed(current), y, l.isStringLike(expr.Right), node)
 			}
-		case operator == ast.KindPlusToken && (t == ir.String || current.Type() == ir.String): // a loose local's narrowed read too
+		case operator == ast.KindPlusToken && isString: // a loose local's narrowed read too
 			if l.isLooseIdentifier(expr.Left) && l.concatenatesWithUndefined(expr.Right) {
 				// `s += "x"` for a loose local's undefined is "undefinedx", as `+` makes it (concatenationOperand)
 				if current = l.toString(unnarrowed(current), expr.Left); current == nil {
@@ -3693,7 +3701,17 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 		if x == nil || y == nil {
 			return nil
 		}
-		return &ir.Sequence{X: x, Y: y}
+		if neverFalsy(x.Type()) {
+			return &ir.Sequence{X: x, Y: y}
+		}
+		// A stale-narrowed reference boxed to ir.Value by testsAnyValue may now be null or
+		// undefined, so test it at run time instead of skipping the check.
+		if y.Type() == ir.Void {
+			y = &ir.Sequence{X: y, Y: box(&ir.UndefinedConst{})}
+		} else {
+			y = box(y)
+		}
+		return &ir.Logical{Op: op, X: box(x), Y: y}
 	}
 	if loose || l.involvesUnion(node, left, right) {
 		x, y := l.expression(left), l.expression(right)
@@ -3847,7 +3865,7 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 		}
 	}
 	if t := l.numericType(node); t != nil && !isNullish(x.Type()) && !isNullish(y.Type()) { // `c ? undefined : n` is a number | undefined
-		if !deadX && !isNonNumeric(x.Type()) { // `c ? n : s` for a number | string keeps s a string
+		if !deadX && !isNonNumeric(x.Type()) && !(node.Kind == ast.KindBinaryExpression && x.Type() == ir.Value) { // `c ? n : s` keeps s a string; a dynamic left of &&/|| keeps its value
 			x = l.convert(x, t, a)
 		}
 		if x != nil && !deadY && !isNonNumeric(y.Type()) {

@@ -1,0 +1,219 @@
+// no-diff: PTS throws checked TypeError (D-140 / D-090) instead of JS's undefined
+// Stale narrowings of outer-declared variables across yield/await (R2) and falsy
+// loose locals in && / &&= (H2) must throw checked TypeError rather than SIGSEGV
+// or producing silent NaN.
+const out: string[] = [];
+
+// 1. Module-scope let mutated while an async function is suspended (was SIGSEGV).
+let modStr: string | number = "hello";
+async function readModStrAsync(): Promise<number> {
+  if (typeof modStr === "string") {
+    await Promise.resolve();
+    return modStr.length;
+  }
+  return -1;
+}
+const p1 = readModStrAsync();
+modStr = 42;
+try {
+  out.push("async:" + (await p1));
+} catch (e) {
+  out.push("async:" + (e as Error).name);
+}
+
+// 2. Module-scope let mutated while a generator is suspended (was SIGSEGV).
+let modGenStr: string | number = "hello";
+function* readModStrGen(): Generator<number, number, number> {
+  if (typeof modGenStr === "string") {
+    yield 1;
+    return modGenStr.length;
+  }
+  return -1;
+}
+const g2 = readModStrGen();
+g2.next();
+modGenStr = 42;
+try {
+  out.push("gen-mod:" + g2.next(0).value);
+} catch (e) {
+  out.push("gen-mod:" + (e as Error).name);
+}
+
+// 3. Outer-function let mutated while a nested generator is suspended (was SIGSEGV).
+function outerWithGen(): string {
+  let localStr: string | number = "hello";
+  function* inner(): Generator<number, number, number> {
+    if (typeof localStr === "string") {
+      yield 1;
+      return localStr.length;
+    }
+    return -1;
+  }
+  const it = inner();
+  it.next();
+  localStr = 42;
+  try {
+    return "gen-outer:" + it.next(0).value;
+  } catch (e) {
+    return "gen-outer:" + (e as Error).name;
+  }
+}
+out.push(outerWithGen());
+
+// 4. Stale narrowed number | null in typed && (was silent NaN).
+let staleNum: number | null = 1;
+function* staleNumAnd(): Generator<number, string, number> {
+  if (staleNum !== null) {
+    yield 1;
+    const b = staleNum && 100;
+    return String(b);
+  }
+  return "nope";
+}
+const g4 = staleNumAnd();
+g4.next();
+staleNum = null;
+try {
+  out.push("stale-and-nosus:" + g4.next(0).value);
+} catch (e) {
+  out.push("stale-and-nosus:" + (e as Error).name);
+}
+
+let staleNum2: number | null = 1;
+function* staleNumAndSus(): Generator<number, string, number> {
+  if (staleNum2 !== null) {
+    yield 1;
+    const c: number = staleNum2 && (yield 2);
+    return String(c);
+  }
+  return "nope";
+}
+const g4b = staleNumAndSus();
+g4b.next();
+staleNum2 = null;
+try {
+  out.push("stale-and-sus:" + g4b.next(0).value);
+} catch (e) {
+  out.push("stale-and-sus:" + (e as Error).name);
+}
+
+// 5. Loose local string / object / number in &&= with suspension (was SIGSEGV / NaN).
+function* looseStrAndAssignYield(): Generator<number, string, number> {
+  const xs: string[] = [];
+  let [a] = xs;
+  const r = (a &&= "p" + (yield 4));
+  return r;
+}
+try {
+  out.push("loose-str-aa-y:" + looseStrAndAssignYield().next().value);
+} catch (e) {
+  out.push("loose-str-aa-y:" + (e as Error).name);
+}
+
+async function looseStrAndAssignAwait(): Promise<string> {
+  const xs: string[] = [];
+  let [a] = xs;
+  const r = (a &&= "p" + (await Promise.resolve(4)));
+  return r;
+}
+try {
+  out.push("loose-str-aa-a:" + (await looseStrAndAssignAwait()));
+} catch (e) {
+  out.push("loose-str-aa-a:" + (e as Error).name);
+}
+
+function* looseObjAndAssignYield(): Generator<number, number, number> {
+  const xs: { n: number }[] = [];
+  let [a] = xs;
+  const r = (a &&= { n: yield 4 });
+  return r.n;
+}
+try {
+  out.push("loose-obj-aa-y:" + looseObjAndAssignYield().next().value);
+} catch (e) {
+  out.push("loose-obj-aa-y:" + (e as Error).name);
+}
+
+function* looseNumAndAssignYield(): Generator<number, number, number> {
+  const xs: number[] = [];
+  let [a] = xs;
+  const r = (a &&= yield 4);
+  return r;
+}
+try {
+  out.push("loose-num-aa-y:" + looseNumAndAssignYield().next().value);
+} catch (e) {
+  out.push("loose-num-aa-y:" + (e as Error).name);
+}
+
+// 6. Discarded loose local &&= with suspension does not throw and does not suspend.
+function* looseAndAssignDiscarded(): Generator<number, string, number> {
+  const xs: string[] = [];
+  let [a] = xs;
+  a &&= "p" + (yield 4);
+  return String(a);
+}
+const g6 = looseAndAssignDiscarded();
+const s6 = g6.next();
+out.push("loose-aa-discard:" + s6.done + ":" + s6.value);
+
+// 7. Loose local string / number in && (with and without suspension; was SIGSEGV / NaN).
+try {
+  const xs: string[] = [];
+  const [a] = xs;
+  const r = a && "p";
+  out.push("loose-str-and-nosus:" + r.length);
+} catch (e) {
+  out.push("loose-str-and-nosus:" + (e as Error).name);
+}
+
+function* looseStrAndYield(): Generator<number, number, number> {
+  const xs: string[] = [];
+  const [a] = xs;
+  const r = a && "p" + (yield 4);
+  return r.length;
+}
+try {
+  out.push("loose-str-and-y:" + looseStrAndYield().next().value);
+} catch (e) {
+  out.push("loose-str-and-y:" + (e as Error).name);
+}
+
+try {
+  const xs: number[] = [];
+  const [a] = xs;
+  const r = a && 4;
+  out.push("loose-num-and-nosus:" + r);
+} catch (e) {
+  out.push("loose-num-and-nosus:" + (e as Error).name);
+}
+
+function* looseNumAndYield(): Generator<number, number, number> {
+  const xs: number[] = [];
+  const [a] = xs;
+  const r = a && (yield 4);
+  return r;
+}
+try {
+  out.push("loose-num-and-y:" + looseNumAndYield().next().value);
+} catch (e) {
+  out.push("loose-num-and-y:" + (e as Error).name);
+}
+
+console.log(out.join("\n"));
+
+// expect:
+// async:TypeError
+// gen-mod:TypeError
+// gen-outer:TypeError
+// stale-and-nosus:TypeError
+// stale-and-sus:TypeError
+// loose-str-aa-y:TypeError
+// loose-str-aa-a:TypeError
+// loose-obj-aa-y:TypeError
+// loose-num-aa-y:TypeError
+// loose-aa-discard:true:undefined
+// loose-str-and-nosus:TypeError
+// loose-str-and-y:TypeError
+// loose-num-and-nosus:TypeError
+// loose-num-and-y:TypeError

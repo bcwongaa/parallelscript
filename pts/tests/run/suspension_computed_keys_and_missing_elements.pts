@@ -1,0 +1,248 @@
+// Suspension-order and hoisting edge cases compared against Node (H19c):
+// - Computed property keys run ToPropertyKey (toString) before a later suspension,
+//   including inside an object literal operand before a later suspension (H1).
+// - Missing array, string, typed-array and record elements kept before a suspension
+//   stay undefined in ===, !==, ==, >=, <, string +, and templates (H3).
+// - Supported short-circuit forms: never-falsy && (object, array, map, void RHS),
+//   non-nullish ?? with another right type, and loose local ?? with another right type (H4).
+// - Loose local string += keeps its unnarrowed undefined before the RHS runs, even
+//   when the RHS assigns the local before suspending (R1).
+// - Stale narrowings of outer-declared variables and object properties across yield
+//   and await test the live runtime value in ?? / || / && instead of trusting the
+//   narrowed type (R2).
+const log: string[] = [];
+let state = 1;
+
+function driveNum(label: string, steps: Generator<number, string, number>, onYield?: () => void): void {
+  const yielded: string[] = [];
+  let step = steps.next();
+  while (!step.done) {
+    yielded.push(String(step.value));
+    if (onYield) onYield();
+    step = steps.next(7);
+  }
+  log.push(label + ":" + yielded.join(",") + "=>" + step.value);
+}
+
+// --- H1: computed property keys run ToPropertyKey before a later suspension ---
+const ko: any = {
+  toString(): string {
+    log.push("ko:" + state);
+    return "k" + state;
+  },
+};
+function* computedKeyYield(): Generator<number, string, number> {
+  const o: Record<string, number> = { [ko]: yield 4 };
+  return JSON.stringify(o);
+}
+state = 1;
+driveNum("h1-y", computedKeyYield(), () => { state = 9; });
+
+function* computedKeyBeforeProp(): Generator<number, string, number> {
+  const o: Record<string, number> = { [ko]: 1, b: yield 4 };
+  return JSON.stringify(o);
+}
+state = 1;
+driveNum("h1-prop", computedKeyBeforeProp(), () => { state = 9; });
+
+function* computedKeyReassigned(): Generator<number, string, number> {
+  let k: any = ko;
+  const o: Record<string, number> = {
+    [k]: (k = { toString: () => "late" }, yield 4),
+  };
+  return JSON.stringify(o);
+}
+state = 1;
+driveNum("h1-let", computedKeyReassigned(), () => { state = 9; });
+
+function* computedKeyNestedLiteral(): Generator<number, string, number> {
+  const pair = [{ [ko]: 1 } as Record<string, number>, yield 4];
+  return JSON.stringify(pair);
+}
+state = 1;
+driveNum("h1-nest", computedKeyNestedLiteral(), () => { state = 9; });
+
+function* recordAssignKeyAfterYield(): Generator<number, string, number> {
+  const rec: Record<string, number> = {};
+  rec[ko] = yield 4;
+  return JSON.stringify(rec);
+}
+state = 1;
+driveNum("h1-recassign", recordAssignKeyAfterYield(), () => { state = 9; });
+
+async function computedKeyAwait(): Promise<void> {
+  state = 1;
+  const p = (async (): Promise<string> => {
+    const o: Record<string, number> = { [ko]: await Promise.resolve(4) };
+    return JSON.stringify(o);
+  })();
+  state = 9;
+  log.push("h1-a=>" + (await p));
+}
+await computedKeyAwait();
+
+// --- H3: missing elements kept before a suspension ---
+const arr1: string[] = ["a"];
+const str1 = "a";
+const rec1: Record<string, string> = { a: "x" };
+const ta1 = new Int32Array([10]);
+
+function* missingElementsYield(): Generator<number, string, number> {
+  const e1 = arr1[5] === ("p" + (yield 1));
+  const e2 = arr1[5] !== ("p" + (yield 2));
+  const e3 = (arr1[5]) === ("p" + (yield 3));
+  const e4 = str1[5] === ("p" + (yield 4));
+  const e5 = (str1[5]) !== ("p" + (yield 5));
+  const e6 = str1[5] == ("p" + (yield 6));
+  const e7 = str1[5] >= ("0" + (yield 7));
+  const e8 = str1[5] < ("z" + (yield 8));
+  let s = "a";
+  const e9 = s[0] === (s = "b", "a" + (yield 9));
+  const c1 = arr1[5] + ("p" + (yield 10));
+  const c2 = str1[5] + ("p" + (yield 11));
+  const c3 = rec1["m"] + ("p" + (yield 12));
+  const c4 = ta1[5] + ("p" + (yield 13));
+  const t1 = `${arr1[5]}-${yield 14}`;
+  const t2 = `${rec1["m"]}-${yield 15}`;
+  const t3 = `${str1[5]}-${yield 16}`;
+  const t4 = `${ta1[5]}-${yield 17}`;
+  return [e1, e2, e3, e4, e5, e6, e7, e8, e9, c1, c2, c3, c4, t1, t2, t3, t4].join("|");
+}
+driveNum("h3-y", missingElementsYield());
+
+async function missingElementsAwait(): Promise<void> {
+  const e1 = arr1[5] === ("p" + (await Promise.resolve(4)));
+  const e2 = str1[5] >= ("0" + (await Promise.resolve(4)));
+  const c1 = arr1[5] + ("p" + (await Promise.resolve(4)));
+  const c2 = rec1["m"] + ("p" + (await Promise.resolve(4)));
+  const t1 = `${arr1[5]}-${await Promise.resolve(4)}`;
+  const t2 = `${str1[5]}-${await Promise.resolve(4)}`;
+  log.push("h3-a=>" + [e1, e2, c1, c2, t1, t2].join("|"));
+}
+await missingElementsAwait();
+
+// --- H4: supported && and ?? short-circuit forms with suspension ---
+const voidCalls: number[] = [];
+function recordVoid(n: number): void { voidCalls.push(n); }
+
+function* shortCircuitFormsYield(): Generator<number, string, number> {
+  const obj = { a: 1 };
+  const arr = [1];
+  const mp = new Map<string, number>();
+  const r1 = obj && (yield 1);
+  const r2 = arr && (yield 2);
+  const r3 = mp && (yield 3);
+  obj && recordVoid(yield 4);
+  const n: number = 1;
+  const r4 = n ?? ("p" + (yield 5));
+  const empty: number[] = [];
+  const [missing] = empty;
+  const r5 = String(missing ?? ("p" + (yield 6)));
+  const filled: number[] = [10];
+  const [present] = filled;
+  const r6 = String(present ?? ("p" + (yield 7)));
+  return [r1, r2, r3, voidCalls.join(","), r4, r5, r6].join("|");
+}
+driveNum("h4-y", shortCircuitFormsYield());
+
+async function shortCircuitFormsAwait(): Promise<void> {
+  const obj = { a: 1 };
+  const r1 = obj && (await Promise.resolve(4));
+  const n: number = 1;
+  const r2 = n ?? ("p" + (await Promise.resolve(4)));
+  const empty: number[] = [];
+  const [missing] = empty;
+  const r3 = String(missing ?? ("p" + (await Promise.resolve(4))));
+  log.push("h4-a=>" + [r1, r2, r3].join("|"));
+}
+await shortCircuitFormsAwait();
+
+// --- R1: loose local string += with suspension (and RHS mutation) ---
+function* looseStrPlusYield(): Generator<number, string, number> {
+  const empty: string[] = [];
+  let [s1] = empty;
+  s1 += "x" + (yield 1);
+  let [s2] = empty;
+  s2 += (s2 = "late", "x" + (yield 2));
+  const full: string[] = ["hi"];
+  let [s3] = full;
+  s3 += (s3 = "late", "x" + (yield 3));
+  let [s4] = empty;
+  const w: string[] = ["a"];
+  s4 += w[(yield 4) - 7];
+  return [s1, s2, s3, s4].join("|");
+}
+driveNum("r1-y", looseStrPlusYield());
+
+async function looseStrPlusAwait(): Promise<void> {
+  const empty: string[] = [];
+  let [s1] = empty;
+  s1 += "x" + (await Promise.resolve(4));
+  let [s2] = empty;
+  s2 += (s2 = "late", "x" + (await Promise.resolve(4)));
+  log.push("r1-a=>" + [s1, s2].join("|"));
+}
+await looseStrPlusAwait();
+
+// --- R2: stale narrowing of outer variables and properties in ?? / || / && ---
+let outerNull: number | null = null;
+const iifeP = (async (): Promise<number> => {
+  const a = await Promise.resolve(4);
+  const b = outerNull ?? (await Promise.resolve(99));
+  return a + b;
+})();
+outerNull = 3;
+log.push("r2-iife=>" + (await iifeP));
+
+let outerGen: number | null = null;
+function* staleGenNullish(): Generator<number, string, number> {
+  if (outerGen === null) {
+    const a = yield 1;
+    const b = outerGen ?? 100;
+    const c = outerGen ?? (yield 2);
+    const d = outerGen || (yield 3);
+    return [a, b, c, d].join(",");
+  }
+  return "nope";
+}
+driveNum("r2-gen-null", staleGenNullish(), () => { outerGen = 3; });
+
+const propBox: { v: number | null } = { v: null };
+function* stalePropNullish(): Generator<number, string, number> {
+  if (propBox.v === null) {
+    const a = yield 1;
+    const b = propBox.v ?? 100;
+    const c = propBox.v ?? (yield 2);
+    const d = propBox.v || (yield 3);
+    return [a, b, c, d].join(",");
+  }
+  return "nope";
+}
+driveNum("r2-prop-null", stalePropNullish(), () => { propBox.v = 3; });
+
+let outerNum: number | null = 1;
+function* staleGenAndNull(): Generator<number, string, number> {
+  if (outerNum !== null) {
+    const a = yield 1;
+    const b = String(outerNum && 100);
+    const c = String(outerNum && (yield 2));
+    const d = outerNum ?? (yield 3);
+    return [a, b, c, d].join(",");
+  }
+  return "nope";
+}
+driveNum("r2-gen-and", staleGenAndNull(), () => { outerNum = null; });
+
+let outerObj: { a: number } | null = { a: 1 };
+function* staleGenObjAnd(): Generator<number, string, number> {
+  if (outerObj !== null) {
+    const a = yield 1;
+    const b = String(outerObj && outerObj.a);
+    const c = String(outerObj && (yield 2));
+    return [a, b, c].join(",");
+  }
+  return "nope";
+}
+driveNum("r2-obj-and", staleGenObjAnd(), () => { outerObj = null; });
+
+console.log(log.join("\n"));

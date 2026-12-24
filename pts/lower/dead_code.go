@@ -250,15 +250,9 @@ func (l *lowerer) noValueOfItsIRTypePasses(node *ast.Node, declared, narrowed *c
 }
 
 // mayBeStale reports whether node, a reference tsc narrowed, may hold a value the tests
-// that narrowed it didn't see: it may have changed through a call tsc doesn't follow
-// (mayHaveChanged), or it is a variable assigned after its declaration and read in another
-// function than its own, which may have run in between while this one awaited or yielded.
+// that narrowed it didn't see (mayHaveChanged).
 func (l *lowerer) mayBeStale(node *ast.Node) bool {
-	if l.mayHaveChanged(node) {
-		return true
-	}
-	symbol := l.readSymbol(node)
-	return l.assignedAnywhere[symbol] && functionOf(symbol.ValueDeclaration) != functionOf(node)
+	return l.mayHaveChanged(node)
 }
 
 // mayHoldUntestedValue reports whether node, a read that tsc narrows to narrowed, which no

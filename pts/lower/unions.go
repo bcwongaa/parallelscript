@@ -236,7 +236,7 @@ func (l *lowerer) testsAnyValue(node *ast.Node) bool {
 		switch binary := parent.AsBinaryExpression(); binary.OperatorToken.Kind {
 		case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken, ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken:
 			return true
-		case ast.KindInstanceOfKeyword:
+		case ast.KindInstanceOfKeyword, ast.KindQuestionQuestionToken, ast.KindBarBarToken, ast.KindAmpersandAmpersandToken:
 			return binary.Left == node
 		}
 	}
@@ -255,10 +255,16 @@ func (l *lowerer) isPredicateArgument(call, argument *ast.Node) bool {
 }
 
 // mayHaveChanged reports whether node, a reference tsc narrowed, may have changed since,
-// through a call that tsc doesn't follow: a property, or a variable another function
-// assigns.
+// through a call or suspension that tsc doesn't follow: a property, a variable another
+// function assigns, or a variable assigned in its own scope and read in another function
+// (which can run in between while this one awaits or yields).
 func (l *lowerer) mayHaveChanged(node *ast.Node) bool {
-	return node.Kind != ast.KindIdentifier || l.assignedOutside[l.readSymbol(node)]
+	if node.Kind != ast.KindIdentifier {
+		return true
+	}
+	symbol := l.readSymbol(node)
+	return l.assignedOutside[symbol] ||
+		symbol != nil && symbol.ValueDeclaration != nil && l.assignedAnywhere[symbol] && functionOf(symbol.ValueDeclaration) != functionOf(node)
 }
 
 // readSymbol is the variable an identifier reads: the shorthand property `{ x }`'s value
@@ -717,7 +723,9 @@ func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.
 	tmp := l.newLocal("value", x.Type())
 	ref := &ir.LocalRef{Local: tmp}
 	var kept ir.Expr = ref
-	if isUnion(x.Type()) {
+	if op == ir.And && isUnion(x.Type()) && !isDynamic(result) {
+		kept = l.checkedConversion(ref, result, node) // a falsy loose local's undefined isn't of result's type
+	} else if isUnion(x.Type()) {
 		kept = fromUnion(ref, result)
 	} else if kept = l.convert(ref, result, node); kept == nil {
 		return nil
