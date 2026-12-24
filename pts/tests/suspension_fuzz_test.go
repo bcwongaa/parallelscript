@@ -182,6 +182,9 @@ var suspensionFixedBodies = []string{
 	"const noteVoid = (): void => { log.push(\"v:\" + cell); }; const r = `${noteVoid()}-${SUS 4}`; log.push(\"r:\" + r);",
 	`const mbox: { v: Map<string, number> | null } = { v: new Map([["k", 11]]) }; if (mbox.v !== null) { const m = mbox.v && new Map<string, number>([["k", SUS 4]]); log.push("r:" + m.get("k")); }`,
 	`if (staleStr !== null) { const a = SUS 1; const s = "a"; const r = s[5] == (SUS 4, staleStr); log.push("r:" + a + "," + show(r)); }`,
+	`const ranges: [number, number][] = []; const last = ranges[ranges.length - 1]; if (last && (SUS 4, last[1] > 0)) { log.push("hit"); } else { log.push("miss"); }`,
+	`const m = "a".match(/(a)(b)?/)!; const seen: string[] = []; m[2] && seen.push(m[2] + (SUS 4)); const r = (m[2] && (SUS 4, m[2].length)) ?? -1; log.push("r:" + seen.length + "," + r);`,
+	`const g1 = { get x(): number { return 9; } }; const g2 = { get x(): number { return 2; } }; const gbox: { v: typeof g1 | null } = { v: g1 }; if (gbox.v !== null) { const r = (gbox.v && (SUS 4, g2)) ?? g1; log.push("r:" + r.x); }`,
 }
 
 var suspensionOps = []string{"+", "-", "*"}

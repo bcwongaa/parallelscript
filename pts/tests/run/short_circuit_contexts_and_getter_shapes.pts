@@ -1,0 +1,290 @@
+// Short-circuit contexts (boolean conditions, discarded statements, undefined-accepting
+// contexts, getter-only object shapes) and string-element equality evaluation order (H19c).
+// Compared directly against Node.
+const out: string[] = [];
+
+function drive(label: string, gen: Generator<number, string, number>, onYield?: () => void): void {
+  const ys: number[] = [];
+  let step = gen.next();
+  while (!step.done) {
+    ys.push(step.value);
+    if (onYield) onYield();
+    step = gen.next(7);
+  }
+  out.push(label + ":" + ys.join(",") + "=>" + step.value);
+}
+
+// --- 1. Truth-tested short-circuits (if / while / ternary / ! / Boolean) ---
+{
+  // Mirrors corpus text/line_diff_lcs.pts: loose tuple local on left of && in if.
+  const ranges: [number, number][] = [];
+  for (const idx of [0, 1, 5]) {
+    const last = ranges[ranges.length - 1];
+    if (last && idx <= last[1] + 1) last[1] = idx + 1;
+    else ranges.push([idx, idx + 1]);
+  }
+  out.push("if-loose-tuple:" + ranges.map(([a, b]) => a + "-" + b).join(","));
+
+  const mMiss = "a".match(/(a)(b)?/)!;
+  const mHit = "ab".match(/(a)(b)?/)!;
+  const b1 = Boolean(mMiss[2] && mMiss[2].length);
+  const b2 = !!(mMiss[2] && mMiss[2].length);
+  const b3 = !(mMiss[2] && mMiss[2].length > 0);
+  const b4 = (mMiss[2] && mMiss[2].length > 0) ? "hit" : "miss";
+  const b5 = Boolean(mHit[2] && mHit[2].length);
+  const b6 = (mHit[2] && mHit[2].length > 0) ? "hit" : "miss";
+  let loops = 0;
+  let cur: [number, number] | undefined = ranges[9];
+  while (cur && cur[0] >= 0) { loops++; cur = undefined; }
+  out.push("cond-match:" + [b1, b2, b3, b4, b5, b6, loops].join("|"));
+}
+
+// Truth-tested short-circuits with yield / await and stale narrowing.
+let staleCondObj: { a: number } | null = { a: 5 };
+function* truthTestedYield(): Generator<number, string, number> {
+  const ranges: [number, number][] = [];
+  const last = ranges[ranges.length - 1];
+  const m = "a".match(/(a)(b)?/)!;
+  const r1 = (last && (yield 1, last[1] > 0)) ? "t" : "f";
+  const r2 = Boolean(m[2] && (yield 2, m[2].length));
+  const flag = true;
+  const r3 = (flag ? (last && (yield 3, true)) : (m[2] && (yield 4, true))) ? "t" : "f";
+  let r4 = "skip";
+  if (staleCondObj !== null) {
+    yield 5;
+    if (staleCondObj && staleCondObj.a > 0) r4 = "live";
+    else r4 = "stale";
+  }
+  return [r1, r2, r3, r4].join("|");
+}
+drive("cond-y", truthTestedYield(), () => { staleCondObj = null; });
+
+let staleCondAsync: { a: number } | null = { a: 5 };
+const pCond = (async (): Promise<string> => {
+  const ranges: [number, number][] = [];
+  const last = ranges[ranges.length - 1];
+  const r1 = (last && (await Promise.resolve(1), last[1] > 0)) ? "t" : "f";
+  let r2 = "skip";
+  if (staleCondAsync !== null) {
+    await Promise.resolve();
+    if (staleCondAsync && (await Promise.resolve(1), staleCondAsync.a > 0)) r2 = "live";
+    else r2 = "stale";
+  }
+  return r1 + "|" + r2;
+})();
+staleCondAsync = null;
+out.push("cond-a=>" + (await pCond));
+
+// --- 2. Discarded short-circuits (non-void RHS, comma, void, for-update, ||, ??) ---
+{
+  const mMiss = "a".match(/(a)(b)?/)!;
+  const mHit = "ab".match(/(a)(b)?/)!;
+  const seen: string[] = [];
+  let assigned = "init";
+  mMiss[2] && seen.push(mMiss[2]);
+  mMiss[2] && (assigned = mMiss[2]);
+  mHit[2] && seen.push(mHit[2]);
+  mHit[2] && (assigned = mHit[2]);
+
+  const xs: string[] = [];
+  const [a] = xs;
+  const ns: number[] = [];
+  a && ns.push(10);
+  for (let k = 0; k < 2; k++, a && ns.push(k)) {}
+  const rec: Record<string, number> = { ok: 1 };
+  rec["missing"] ?? ns.push(99);
+  rec["ok"] ?? ns.push(88);
+  out.push("discard-sync:" + seen.join(",") + "|" + assigned + "|" + ns.join(","));
+}
+
+let discNum: number | null = 1;
+let discObj: { a: number } | null = { a: 1 };
+let discNull: string | number | null = null;
+function* discardedStaleYield(): Generator<number, string, number> {
+  const arr: number[] = [];
+  const mp = new Map<string, number>();
+  let count = 0;
+  const g2 = { get x(): number { return 2; } };
+  if (discNum !== null && discObj !== null && discNull === null) {
+    yield 1;
+    discNum && arr.push(10);
+    discObj && arr.push(20);
+    discObj && mp.set("k", 1);
+    discObj && (count = 5);
+    discObj && g2;
+    const c = (discObj && arr.push(30), 42);
+    const v = void (discObj && arr.push(40));
+    discNull ?? arr.push(50);
+    discObj && arr.push(yield 2);
+    discNull ?? arr.push(yield 3);
+    return [arr.length, mp.size, count, c, String(v)].join("|");
+  }
+  return "nope";
+}
+drive("discard-stale", discardedStaleYield(), () => {
+  discNum = null;
+  discObj = null;
+  discNull = "set";
+});
+
+// --- 3. Undefined-accepting contexts for loose locals and regex match elements ---
+{
+  const m = "a".match(/(a)(b)?/)!;
+  const xs: string[] = [];
+  const [a] = xs;
+  const c1 = (m[2] && m[2].length) ?? -1;
+  const c2 = (m[2] && 4) ?? 99;
+  const c3 = (a && 4) ?? 99;
+  const c4 = (a && "hi") ?? "fb";
+  const c5 = (m[2] && "hi") ?? "fb";
+  const c6 = (a && "hi") || "fb";
+  const c7 = (m[2] && "hi") || "fb";
+  const s1 = String(m[2] && 4);
+  const s2 = String(a && 4);
+  const t1 = `${m[2] && 4}`;
+  const ty = typeof (a && 4);
+  const eq = (a && 4) === undefined;
+  const u1: unknown = a && 4;
+  const u2: unknown = a && "hi";
+  const u3: unknown = m[2] && "hi";
+  const d1: string | number | undefined = a && 4;
+  const d2: string | undefined = m[2] && "hi";
+  function optParam(p?: string | number): string { return String(p); }
+  const p1 = optParam(a && 4);
+  const p2 = optParam(m[2] && 4);
+  // Direct contextual type must not leak through enclosing || into inner &&.
+  const present: string | undefined = "ok";
+  const nested = String(present || (a && 4));
+  out.push("undef-ctx-sync:" + [c1, c2, c3, c4, c5, c6, c7, s1, s2, t1, ty, eq, String(u1), String(u2), String(u3), String(d1), String(d2), p1, p2, nested].join("|"));
+}
+
+function* undefCtxYield(): Generator<number, string, number> {
+  const m = "a".match(/(a)(b)?/)!;
+  const xs: string[] = [];
+  const [a] = xs;
+  const c1 = (m[2] && (yield 1, m[2].length)) ?? -1;
+  const c2 = (a && (yield 2)) ?? 99;
+  const c3 = (a && (yield 3, "hi")) ?? "fb";
+  const c4 = (m[2] && (yield 4, "hi")) || "fb";
+  const s1 = String(m[2] && (yield 5));
+  const s2 = String(a && (yield 6));
+  const d1: string | number | undefined = a && (yield 7);
+  const d2: string | undefined = m[2] && (yield 8, "hi");
+  return [c1, c2, c3, c4, s1, s2, String(d1), String(d2)].join("|");
+}
+drive("undef-ctx-y", undefCtxYield());
+
+// --- 4. Getter-only object shapes in &&, ||, and ?? ---
+{
+  function getNum(b: boolean): number | null { return b ? 1 : null; }
+  const n = getNum(true);
+  const g1 = { get x(): number { return 9; } };
+  const g2 = { get x(): number { return 2; } };
+  const r1 = (n && g1) ?? g2;
+  const r2 = (n && [g1]) ?? [g2];
+
+  const gbox: { v: typeof g1 | null } = { v: g1 };
+  let r3 = -1;
+  let r4 = -1;
+  let r5 = -1;
+  let r6 = -1;
+  function optG(p?: typeof g1): number { return p ? p.x : -1; }
+  if (gbox.v !== null) {
+    r3 = ((gbox.v && g2) ?? g1).x;
+    r4 = ((gbox.v && g2) || g1).x;
+    r5 = optG(gbox.v && g2);
+    const rDiff = gbox.v ?? "fallback";
+    r6 = rDiff.x;
+  }
+
+  const box2: { v: { a: number } | null } = { v: { a: 1 } };
+  let r7 = -1;
+  if (box2.v !== null) {
+    const arr = (box2.v && [g2]) ?? [g1];
+    r7 = arr[0].x;
+  }
+
+  const subG = { get x(): number { return 11; }, y: 2 };
+  function maybeSubG(b: boolean): typeof subG | null { return b ? subG : null; }
+  const mg = maybeSubG(true);
+  const subOr: typeof g2 = mg || g2;
+  const subCoalesce: typeof g2 = mg ?? g2;
+
+  function maybeSubArr(b: boolean): (typeof subG)[] | null { return b ? [subG] : null; }
+  const ma = maybeSubArr(true);
+  const arrOr: (typeof g2)[] = ma || [g2];
+
+  out.push("getter-sync:" + [
+    typeof r1 === "object" ? r1.x : r1,
+    Array.isArray(r2) ? r2[0].x : r2,
+    r3, r4, r5, r6, r7,
+    subOr.x, subOr === subG,
+    subCoalesce.x, subCoalesce === subG,
+    arrOr[0].x,
+  ].join("|"));
+}
+
+const g1Y = { get x(): number { return 9; } };
+const gboxY: { v: typeof g1Y | null } = { v: g1Y };
+function* getterShapesYield(): Generator<number, string, number> {
+  const g1 = g1Y;
+  const g2 = { get x(): number { return 2; } };
+  function optG(p?: typeof g1): number { return p ? p.x : -1; }
+  function nullG(p: typeof g1 | null): number { return p ? p.x : -2; }
+  const subG = { get x(): number { return 13; }, y: 2 };
+  function maybeSub(b: boolean): typeof subG | null { return b ? subG : null; }
+  if (gboxY.v !== null) {
+    const a = ((gboxY.v && (yield 1, g2)) ?? g1).x;
+    const b = optG(gboxY.v && (yield 2, g2));
+    const c = (gboxY.v ?? (yield 3, "fallback")).x;
+    const d = nullG(gboxY.v && (yield 4, g2));
+    const fnRes = (gboxY.v && (yield 4, (n: number) => n + 1))(5);
+    yield 5;
+    const e = ((gboxY.v && g2) ?? g1).x;
+    const f = ((gboxY.v && g2) || g1).x;
+    const h = nullG(gboxY.v && g2);
+    const ms = maybeSub(true);
+    const s1: typeof g2 = ms || (yield 6, g2);
+    const s2: typeof g2 = ms ?? (yield 7, g2);
+    return [a, b, c, d, fnRes, e, f, h, s1.x, s1 === subG, s2.x, s2 === subG].join("|");
+  }
+  return "nope";
+}
+{
+  const gen = getterShapesYield();
+  const ys: number[] = [];
+  let step = gen.next();
+  while (!step.done) {
+    ys.push(step.value);
+    if (step.value === 5) gboxY.v = null;
+    step = gen.next(7);
+  }
+  out.push("getter-y:" + ys.join(",") + "=>" + step.value);
+}
+
+// --- 5. String element equality evaluation order when other is on the left ---
+{
+  const order: string[] = [];
+  const tick = (tag: string): number => { order.push(tag); return 5; };
+  const s = "a";
+  const e1 = (order.push("L1"), "a") === s[tick("R1")];
+  const e2 = (order.push("L2"), "a") == s[tick("R2")];
+  const e3 = s[tick("L3")] === (order.push("R3"), "a");
+  const e4 = s[tick("L4")] == (order.push("R4"), "a");
+  out.push("elem-order-sync:" + [e1, e2, e3, e4].join(",") + "|" + order.join(","));
+}
+
+let staleEq: string | null = "x";
+function* elemOrderYield(): Generator<number, string, number> {
+  const order: string[] = [];
+  const tick = (tag: string): number => { order.push(tag); return 5; };
+  if (staleEq !== null) {
+    const s = "a";
+    const r = (order.push("L1"), yield 1, order.push("L2"), staleEq) == s[tick("R")];
+    return r + "|" + order.join(",");
+  }
+  return "nope";
+}
+drive("elem-order-y", elemOrderYield(), () => { staleEq = null; });
+
+console.log(out.join("\n"));

@@ -189,9 +189,33 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 	if !ok {
 		return nil, false
 	}
-	t := l.irType(l.typeAt(node), node)
 	cond := l.condition(expr.Condition)
-	if t == nil || cond == nil {
+	if cond == nil {
+		return nil, false
+	}
+	at := l.pos(node)
+	if isDiscarded(node) {
+		then, thenOK := l.hoistedDiscardedBranch(expr.WhenTrue)
+		otherwise, otherwiseOK := l.hoistedDiscardedBranch(expr.WhenFalse)
+		if !thenOK || !otherwiseOK {
+			return nil, false
+		}
+		l.hoisted(node)
+		l.kept[node] = &ir.UndefinedConst{}
+		return append(stmts, &ir.If{At: at, Cond: cond, Then: then, Else: otherwise}), true
+	}
+	if l.isTruthTested(node) {
+		chosen := l.newLocal("chosen", ir.Bool)
+		then, thenOK := l.hoistedConditionBranch(expr.WhenTrue, chosen)
+		otherwise, otherwiseOK := l.hoistedConditionBranch(expr.WhenFalse, chosen)
+		if !thenOK || !otherwiseOK {
+			return nil, false
+		}
+		l.keepAs(node, chosen)
+		return append(stmts, &ir.LocalDecl{At: at, Local: chosen}, &ir.If{At: at, Cond: cond, Then: then, Else: otherwise}), true
+	}
+	t := l.irType(l.typeAt(node), node)
+	if t == nil {
 		return nil, false
 	}
 	chosen := l.newLocal("chosen", t)
@@ -200,7 +224,6 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 	if !thenOK || !otherwiseOK {
 		return nil, false
 	}
-	at := l.pos(node)
 	l.keepAs(node, chosen)
 	return append(stmts, &ir.LocalDecl{At: at, Local: chosen}, &ir.If{At: at, Cond: cond, Then: then, Else: otherwise}), true
 }
@@ -232,6 +255,52 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 		l.kept[node] = left
 		return append(stmts, keptLeft...), true
 	}
+	at := l.pos(node)
+	alwaysRight := isNullish(left.Type()) && op != ast.KindAmpersandAmpersandToken || op == ast.KindAmpersandAmpersandToken && neverFalsy(left.Type())
+	if isDiscarded(node) {
+		then, ok := l.hoistedDiscardedBranch(expr.Right)
+		if !ok {
+			return nil, false
+		}
+		l.hoisted(node)
+		l.kept[node] = &ir.UndefinedConst{}
+		if alwaysRight {
+			return append(append(stmts, keptLeft...), then.Stmts...), true
+		}
+		test := l.shortCircuitTest(op, expr.Left, left, unset)
+		if test == nil {
+			return nil, false
+		}
+		return append(append(stmts, keptLeft...), &ir.If{At: at, Cond: test, Then: then}), true
+	}
+	if l.isTruthTested(node) {
+		chosen := l.newLocal("chosen", ir.Bool)
+		then, ok := l.hoistedConditionBranch(expr.Right, chosen)
+		if !ok {
+			return nil, false
+		}
+		l.keepAs(node, chosen)
+		if alwaysRight {
+			out := append(stmts, keptLeft...)
+			out = append(out, &ir.LocalDecl{At: at, Local: chosen})
+			return append(out, then.Stmts...), true
+		}
+		test := l.shortCircuitTest(op, expr.Left, left, unset)
+		if test == nil {
+			return nil, false
+		}
+		var fallback ir.Expr
+		switch op {
+		case ast.KindAmpersandAmpersandToken:
+			fallback = &ir.BoolConst{Value: false}
+		case ast.KindBarBarToken:
+			fallback = &ir.BoolConst{Value: true}
+		default: // ??
+			fallback = truthOf(left)
+		}
+		otherwise := &ir.Block{At: at, Stmts: []ir.Stmt{&ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: fallback}}}}
+		return append(append(stmts, keptLeft...), &ir.LocalDecl{At: at, Local: chosen}, &ir.If{At: at, Cond: test, Then: then, Else: otherwise}), true
+	}
 	required := l.typeAt(node)
 	wide := required
 	// tsc types `digits[i] ?? "none"` or a loose local's `a ?? "none"` as the left's type
@@ -252,45 +321,13 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	}
 	// Null and undefined are falsy, so `??` and `||` take the right side. A never-falsy
 	// left of `&&` (an object, array, function or map) takes the right side too.
-	if isNullish(left.Type()) && op != ast.KindAmpersandAmpersandToken || op == ast.KindAmpersandAmpersandToken && neverFalsy(left.Type()) {
+	if alwaysRight {
 		return l.hoistRightOnly(node, stmts, keptLeft, t)
 	}
-	// When the context takes any value (`String(...)`, `unknown`), a stale-narrowed left of
-	// `&&` may hold a falsy value outside tsc's narrowed type (e.g. `null` where tsc says
-	// `number`): keep the result as ir.Value, matching logical without a yield. Elsewhere
-	// keep t so typed consumers never see ir.Value.
-	if op == ast.KindAmpersandAmpersandToken && l.takesUndefined(node) && isDynamic(left.Type()) && !isDynamic(t) &&
-		!l.isLooseIdentifier(expr.Left) && !l.isMatchElement(ast.SkipParentheses(expr.Left)) {
-		t = ir.Value
+	if op == ast.KindAmpersandAmpersandToken {
+		t = l.shortCircuitAndResult(node, left.Type(), t)
 	}
-	var test ir.Expr
-	switch op {
-	case ast.KindAmpersandAmpersandToken:
-		test = l.condition(expr.Left)
-	case ast.KindBarBarToken:
-		if test = l.condition(expr.Left); test != nil {
-			test = &ir.Unary{Op: ir.Not, X: test}
-		}
-	default: // ??
-		switch {
-		case unset:
-			test = &ir.Unary{Op: ir.Not, X: &ir.Truthy{X: left}} // NULL until the constructor sets it (D-141)
-		case isDynamic(left.Type()):
-			test = &ir.IsNullish{X: left}
-		default:
-			test = &ir.BoolConst{Value: false} // never null or undefined
-		}
-	}
-	if isDiscarded(node) {
-		then, ok := l.hoistedDiscardedBranch(expr.Right)
-		if test == nil || !ok {
-			return nil, false
-		}
-		at := l.pos(node)
-		l.hoisted(node)
-		l.kept[node] = &ir.UndefinedConst{}
-		return append(append(stmts, keptLeft...), &ir.If{At: at, Cond: test, Then: then}), true
-	}
+	test := l.shortCircuitTest(op, expr.Left, left, unset)
 	chosen := l.newLocal("chosen", t)
 	then, ok := l.hoistedBranch(expr.Right, chosen)
 	if test == nil || !ok {
@@ -300,7 +337,6 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	if result == nil {
 		return nil, false
 	}
-	at := l.pos(node)
 	otherwise := &ir.Block{At: at, Stmts: []ir.Stmt{&ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: result}}}}
 	value := chosen
 	var narrowed *ir.Local
@@ -308,7 +344,12 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	if wide != required && !l.takesUndefined(node) {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != t {
 			narrowed = l.newLocal("chosen", requiredType)
-			if conv = l.checkedConversion(&ir.LocalRef{Local: chosen}, requiredType, node); conv == nil {
+			if isUnion(chosen.Type) || !l.isDynamicSource(expr.Left) {
+				conv = l.checkedProgramConversion(&ir.LocalRef{Local: chosen}, requiredType, node)
+			} else {
+				conv = l.checkedConversion(&ir.LocalRef{Local: chosen}, requiredType, node)
+			}
+			if conv == nil {
 				return nil, false
 			}
 			value = narrowed
@@ -324,6 +365,29 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 		out = append(out, &ir.ExprStmt{At: at, X: &ir.Assign{Local: narrowed, Value: conv}})
 	}
 	return out, true
+}
+
+// shortCircuitTest is the condition under which a hoisted short-circuit expression
+// evaluates its right operand.
+func (l *lowerer) shortCircuitTest(op ast.Kind, leftNode *ast.Node, left ir.Expr, unset bool) ir.Expr {
+	switch op {
+	case ast.KindAmpersandAmpersandToken:
+		return l.condition(leftNode)
+	case ast.KindBarBarToken:
+		if test := l.condition(leftNode); test != nil {
+			return &ir.Unary{Op: ir.Not, X: test}
+		}
+		return nil
+	default: // ??
+		switch {
+		case unset:
+			return &ir.Unary{Op: ir.Not, X: &ir.Truthy{X: left}} // NULL until the constructor sets it (D-141)
+		case isDynamic(left.Type()):
+			return &ir.IsNullish{X: left}
+		default:
+			return &ir.BoolConst{Value: false} // never null or undefined
+		}
+	}
 }
 
 // keepShortCircuitLeft keeps the left of expr the way that operator reads it without a
@@ -345,6 +409,10 @@ func (l *lowerer) keepShortCircuitLeft(expr *ast.BinaryExpression) (stmts []ir.S
 			return x
 		})
 		return stmts, raw, ok
+	}
+	if l.isTruthTested(expr.AsNode()) {
+		stmts, ok = l.keepEvaluated(expr.Left, func() ir.Expr { return l.valueExpression(expr.Left) })
+		return stmts, false, ok
 	}
 	stmts, ok = l.keep(expr.Left)
 	return stmts, false, ok
@@ -584,6 +652,21 @@ func (l *lowerer) hoistedDiscardedBranch(node *ast.Node) (*ir.Block, bool) {
 	}
 	at := l.pos(node)
 	return &ir.Block{At: at, Stmts: append(stmts, &ir.ExprStmt{At: at, X: x})}, true
+}
+
+// hoistedConditionBranch is a block that evaluates node's truthiness, its yields included,
+// into the boolean local chosen.
+func (l *lowerer) hoistedConditionBranch(node *ast.Node, chosen *ir.Local) (*ir.Block, bool) {
+	stmts, ok := l.hoistYields(node)
+	if !ok {
+		return nil, false
+	}
+	x := l.conditionBranch(node)
+	if x == nil {
+		return nil, false
+	}
+	at := l.pos(node)
+	return &ir.Block{At: at, Stmts: append(stmts, &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: x}})}, true
 }
 
 // keep evaluates an operand into a local that its lowering then reads: what a spread

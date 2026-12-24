@@ -87,9 +87,7 @@ func isEqualityOperand(node *ast.Node) bool {
 
 // isNullishLeft reports whether node is the left operand of `??`, which takes any value.
 func isNullishLeft(node *ast.Node) bool {
-	for node.Parent.Kind == ast.KindParenthesizedExpression {
-		node = node.Parent
-	}
+	node = valueConsumer(node)
 	parent := node.Parent
-	return parent.Kind == ast.KindBinaryExpression && parent.AsBinaryExpression().OperatorToken.Kind == ast.KindQuestionQuestionToken && parent.AsBinaryExpression().Left == node
+	return parent != nil && parent.Kind == ast.KindBinaryExpression && parent.AsBinaryExpression().OperatorToken.Kind == ast.KindQuestionQuestionToken && parent.AsBinaryExpression().Left == node
 }

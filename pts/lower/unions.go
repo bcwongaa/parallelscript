@@ -298,11 +298,25 @@ func isShortCircuitLeft(node *ast.Node) bool {
 	return false
 }
 
-// isStaleNarrowedShortCircuit reports whether left, on the left of `&&` or `||`, may
-// lower to its un-narrowed union or ir.Value via testsAnyValue even though tsc narrowed
-// it to a non-union type.
-func (l *lowerer) isStaleNarrowedShortCircuit(left *ast.Node) bool {
+// mayLowerAsDynamicLeft reports whether left, on the left of `&&` or `||`, may lower to
+// a union or ir.Value even though tsc narrowed it to a non-union type: a stale-narrowed
+// property, keyed element or outer variable, a hoisted dynamic expression, or a nested
+// short-circuit expression whose own left may widen (e.g. `(m[2] && "hi") || "fb"`).
+func (l *lowerer) mayLowerAsDynamicLeft(left *ast.Node) bool {
+	if k, ok := l.kept[left]; ok && isDynamic(k.Type()) {
+		return true
+	}
 	inner := rightValue(left)
+	if k, ok := l.kept[inner]; ok && isDynamic(k.Type()) {
+		return true
+	}
+	if inner.Kind == ast.KindBinaryExpression {
+		b := inner.AsBinaryExpression()
+		switch b.OperatorToken.Kind {
+		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+			return l.isLooseIdentifier(b.Left) || l.isMatchElement(ast.SkipParentheses(b.Left)) || l.mayLowerAsDynamicLeft(b.Left)
+		}
+	}
 	if l.isKeyedElement(inner) && l.isNarrowedProperty(inner) {
 		return true
 	}
@@ -319,13 +333,293 @@ func (l *lowerer) isStaleNarrowedShortCircuit(left *ast.Node) bool {
 	return isUnion(l.irTypeOrNone(declared, inner))
 }
 
-// holdsMember reports whether target holds values of member m as they are.
+// holdsMember reports whether target holds values of member m as they are (without
+// runtime conversion or copying).
 func holdsMember(target, m ir.Type) bool {
 	if target == ir.Value || target == m {
 		return true
 	}
-	u, ok := target.(*ir.Union)
-	return ok && u.Has(m)
+	if u, ok := target.(*ir.Union); ok {
+		if u.Has(m) {
+			return true
+		}
+		for _, tm := range u.Members {
+			if memberProvides(tm, m) && !leavesOut(m, tm, u) {
+				return true
+			}
+		}
+		return false
+	}
+	return memberProvides(target, m)
+}
+
+// memberProvides reports whether a single non-union target type holds values of member m
+// as they are: identical, a class and its subclass, or an interface that m structurally
+// provides (matching isUpcastOfMembers).
+func memberProvides(target, m ir.Type) bool {
+	if target == m {
+		return true
+	}
+	switch to := target.(type) {
+	case *ir.Class:
+		from, ok := m.(*ir.Class)
+		return ok && !to.Shape && isSubclassOf(from, to)
+	case *ir.Interface:
+		return isObject(m) && !isArray(m) && unprovided(m, to) == ""
+	}
+	return false
+}
+
+// isBooleanCall reports whether call is `Boolean(arg)` (the global Boolean conversion).
+func (l *lowerer) isBooleanCall(call, arg *ast.Node) bool {
+	if call.Kind != ast.KindCallExpression {
+		return false
+	}
+	c := call.AsCallExpression()
+	callee := ast.SkipParentheses(c.Expression)
+	return callee.Kind == ast.KindIdentifier && l.isConversionFunction(callee) && callee.Text() == "Boolean" &&
+		!l.hasSpreadArgument(c) && len(c.Arguments.Nodes) > 0 && c.Arguments.Nodes[0] == arg
+}
+
+// isTruthTested reports whether only the truthiness (ToBoolean) of node is used.
+func (l *lowerer) isTruthTested(node *ast.Node) bool {
+	child, parent := node, node.Parent
+	for parent != nil {
+		switch parent.Kind {
+		case ast.KindParenthesizedExpression:
+			child, parent = parent, parent.Parent
+			continue
+		case ast.KindBinaryExpression:
+			b := parent.AsBinaryExpression()
+			switch b.OperatorToken.Kind {
+			case ast.KindCommaToken:
+				if b.Right != child {
+					return false
+				}
+				child, parent = parent, parent.Parent
+				continue
+			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
+				child, parent = parent, parent.Parent
+				continue
+			case ast.KindQuestionQuestionToken:
+				if b.Right != child {
+					return false
+				}
+				child, parent = parent, parent.Parent
+				continue
+			}
+			return false
+		case ast.KindConditionalExpression:
+			cond := parent.AsConditionalExpression()
+			if cond.Condition == child {
+				return true
+			}
+			child, parent = parent, parent.Parent
+			continue
+		case ast.KindIfStatement, ast.KindWhileStatement, ast.KindDoStatement:
+			return parent.Expression() == child
+		case ast.KindForStatement:
+			return parent.AsForStatement().Condition == child
+		case ast.KindPrefixUnaryExpression:
+			u := parent.AsPrefixUnaryExpression()
+			return u.Operator == ast.KindExclamationToken && u.Operand == child
+		case ast.KindCallExpression:
+			return l.isBooleanCall(parent, child)
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// directContextualType is the IR type directly expected by consumer's immediate parent
+// place, or nil when consumer is inside an enclosing short-circuit or conditional that
+// lowers with its own tsc type rather than forwarding its outer contextual type.
+func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
+	parent := consumer.Parent
+	if parent == nil {
+		return nil
+	}
+	switch parent.Kind {
+	case ast.KindVariableDeclaration:
+		if parent.Initializer() != consumer {
+			return nil
+		}
+	case ast.KindParameter:
+		if parent.Initializer() != consumer {
+			return nil
+		}
+	case ast.KindReturnStatement, ast.KindArrowFunction:
+		return l.function.Result
+	case ast.KindYieldExpression:
+		yielded, _, _ := l.iterationTypes(l.generatorType())
+		return l.irTypeOrNone(yielded, consumer)
+	case ast.KindPropertyDeclaration:
+		if parent.Initializer() != consumer {
+			return nil
+		}
+		return l.irTypeOrNone(l.typeOfSymbol(parent.Symbol()), consumer)
+	case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment:
+		if shorthandDefaultTarget(consumer) == nil {
+			return l.literalFieldType(parent)
+		}
+	case ast.KindArrayLiteralExpression:
+		contextual := l.contextualType(parent)
+		if contextual == nil || !checker.IsTupleType(contextual) && !l.checker.IsArrayType(contextual) {
+			return nil
+		}
+	case ast.KindAsExpression:
+		if parent.Expression() != consumer {
+			return nil
+		}
+		return l.irTypeOrNone(l.typeAt(parent), parent)
+	case ast.KindCallExpression, ast.KindNewExpression:
+		contextual := l.contextualType(consumer)
+		if contextual == nil {
+			return nil
+		}
+		if contextual.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+			return ir.Value
+		}
+		if !l.callsProgramFunction(parent) && !l.goesToTypeArgument(parent, consumer) {
+			return nil
+		}
+		return l.irTypeOrNone(contextual, consumer)
+	case ast.KindBinaryExpression:
+		b := parent.AsBinaryExpression()
+		switch b.OperatorToken.Kind {
+		case ast.KindEqualsToken:
+			if b.Right != consumer {
+				return nil
+			}
+		case ast.KindAmpersandAmpersandToken:
+			if b.Left != consumer {
+				return nil
+			}
+			return l.directContextualType(valueConsumer(parent))
+		default:
+			return nil
+		}
+	default:
+		return nil
+	}
+	contextual := l.contextualType(consumer)
+	if contextual == nil {
+		return nil
+	}
+	return l.irTypeOrNone(contextual, consumer)
+}
+
+// acceptsAllFalsy reports whether node's context accepts any falsy value as it is: left of
+// `??` or `||`, direct `any`/`unknown` contextual place (`String(...)`, `console.log(...)`,
+// `unknown`), template span, `typeof`, equality, `switch`, or left of an `&&` whose own
+// context accepts all falsy values.
+func (l *lowerer) acceptsAllFalsy(node *ast.Node) bool {
+	consumer := valueConsumer(node)
+	if consumer.Parent == nil {
+		return false
+	}
+	if l.directContextualType(consumer) == ir.Value {
+		return true
+	}
+	switch parent := consumer.Parent; parent.Kind {
+	case ast.KindTemplateSpan, ast.KindTypeOfExpression, ast.KindSwitchStatement:
+		return true
+	case ast.KindBinaryExpression:
+		b := parent.AsBinaryExpression()
+		switch b.OperatorToken.Kind {
+		case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken, ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken:
+			return true
+		case ast.KindQuestionQuestionToken, ast.KindBarBarToken:
+			return b.Left == consumer
+		case ast.KindAmpersandAmpersandToken:
+			return b.Left == consumer && l.acceptsAllFalsy(parent)
+		}
+	}
+	return false
+}
+
+// unionWith adds every type in extra that is not already in base into a single union.
+func (l *lowerer) unionWith(base ir.Type, extra []ir.Type) ir.Type {
+	if base == ir.Value || len(extra) == 0 {
+		return base
+	}
+	var members []ir.Type
+	if u, ok := base.(*ir.Union); ok {
+		members = slices.Clone(u.Members)
+	} else {
+		members = []ir.Type{base}
+	}
+	for _, m := range extra {
+		if m == ir.Value {
+			return ir.Value
+		}
+		if !slices.Contains(members, m) {
+			members = append(members, m)
+		}
+	}
+	if len(members) == 1 {
+		return members[0]
+	}
+	return l.unionOf(members)
+}
+
+// shortCircuitAndResult returns the IR result type of `left && right` (node) when x has
+// type xType and tsc's result type is base. When x may hold falsy values outside base (a
+// loose local's or match element's undefined, or a stale-narrowed reference's falsy
+// members), widen base only by the falsy members that node's context accepts, keeping a
+// typed union (never unnecessary ir.Value). Elsewhere keep base so keepShortCircuitValue
+// throws checked TypeError instead of smuggling undefined or null.
+func (l *lowerer) shortCircuitAndResult(node *ast.Node, xType, base ir.Type) ir.Type {
+	if !isDynamic(xType) || base == ir.Value {
+		return base
+	}
+	if u, ok := xType.(*ir.Union); ok {
+		var missing []ir.Type
+		for _, m := range u.Members {
+			if !neverFalsy(m) && !holdsMember(base, m) {
+				missing = append(missing, m)
+			}
+		}
+		if len(missing) == 0 {
+			return base
+		}
+		if l.acceptsAllFalsy(node) {
+			return l.unionWith(base, missing)
+		}
+		ctxIR := l.directContextualType(valueConsumer(node))
+		if ctxIR == nil {
+			return base
+		}
+		var accepted []ir.Type
+		for _, m := range missing {
+			if holdsMember(ctxIR, m) {
+				accepted = append(accepted, m)
+			}
+		}
+		if len(accepted) == 0 {
+			return base
+		}
+		return l.unionWith(base, accepted)
+	}
+	// xType == ir.Value (e.g. a narrowed keyed element or any): widen to ir.Value only when
+	// the context accepts every value; for a typed contextual union, widen only by its
+	// falsy members not already in base.
+	if l.acceptsAllFalsy(node) {
+		return ir.Value
+	}
+	if ctxU, ok := l.directContextualType(valueConsumer(node)).(*ir.Union); ok {
+		var accepted []ir.Type
+		for _, m := range ctxU.Members {
+			if !neverFalsy(m) && !holdsMember(base, m) {
+				accepted = append(accepted, m)
+			}
+		}
+		if len(accepted) > 0 {
+			return l.unionWith(base, accepted)
+		}
+	}
+	return base
 }
 
 // throwTypeMismatch is an expression of type target that throws a TypeError at run time
@@ -410,9 +704,12 @@ func (l *lowerer) keepShortCircuitValue(x ir.Expr, target ir.Type, falsy bool, n
 		if allHeld {
 			return fromUnion(x, target)
 		}
-		return l.checkedConversion(x, target, node)
+		return l.checkedProgramConversion(x, target, node)
 	}
 	if x.Type() == ir.Value {
+		if !l.isDynamicSource(node) {
+			return l.checkedProgramConversion(x, target, node)
+		}
 		return l.checkedConversion(x, target, node)
 	}
 	return l.convert(x, target, node)
@@ -832,6 +1129,13 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 	case !isDynamic(t):
 		return x // never null or undefined, so y is never evaluated
 	}
+	if isDiscarded(node) {
+		y := right()
+		if y == nil {
+			return nil
+		}
+		return &ir.Conditional{Cond: &ir.IsNullish{X: x}, Then: discard(y, &ir.UndefinedConst{}), Else: &ir.UndefinedConst{}}
+	}
 	t := l.typeAt(node)
 	if l.untypedCollectionContext(ast.SkipParentheses(expr.Right)) != nil {
 		t = l.checker.GetNonNullableType(l.typeAt(expr.Left)) // `m.get(k) ?? new Map()` is a Map<any, any> to tsc
@@ -874,6 +1178,9 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 	coalesced := &ir.Bind{Local: tmp, Value: x, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: y, Else: value}}
 	if t != required && !l.takesUndefined(node) {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != result {
+			if isUnion(coalesced.Type()) || !l.isDynamicSource(expr.Left) {
+				return l.checkedProgramConversion(coalesced, requiredType, node)
+			}
 			return l.checkedConversion(coalesced, requiredType, node)
 		}
 	}
@@ -892,6 +1199,15 @@ func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.
 		if n := l.numericType(node); n != nil {
 			result = n // preserve integer types such as i32 in `box.v || (0 as i32)`
 		}
+	}
+	if op == ir.And {
+		if y.Type() == ir.Void {
+			y = &ir.Sequence{X: y, Y: &ir.UndefinedConst{}}
+			if result == ir.Void {
+				result = ir.Undefined
+			}
+		}
+		result = l.shortCircuitAndResult(node, x.Type(), result)
 	}
 	return l.unionLogicalResult(node, op, x, y, result, right)
 }
@@ -924,8 +1240,8 @@ func truthOf(x ir.Expr) ir.Expr {
 	switch t := x.Type(); {
 	case t == ir.Bool:
 		return x
-	case t == ir.Null || t == ir.Undefined:
-		return &ir.BoolConst{Value: false}
+	case t == ir.Null || t == ir.Undefined || t == ir.Void:
+		return discard(x, &ir.BoolConst{Value: false})
 	case ir.IsNumeric(t) || t == ir.String || t == ir.Value || isUnion(t), isObject(t) || isFunction(t) || isMap(t):
 		return &ir.Truthy{X: x} // an object is true but for a class's field the constructor hasn't set yet (D-141)
 	}

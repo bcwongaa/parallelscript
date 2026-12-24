@@ -2581,6 +2581,17 @@ func (l *lowerer) checkedConversion(x ir.Expr, target ir.Type, node *ast.Node) i
 	return l.dynamicConversion(box(x), target, node)
 }
 
+// checkedProgramConversion is checkedConversion for a value from typed program code (a
+// union or narrowed read, never raw dynamic JSON data): an object type known only from
+// object literals with getters needs no copy shape because program objects satisfy it as
+// they are (object_fits) and non-objects throw TypeError.
+func (l *lowerer) checkedProgramConversion(x ir.Expr, target ir.Type, node *ast.Node) ir.Expr {
+	prev := l.copyShapesOptional
+	l.copyShapesOptional = true
+	defer func() { l.copyShapesOptional = prev }()
+	return l.checkedConversion(x, target, node)
+}
+
 // isKeyedElement reports whether node is `o[k]` for an object o of the program (a class
 // instance, an object type or a union of them or of tuples) and a key that tsc checked
 // names one of its properties: `totals[status]` for `Record<Status, number>`, `o[key]`
@@ -3008,8 +3019,8 @@ func (l *lowerer) arrayElementComparedWithString(expr *ast.BinaryExpression) (el
 
 // elementEquality lowers s[i] === t (or !==, ==, !=) so that an index out of range makes
 // it false for === (true for !==) and matches null for == (false for !=), as undefined
-// does in JS (D-015).
-func (l *lowerer) elementEquality(op ir.BinaryOp, loose bool, element *ast.Node, other *ast.Node) ir.Expr {
+// does in JS (D-015). elementFirst preserves JS's left-to-right operand evaluation order.
+func (l *lowerer) elementEquality(op ir.BinaryOp, loose bool, element *ast.Node, other *ast.Node, elementFirst bool) ir.Expr {
 	eq := unionEquality
 	if loose {
 		eq = looseEquality
@@ -3019,7 +3030,10 @@ func (l *lowerer) elementEquality(op ir.BinaryOp, loose bool, element *ast.Node,
 		if t == nil {
 			return nil
 		}
-		return eq(op, box(x), box(t))
+		if elementFirst {
+			return eq(op, box(x), box(t))
+		}
+		return eq(op, box(t), box(x))
 	}
 	t := l.expression(other)
 	if t != nil && t.Type() != ir.String { // a loose local or stale-narrowed value (D-090, D-140)
@@ -3027,11 +3041,22 @@ func (l *lowerer) elementEquality(op ir.BinaryOp, loose bool, element *ast.Node,
 		if x == nil {
 			return nil
 		}
-		return eq(op, box(x), box(t))
+		if elementFirst {
+			return eq(op, box(x), box(t))
+		}
+		return eq(op, box(t), box(x))
 	}
 	s, i := l.stringElementOperands(ast.SkipParentheses(element))
 	if s == nil || t == nil {
 		return nil
+	}
+	if !elementFirst && !isPure(t) {
+		left := l.newLocal("left", ir.String)
+		var equals ir.Expr = &ir.CallBuiltin{Builtin: ir.StringElementEquals, Args: []ir.Expr{s, i, &ir.LocalRef{Local: left}}}
+		if op == ir.Ne {
+			equals = &ir.Unary{Op: ir.Not, X: equals}
+		}
+		return &ir.Bind{Local: left, Value: t, In: equals}
 	}
 	var equals ir.Expr = &ir.CallBuiltin{Builtin: ir.StringElementEquals, Args: []ir.Expr{s, i, t}}
 	if op == ir.Ne {
@@ -3083,14 +3108,17 @@ func (l *lowerer) binary(node *ast.Node) ir.Expr {
 	if op == ir.Eq || op == ir.Ne {
 		loose := operator == ast.KindEqualsEqualsToken || operator == ast.KindExclamationEqualsToken
 		if element, other, ok := l.elementComparedWithString(expr); ok {
-			return l.elementEquality(op, loose, element, other)
+			return l.elementEquality(op, loose, element, other, element == expr.Left)
 		}
 		if element, other, ok := l.arrayElementComparedWithString(expr); ok && (operator == ast.KindEqualsEqualsEqualsToken || operator == ast.KindExclamationEqualsEqualsToken) {
 			x, y := l.valueExpression(element), l.expression(other) // `rest[0] === "at"`: undefined past the end, as in JS (D-089)
 			if x == nil || y == nil {
 				return nil
 			}
-			return unionEquality(op, x, box(y))
+			if element == expr.Left {
+				return unionEquality(op, x, box(y))
+			}
+			return unionEquality(op, box(y), x)
 		}
 		if element, ok := l.recordElementComparedWithUndefined(expr); ok && !l.recordMayHoldNullish(element) {
 			record, key := l.recordElementOperands(element)
@@ -3694,6 +3722,20 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 	if trap := l.deadOperand(right); trap != nil {
 		return l.logicalWithDeadRight(node, op, left, trap)
 	}
+	if isDiscarded(node) {
+		x, y := l.expression(left), l.expression(right)
+		if x == nil || y == nil {
+			return nil
+		}
+		if op == ir.And && neverFalsy(x.Type()) {
+			return &ir.Sequence{X: x, Y: y}
+		}
+		cond := truthOf(x)
+		if op == ir.Or {
+			cond = &ir.Unary{Op: ir.Not, X: cond}
+		}
+		return &ir.Conditional{Cond: cond, Then: discard(y, &ir.UndefinedConst{}), Else: &ir.UndefinedConst{}}
+	}
 	if l.isInstanceOwnFunction(node) {
 		x, y := l.expression(left), l.expression(right) // `c.maybe || c.list[1]`, as they are (R10-F2)
 		if x == nil || y == nil {
@@ -3713,30 +3755,18 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 		// A stale-narrowed reference kept as its union or ir.Value by testsAnyValue may now
 		// be null or undefined, so test it at run time without leaking ir.Value to typed
 		// consumers.
-		if y.Type() == ir.Void {
-			if isDiscarded(node) {
-				return &ir.Conditional{Cond: truthOf(x), Then: &ir.Sequence{X: y, Y: &ir.UndefinedConst{}}, Else: &ir.UndefinedConst{}}
-			}
-			if l.takesUndefined(node) {
-				return &ir.Logical{Op: op, X: box(x), Y: &ir.Sequence{X: y, Y: box(&ir.UndefinedConst{})}}
-			}
-			return l.unionLogicalResult(node, op, x, &ir.Sequence{X: y, Y: &ir.UndefinedConst{}}, ir.Undefined, right)
+		base := y.Type()
+		if base == ir.Void {
+			y = &ir.Sequence{X: y, Y: &ir.UndefinedConst{}}
+			base = ir.Undefined
 		}
-		if l.takesUndefined(node) {
-			return &ir.Logical{Op: op, X: box(x), Y: box(y)}
-		}
-		return l.unionLogicalResult(node, op, x, y, y.Type(), right)
+		result := l.shortCircuitAndResult(node, x.Type(), base)
+		return l.unionLogicalResult(node, op, x, y, result, right)
 	}
-	if loose || l.involvesUnion(node, left, right) || l.isStaleNarrowedShortCircuit(left) {
+	if loose || l.involvesUnion(node, left, right) || l.mayLowerAsDynamicLeft(left) {
 		x, y := l.expression(left), l.expression(right)
 		if x == nil || y == nil {
 			return nil
-		}
-		if op == ir.And && l.takesUndefined(node) && !loose && isDynamic(x.Type()) {
-			if y.Type() == ir.Void {
-				return &ir.Logical{Op: op, X: box(x), Y: &ir.Sequence{X: y, Y: box(&ir.UndefinedConst{})}}
-			}
-			return &ir.Logical{Op: op, X: box(x), Y: box(y)}
 		}
 		return l.unionLogical(node, op, x, y, right)
 	}
@@ -3974,17 +4004,62 @@ func (l *lowerer) asContextualInterface(node *ast.Node, x ir.Expr, y ir.Expr) (i
 	return &ir.ClassCast{X: x, To: iface}, &ir.ClassCast{X: y, To: iface}
 }
 
-// condition lowers an expression tested for truth: if and loop conditions, ?:, !.
-// Any value can be tested, so s[i] keeps JS's undefined out of range (D-015).
+// condition lowers an expression tested for truth: if and loop conditions, ?:, !, Boolean.
+// Any value can be tested, so s[i] keeps JS's undefined out of range (D-015), and short-
+// circuit / conditional expressions test truth directly without converting their unused
+// non-boolean value to tsc's narrowed type (e.g. `if (last && lo <= last[1] + 1)`).
 func (l *lowerer) condition(node *ast.Node) ir.Expr {
+	if x, ok := l.kept[node]; ok {
+		return l.truthOfExpr(x, node)
+	}
+	inner := ast.SkipParentheses(node)
+	if x, ok := l.kept[inner]; ok {
+		return l.truthOfExpr(x, inner)
+	}
+	switch inner.Kind {
+	case ast.KindBinaryExpression:
+		expr := inner.AsBinaryExpression()
+		switch expr.OperatorToken.Kind {
+		case ast.KindCommaToken:
+			x := l.expression(expr.Left)
+			y := l.condition(expr.Right)
+			if x == nil || y == nil {
+				return nil
+			}
+			return &ir.Sequence{X: x, Y: y}
+		case ast.KindAmpersandAmpersandToken:
+			return l.conditionLogical(ir.And, expr.Left, expr.Right)
+		case ast.KindBarBarToken:
+			return l.conditionLogical(ir.Or, expr.Left, expr.Right)
+		case ast.KindQuestionQuestionToken:
+			return l.conditionNullish(expr.Left, expr.Right)
+		}
+	case ast.KindConditionalExpression:
+		expr := inner.AsConditionalExpression()
+		cond := l.condition(expr.Condition)
+		if cond == nil {
+			return nil
+		}
+		then := l.conditionBranch(expr.WhenTrue)
+		otherwise := l.conditionBranch(expr.WhenFalse)
+		if then == nil || otherwise == nil {
+			return nil
+		}
+		return &ir.Conditional{Cond: cond, Then: then, Else: otherwise}
+	}
 	x := l.valueExpression(node)
 	if x == nil {
 		return nil
 	}
+	return l.truthOfExpr(x, node)
+}
+
+// truthOfExpr is JS's ToBoolean of x, reporting unsupported types at node.
+func (l *lowerer) truthOfExpr(x ir.Expr, node *ast.Node) ir.Expr {
 	switch t := x.Type(); {
 	case t == ir.Bool:
 		return x
-	case t == ir.Null || t == ir.Undefined:
+	case t == ir.Null || t == ir.Undefined || t == ir.Void:
 		return discard(x, &ir.BoolConst{Value: false})
 	case ir.IsNumeric(t) || t == ir.String || t == ir.Value || isUnion(t):
 		return &ir.Truthy{X: x}
@@ -3993,6 +4068,69 @@ func (l *lowerer) condition(node *ast.Node) ir.Expr {
 	}
 	l.notSupportedYet(node, fmt.Sprintf("testing a %s for truth is", x.Type()))
 	return nil
+}
+
+// conditionBranch lowers a branch of a truth-tested short-circuit or conditional,
+// preserving dead-operand traps (D-195).
+func (l *lowerer) conditionBranch(node *ast.Node) ir.Expr {
+	if trap := l.deadOperand(node); trap != nil {
+		return l.convert(trap, ir.Bool, node)
+	}
+	return l.condition(node)
+}
+
+// conditionLogical lowers `left && right` or `left || right` when only its truthiness is
+// used: ToBoolean(a && b) === ToBoolean(a) && ToBoolean(b), and likewise for ||.
+func (l *lowerer) conditionLogical(op ir.LogicalOp, left *ast.Node, right *ast.Node) ir.Expr {
+	x := l.condition(left)
+	if x == nil {
+		return nil
+	}
+	y := l.conditionBranch(right)
+	if y == nil {
+		return nil
+	}
+	return &ir.Logical{Op: op, X: x, Y: y}
+}
+
+// conditionNullish lowers `left ?? right` when only its truthiness is used: ToBoolean(a ?? b)
+// === isNullish(a) ? ToBoolean(b) : ToBoolean(a).
+func (l *lowerer) conditionNullish(left *ast.Node, right *ast.Node) ir.Expr {
+	var x ir.Expr
+	if inner := ast.SkipParentheses(left); l.isArrayElement(inner) || l.isTypedArrayElement(inner) || l.isStringElement(inner) || l.isRecordElement(inner) || ast.IsAccessExpression(inner) && l.isNarrowedDynamic(inner.Expression()) {
+		x = l.valueExpression(inner)
+	} else {
+		x = l.expression(left)
+	}
+	if x == nil {
+		return nil
+	}
+	switch t := x.Type(); {
+	case t == ir.Null || t == ir.Undefined:
+		y := l.conditionBranch(right)
+		if y == nil {
+			return nil
+		}
+		return discard(x, y)
+	case isObject(t) || isFunction(t) || isMap(t):
+		if field, ok := x.(*ir.FieldRef); ok && isPure(field.X) && l.checker.IsTypeAssignableTo(l.typeAt(right), l.typeAt(left)) {
+			y := l.conditionBranch(right)
+			if y == nil {
+				return nil
+			}
+			return &ir.Conditional{Cond: &ir.Truthy{X: x}, Then: &ir.BoolConst{Value: true}, Else: y}
+		}
+		return &ir.Truthy{X: x}
+	case !isDynamic(t):
+		return l.truthOfExpr(x, left)
+	}
+	y := l.conditionBranch(right)
+	if y == nil {
+		return nil
+	}
+	tmp := l.newLocal("value", x.Type())
+	ref := &ir.LocalRef{Local: tmp}
+	return &ir.Bind{Local: tmp, Value: x, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: y, Else: truthOf(ref)}}
 }
 
 // typeOf lowers typeof, which is a constant for every static type.

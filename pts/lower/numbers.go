@@ -258,8 +258,11 @@ func (l *lowerer) conversionFunction(name string, node *ast.Node) ir.Expr {
 
 // isConversionFunction reports whether node is the global String, Number or Boolean.
 func (l *lowerer) isConversionFunction(node *ast.Node) bool {
+	if node.Kind != ast.KindIdentifier {
+		return false
+	}
 	_, ok := conversionFunctions[node.Text()]
-	return ok && node.Kind == ast.KindIdentifier && l.isDeclaredInDefaultLib(l.target(node))
+	return ok && l.isDeclaredInDefaultLib(l.target(node))
 }
 
 // numberTestValue is Number.isInteger, isSafeInteger, isFinite or isNaN used as a value
