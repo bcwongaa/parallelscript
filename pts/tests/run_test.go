@@ -116,6 +116,7 @@ func assertMatchesNode(t *testing.T, node string, path string) {
 	features, err := programFeatures(filepath.Base(path), modules)
 	assert.NilError(t, err)
 	if len(features) > 0 {
+		assert.Assert(t, spec.stdout != nil, "nothing checks this program: it uses ParallelScript features, which Node doesn't run, and has no .out file")
 		t.Skipf("uses ParallelScript features: %s", strings.Join(features, "; "))
 	}
 	assertSameAsNode(t, node, path, modules)
