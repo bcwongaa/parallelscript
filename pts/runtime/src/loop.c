@@ -284,12 +284,12 @@ static void run_callback(pts_value callback, pts_array *args) {
     argv[i] = pts_array_element(args, (double)i);
   }
   pts_dynamic_call(callback, text, (uint32_t)argc, argv);
-  pts_run_microtasks();
 }
 
 /* Node's listOnTimeout: the timers of a list that is due, in order, each followed by its microtasks. At the first that isn't due by now the list goes back in the heap for it. An interval is due again its delay after its callback started (Node's getLibuvNow before it). */
 static void run_list(loop_state *s, timer_list *list, uint64_t now) {
   pts_timer *timer;
+  bool ran = false;
   while ((timer = list->first) != NULL) {
     uint64_t due = timer->start + timer->delay;
     if (due > now) {
@@ -298,7 +298,13 @@ static void run_list(loop_state *s, timer_list *list, uint64_t now) {
       sift_down(s, list->slot);
       return;
     }
-    unlink_timer(s, timer);
+    if (ran) {
+      pts_run_microtasks();
+    }
+    ran = true;
+    if (timer->list != NULL) {
+      unlink_timer(s, timer);
+    }
     if (atomic_load(&timer->phase) != TIMER_ACTIVE) {
       continue; /* cleared by another thread, whose message hasn't come yet */
     }
@@ -320,10 +326,17 @@ static void run_list(loop_state *s, timer_list *list, uint64_t now) {
 static void on_timer(uv_timer_t *handle) {
   loop_state *s = handle->data;
   uint64_t now = now_of(s);
+  bool ran = false;
   while (s->count > 0 && s->heap[0]->due <= now) {
-    run_list(s, s->heap[0], now);
+    timer_list *list = s->heap[0];
+    if (ran) {
+      pts_run_microtasks();
+    }
+    ran = true;
+    run_list(s, list, now);
   }
   arm(s, uv_now(s->loop) + 1);
+  pts_run_microtasks();
 }
 
 /* The delay setTimeout takes: at least 1 ms, and 1 for anything that isn't a number of ms up to 2^31 - 1, as Node's. */
@@ -378,7 +391,11 @@ static void remove_cleared(void *data) {
   timer_list *list = timer->list;
   if (list != NULL) {
     unlink_timer(state, timer);
-    if (timer->counted && list->first == NULL) {
+  } else {
+    list = find_list(state, timer->delay); /* a running timer that clears itself */
+  }
+  if (list != NULL) {
+    if (atomic_load(&timer->referenced) && list->first == NULL) {
       remove_list(state, list);
     }
     arm(state, 0);
@@ -466,6 +483,7 @@ static void on_check(uv_check_t *handle) {
     }
     if (atomic_exchange(&next->active, false)) {
       run_callback(next->callback, next->args);
+      pts_run_microtasks();
     }
     if (next == last) {
       break;
