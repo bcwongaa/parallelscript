@@ -232,7 +232,10 @@ func (l *lowerer) genericSignature(node *ast.Node) *checker.Signature {
 func (l *lowerer) quietly(f func() bool) bool {
 	reported := l.reportedSoFar()
 	foreign := l.trial != nil && l.trial.foreign
-	if f() {
+	l.quiet++
+	ok := f()
+	l.quiet--
+	if ok {
 		return true
 	}
 	l.restoreReported(reported) // a trial counts reports (tryInstance)

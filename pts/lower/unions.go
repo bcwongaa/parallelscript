@@ -683,6 +683,29 @@ func throwTypeMismatch(target ir.Type) ir.Expr {
 	return &ir.Sequence{X: throw, Y: &ir.LeftOut{T: target}}
 }
 
+// singleUseConstFreshHere is the initializer of the local const node names if node is its
+// only use and no enclosing function, class or loop can run node more than once with that
+// same const (closing the D-094 hole where an outer const is reused across calls/iterations).
+func (l *lowerer) singleUseConstFreshHere(node *ast.Node) *ast.Node {
+	initializer := l.singleUseConstInitializer(node)
+	if initializer == nil {
+		return nil
+	}
+	declaration := initializer.Parent
+	for scope, child := node.Parent, node; scope != nil; scope, child = scope.Parent, scope {
+		if repeats(scope, child) {
+			return nil
+		}
+		if scope.Pos() <= declaration.Pos() && declaration.End() <= scope.End() {
+			return initializer
+		}
+		if ast.IsFunctionLike(scope) || ast.IsClassLike(scope) {
+			return nil
+		}
+	}
+	return nil
+}
+
 // isNewNullableArray reports whether node evaluates only to freshly created arrays (never
 // an aliased/kept array) or null/undefined, e.g. `(flag ? [new Sub()] : null)` or
 // `(xs.length > 0 ? xs.slice() : null)`.
@@ -690,23 +713,46 @@ func (l *lowerer) isNewNullableArray(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
-	node = rightValue(node)
-	if l.isNewArray(node) {
-		return true
-	}
-	if init := l.singleUseConstInitializer(node); init != nil {
-		return l.isNewNullableArray(init)
+	for {
+		node = rightValue(node)
+		switch node.Kind {
+		case ast.KindAsExpression, ast.KindNonNullExpression:
+			node = node.Expression()
+			continue
+		}
+		break
 	}
 	switch node.Kind {
-	case ast.KindNullKeyword:
+	case ast.KindNullKeyword, ast.KindVoidExpression:
 		return true
 	case ast.KindIdentifier:
-		return isUndefined(node)
+		if isUndefined(node) {
+			return true
+		}
+		if init := l.singleUseConstFreshHere(node); init != nil {
+			return l.isNewNullableArray(init)
+		}
+		return false
 	case ast.KindConditionalExpression:
 		cond := node.AsConditionalExpression()
 		return l.isNewNullableArray(cond.WhenTrue) && l.isNewNullableArray(cond.WhenFalse)
+	case ast.KindBinaryExpression:
+		b := node.AsBinaryExpression()
+		if b.OperatorToken.Kind == ast.KindQuestionQuestionToken || b.OperatorToken.Kind == ast.KindBarBarToken {
+			return l.isNewNullableArray(b.Left) && l.isNewNullableArray(b.Right)
+		}
+		return false
+	case ast.KindCallExpression:
+		callee := ast.SkipParentheses(node.AsCallExpression().Expression)
+		if callee.Kind == ast.KindPropertyAccessExpression {
+			member := l.libMemberName(callee)
+			owner, method, _ := strings.Cut(member, ".")
+			if (owner == "Array" || owner == "ReadonlyArray") && sameArrayMethods[method] {
+				return l.isNewNullableArray(callee.Expression())
+			}
+		}
 	}
-	return false
+	return l.isNewArray(node)
 }
 
 // narrowedIncludes reports whether tsc's narrowed non-nullish IR type includes member m.

@@ -1,0 +1,16 @@
+// H19c Review-5 F1: speculative literalFieldType lowering inside quietly() must not
+// poison interfacesByType with nil and swallow diagnostics on unsupported object types.
+// error: numeric property names
+
+type Bad = { 0: number; x: string };
+const xs: string[] = ["hi"];
+const [a] = xs;
+let c = 0;
+const tick = (): number => ++c;
+function* g(): Generator<number, string, number> {
+  const o: { p?: Bad | string | number; q: number; r: number } = { p: (tick(), a && 4), q: yield 1, r: tick() };
+  return "ok|c=" + c;
+}
+const it = g();
+it.next();
+console.log(it.next(7).value);

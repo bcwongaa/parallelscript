@@ -1,0 +1,148 @@
+// Regression tests for H19c Review-5 findings (F2, F3, F4) — must match Node verbatim.
+// expect:
+// f2-acc-valid:1:4:7|c=1
+// f2-spread-valid:1:2:4:7|c=1
+// f2-acc-empty:ERR:true
+// f2-spread-empty:ERR:true
+// f3-sym:7:7|c=2
+// f4-fresh:15|16|17|18
+
+const out: string[] = [];
+
+// --- F2: Hoisted nested object literal inside accessor and spread literals (expressionAsWritten) ---
+interface OuterNum {
+  readonly tag: number;
+  inner: Partial<Record<string, number>>;
+}
+interface OuterStrNum {
+  readonly tag: number;
+  inner: Partial<Record<string, string | number>>;
+}
+interface OuterSpreadNum {
+  k: number;
+  inner: Partial<Record<string, number>>;
+}
+interface OuterSpreadStrNum {
+  k: number;
+  inner: Partial<Record<string, string | number>>;
+}
+
+{
+  const nums: number[] = [10];
+  const [n] = nums;
+  let c = 0;
+  const tick = (): number => ++c;
+  function* gAccValid(): Generator<number, string, number> {
+    const raw = {
+      get tag() { return 1; },
+      inner: { a: (tick(), n && 4), b: yield 1 },
+    } satisfies OuterNum;
+    return raw.tag + ":" + raw.inner.a + ":" + raw.inner.b + "|c=" + c;
+  }
+  const it = gAccValid();
+  it.next();
+  out.push("f2-acc-valid:" + it.next(7).value);
+}
+
+{
+  const other = { k: 1, extra: 2 };
+  const nums: number[] = [10];
+  const [n] = nums;
+  let c = 0;
+  const tick = (): number => ++c;
+  function* gSpreadValid(): Generator<number, string, number> {
+    const raw = {
+      ...other,
+      inner: { a: (tick(), n && 4), b: yield 1 },
+    } satisfies OuterSpreadNum;
+    return raw.k + ":" + raw.extra + ":" + raw.inner.a + ":" + raw.inner.b + "|c=" + c;
+  }
+  const it = gSpreadValid();
+  it.next();
+  out.push("f2-spread-valid:" + it.next(7).value);
+}
+
+{
+  const xs: string[] = [];
+  const [a] = xs;
+  let c = 0;
+  const tick = (): number => ++c;
+  function* gAccEmpty(): Generator<number, string, number> {
+    const raw = {
+      get tag() { return 1; },
+      inner: { a: (tick(), a && 4), b: yield 1 },
+    } satisfies OuterStrNum;
+    const s = raw.inner.a;
+    if (typeof s === "number") return "NUM:" + (s + 1);
+    return "STR:" + s.length;
+  }
+  let res = "none";
+  try {
+    const it = gAccEmpty();
+    it.next();
+    res = String(it.next(7).value);
+  } catch (e) {
+    res = "ERR:" + (e instanceof TypeError);
+  }
+  out.push("f2-acc-empty:" + res);
+}
+
+{
+  const other = { k: 1, extra: 2 };
+  const xs: string[] = [];
+  const [a] = xs;
+  let c = 0;
+  const tick = (): number => ++c;
+  function* gSpreadEmpty(): Generator<number, string, number> {
+    const raw = {
+      ...other,
+      inner: { a: (tick(), a && 4), b: yield 1 },
+    } satisfies OuterSpreadStrNum;
+    const s = raw.inner.a;
+    if (typeof s === "number") return "NUM:" + (s + 1);
+    return "STR:" + s.length;
+  }
+  let res = "none";
+  try {
+    const it = gSpreadEmpty();
+    it.next();
+    res = String(it.next(7).value);
+  } catch (e) {
+    res = "ERR:" + (e instanceof TypeError);
+  }
+  out.push("f2-spread-empty:" + res);
+}
+
+// --- F3: Hoisted [Symbol.iterator] and [Symbol.asyncIterator] optional properties ---
+type ItObj = { [Symbol.iterator]?: string | number; q: number };
+type AsyncItObj = { [Symbol.asyncIterator]?: string | number; q: number };
+{
+  const xs: string[] = [];
+  const [a] = xs;
+  let c = 0;
+  const tick = (): number => ++c;
+  function* gSym(): Generator<number, string, number> {
+    const o1: ItObj = { [Symbol.iterator]: (tick(), a && 4), q: yield 1 };
+    const o2: AsyncItObj = { [Symbol.asyncIterator]: (tick(), a && 4), q: yield 2 };
+    return o1.q + ":" + o2.q + "|c=" + c;
+  }
+  const it = gSym();
+  let s = it.next();
+  while (!s.done) s = it.next(7);
+  out.push("f3-sym:" + s.value);
+}
+
+// --- F4: Fresh nullable arrays with void 0, as, and nested ?? ---
+class F5Base { constructor(public a: number) {} }
+class F5Sub extends F5Base { constructor(a: number, public b: string) { super(a); } }
+{
+  const flag = true;
+  const r1: F5Base[] = (flag ? [new F5Sub(15, "a")] : void 0) || [new F5Base(1)];
+  const r2: F5Base[] = ((flag ? [new F5Sub(16, "b")] : null) as F5Sub[] | null) || [new F5Base(1)];
+  const r3: F5Base[] = ((false ? [new F5Sub(15, "a")] : null) ?? (flag ? [new F5Sub(17, "c")] : null)) || [new F5Base(1)];
+  const localFresh = flag ? [new F5Sub(18, "d")] : null;
+  const r4: F5Base[] = localFresh || [new F5Base(1)];
+  out.push("f4-fresh:" + [r1[0].a, r2[0].a, r3[0].a, r4[0].a].join("|"));
+}
+
+console.log(out.join("\n"));

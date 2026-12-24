@@ -1,0 +1,13 @@
+// H19c Review-5 F4: a single-use const declared outside a function is kept across calls
+// and must not be silently copied by isNewNullableArray (D-094).
+// error: where it may be changed or kept
+
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+const flag = true;
+const a = flag ? [new Sub(1, "a")] : null;
+function f(): Base[] { return a || [new Base(2)]; }
+const r1 = f();
+const r2 = f();
+r1.push(new Base(3));
+console.log(r1.length + ":" + r2.length);

@@ -56,7 +56,11 @@ func (l *lowerer) shape(t *checker.Type, node *ast.Node) *ir.Class {
 	l.shapesByType[t] = shape // a recursive type finds itself here
 	fields, methods, ok := l.membersMaking(shape, t, node)
 	if !ok {
-		l.shapesByType[t] = nil
+		if l.quiet > 0 {
+			delete(l.shapesByType, t)
+		} else {
+			l.shapesByType[t] = nil
+		}
 		return nil
 	}
 	key := membersKey(fields, methods) + l.accessorsKey(t)
@@ -157,7 +161,11 @@ func (l *lowerer) interfaceOf(t *checker.Type, node *ast.Node) *ir.Interface {
 	l.interfacesByType[t] = iface
 	fields, methods, ok := l.membersMaking(iface, t, node)
 	if !ok {
-		l.interfacesByType[t] = nil
+		if l.quiet > 0 {
+			delete(l.interfacesByType, t)
+		} else {
+			l.interfacesByType[t] = nil
+		}
 		return nil
 	}
 	key := membersKey(fields, methods)

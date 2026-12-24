@@ -630,6 +630,43 @@ func (l *lowerer) placeType(node *ast.Node) ir.Type {
 	return l.irTypeOrNone(contextual, node)
 }
 
+// literalIsWrittenAsOwn reports whether objectLiteral will lower literal with
+// l.literalAsWritten = true because an enclosing accessor or spread object literal
+// lowers its property via expressionAsWritten (matching objects.go:458-466, 569).
+func (l *lowerer) literalIsWrittenAsOwn(literal *ast.Node) bool {
+	if l.literalAsWritten {
+		return true
+	}
+	parent := literal.Parent
+	for parent != nil && (parent.Kind == ast.KindParenthesizedExpression || parent.Kind == ast.KindSatisfiesExpression) {
+		parent = parent.Parent
+	}
+	if parent == nil || parent.Kind != ast.KindPropertyAssignment || parent.Initializer() == nil {
+		return false
+	}
+	if skipParensAndSatisfies(parent.Initializer()) != literal {
+		return false
+	}
+	outer := parent.Parent
+	if outer == nil || outer.Kind != ast.KindObjectLiteralExpression {
+		return false
+	}
+	if l.literalIsWrittenAsOwn(outer) {
+		return true
+	}
+	if l.recordContext(outer) != nil {
+		return false
+	}
+	props := outer.AsObjectLiteralExpression().Properties.Nodes
+	hasSpread := slices.ContainsFunc(props, isSpreadAssignment)
+	hasAccessor := len(l.literalAccessors(l.literalType(outer))) > 0
+	if !hasSpread && !hasAccessor {
+		return false
+	}
+	fieldType := l.literalFieldType(parent)
+	return fieldType != nil && !isRecordType(fieldType) && l.recordContext(literal) != nil
+}
+
 // literalFieldType is the type of the field that property, of an object literal, gives
 // a value of the shape or hash-map type objectLiteral makes it as (madeLiterals, or the
 // exact same recordContext / literalType resolution when hoisted before objectLiteral
@@ -651,8 +688,14 @@ func (l *lowerer) literalFieldType(property *ast.Node) ir.Type {
 		}
 		return nil
 	}
-	// Hoisted before objectLiteral runs: resolve the exact record or shape field type
-	// objectLiteral will make (quietly, without emitting diagnostics).
+	// Hoisted before objectLiteral runs: match expressionAsWritten when an enclosing
+	// accessor or spread literal will lower this nested literal as its own type, and
+	// resolve the exact record or shape field type objectLiteral will make (quietly).
+	if l.literalIsWrittenAsOwn(literal) {
+		saved := l.literalAsWritten
+		l.literalAsWritten = true
+		defer func() { l.literalAsWritten = saved }()
+	}
 	if rt := l.recordContext(literal); rt != nil {
 		var value ir.Type
 		l.quietly(func() bool {
@@ -663,27 +706,38 @@ func (l *lowerer) literalFieldType(property *ast.Node) ir.Type {
 		})
 		return value
 	}
-	var propName string
-	switch name := property.Name(); {
-	case name == nil:
+	name := property.Name()
+	if name == nil {
 		return nil
-	case isIteratorName(name):
-		propName = memberName(property)
-	case name.Kind == ast.KindComputedPropertyName:
-		constant, ok := l.constantName(name)
-		if !ok {
-			return nil
-		}
-		propName = constant
-	default:
-		if sym := l.checker.GetSymbolAtLocation(name); sym != nil {
-			propName = sym.Name
-		} else {
-			propName = name.Text()
-		}
 	}
 	lit := l.literalType(literal)
-	prop := l.checker.GetPropertyOfType(lit, propName)
+	var prop *ast.Symbol
+	if isIteratorName(name) {
+		want := memberName(property)
+		for _, p := range l.checker.GetPropertiesOfType(lit) {
+			if propertyName(p) == want {
+				prop = p
+				break
+			}
+		}
+	} else {
+		var propName string
+		switch name.Kind {
+		case ast.KindComputedPropertyName:
+			constant, ok := l.constantName(name)
+			if !ok {
+				return nil
+			}
+			propName = constant
+		default:
+			if sym := l.checker.GetSymbolAtLocation(name); sym != nil {
+				propName = sym.Name
+			} else {
+				propName = name.Text()
+			}
+		}
+		prop = l.checker.GetPropertyOfType(lit, propName)
+	}
 	if prop == nil || prop.Flags&ast.SymbolFlagsMethod != 0 {
 		return nil
 	}
