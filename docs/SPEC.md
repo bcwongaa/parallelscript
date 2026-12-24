@@ -1802,7 +1802,7 @@ H09b5b is an implementation checkpoint; independent acceptance is blocked by a p
 - **Library code:** `pts/lib/process.pts` (`platform` from the runtime, `memoryUsage()`, `MemoryUsage`); `pts/lib/internal/fs.pts` (`constants`' open flags from `pts_fs_open_flags`).
 - **Compiler:** `pts/cgen/cgen.go` (`out.sourcePath`: real paths in `#line`); `pts/driver/driver.go` (`undefinedFunction`, `appleUndefinedSymbol`, `appleArchiveMember`).
 - **Tests:** `pts/toolchain/target_test.go` (`TestMacOSBuildsNameTheOldestMacOSTheyRunOn`), `runtime_test.go` (libSystem only, `debug/macho`), `pts/driver/generated_c_test.go` (Apple's linker's failures), `driver_test.go` (`TestEmittedCNamesTheSourceByItsRealPath`), `cmd/pts/cross_target_test.go` (`thisMachine` per system); leak tests through `/dev/fd` and `process.memoryUsage()`, the Go tests' `lsof` and `ps` on macOS; the publication tests skip off Linux.
-- **CI:** `.github/workflows/pts.yml`'s `PTS tests (macOS arm64)` on `macos-14` (the suite with Node required, then the stress programs ten times each); `pts-nightly.yml`'s stress matrix.
+- **CI:** `.github/workflows/pts.yml`'s `PTS tests (macOS arm64)` on `macos-15` (the suite with Node required, then the stress programs ten times each); `pts-nightly.yml`'s stress matrix.
 - **Boundary:** see D-228's Known gaps. Evidence: [H36](agent/hardening-evidence/h36.md).
 
 ### 9.154 Methods with defaults where a required parameter is expected (H17b)

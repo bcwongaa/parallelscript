@@ -87,12 +87,12 @@ jobs:
       - name: Stress tests, ten runs each
         run: PTS_STRESS_REPEAT=10 make test-stress
 
-  # macOS on Apple silicon (D-228), on GitHub's free macos-14 runner (an Apple M1, Apple's
+  # macOS on Apple silicon (D-228), on GitHub's free macos-15 runner (an Apple M1, Apple's
   # clang): the suite against macOS's Node, then the stress programs ten times each, since
   # Apple's cores order memory as weakly as other arm cores.
   pts-macos:
     name: PTS tests (macOS arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
