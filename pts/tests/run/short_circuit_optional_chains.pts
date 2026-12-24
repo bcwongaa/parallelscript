@@ -1,0 +1,54 @@
+// `(a.b && a.b.c)?.d` where tsc has narrowed `a.b`, and an optional chain on the left of an
+// operator that takes undefined (H19c review 6, D-246).
+interface City { city: string; zip?: number }
+interface User { name: string; addr: City; friend?: User; nick: string | null }
+const bob: User = { name: "bob", addr: { city: "y" }, nick: null };
+const ann: User = { name: "ann", addr: { city: "x", zip: 0 }, friend: bob, nick: "an" };
+
+if (ann.friend) {
+  console.log((ann.friend && ann.friend.addr)?.city, (ann.friend && ann.friend.addr)?.zip);
+}
+if (ann.nick) {
+  console.log((ann.nick && ann.nick)?.length, (ann.nick || "zz")?.length, (ann.nick ?? "zz")?.length);
+}
+interface Link { value: number; next: Link | null }
+const list: Link = { value: 1, next: { value: 2, next: { value: 3, next: null } } };
+if (list.next) console.log((list.next && list.next.next)?.value, (list.next && list.next)?.value);
+let at: Link | null = list;
+while (at) {
+  console.log((at.next && at.next)?.value, at.value);
+  at = at.next && at.next;
+}
+
+let current: User | null = ann;
+const clear = (): void => { current = null; };
+if (current) {
+  const city = (current && current.addr)?.city;
+  console.log(city);
+}
+clear();
+console.log(current);
+
+const users: User[] = [ann];
+for (const i of [0, 5]) {
+  const u = users[i];
+  const name = u?.name || "none";
+  if (u?.name) console.log("has a name");
+  console.log(name, !u?.name, u?.name ? "yes" : "no", (u?.name && "kept") === undefined);
+}
+
+// a field that the constructor leaves unset is undefined where only its truth matters
+class Part { size = 1; }
+class Machine {
+  part!: Part;
+  spare?: Part;
+  report(): void {
+    console.log((this.part ?? new Part()) ? "t" : "f", (this.part ?? 0) ? "t" : "f", !(this.part ?? null), (this.spare ?? this.part) ? "t" : "f");
+    if (this.part ?? this.spare) console.log("ready");
+    else console.log("not ready");
+  }
+}
+const machine = new Machine();
+machine.report();
+machine.part = new Part();
+machine.report();

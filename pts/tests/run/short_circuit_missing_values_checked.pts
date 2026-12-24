@@ -89,3 +89,15 @@ attempt("a stale entry", () => {
   }
   return "a number";
 });
+attempt("an integer has no NaN", () => {
+  const levels: { level: i32 }[] = [];
+  const entry = levels[0];
+  let level = entry && entry.level;
+  level++;
+  return `${level}`;
+});
+function shownLength<T>(value: T | undefined, show: (value: T) => string): string {
+  return `${(value && show(value))?.length ?? -1}`;
+}
+attempt("a kept 1", () => shownLength(1, (n) => "n" + n));
+attempt("a kept 0 isn't an object", () => shownLength(0, (n) => "n" + n));

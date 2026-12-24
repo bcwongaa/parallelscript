@@ -1,0 +1,61 @@
+// tsc takes a T to be never falsy: `value && show(value)` is a `string | undefined` for a
+// `value: T | undefined`, though where T is a number, a string or a boolean it may be 0, "" or
+// false, which a local holds and passes on (H19c review 6, D-246).
+interface User { name: string; age: number }
+const ann: User = { name: "ann", age: 3 };
+
+function show<T>(value: T | undefined, f: (value: T) => string): string {
+  const shown = value && f(value);
+  return shown ? shown : "-";
+}
+console.log(show(0, (n) => "n" + n), show(2, (n) => "n" + n), show("", (s) => "s" + s), show(false, () => "b"), show(ann, (u) => u.name), show<User>(undefined, (u) => u.name));
+
+function describe<T>(value: T | undefined, f: (value: T) => string): void {
+  const shown = value && f(value);
+  console.log(shown, typeof shown, `${shown}`, shown === undefined, shown ?? "none", shown || "empty", !shown);
+  const copy = shown;
+  console.log(copy, "" + ((value && f(value)) ?? "none"));
+  if (shown !== undefined && typeof shown === "string") console.log(shown.length);
+  let later = value && f(value);
+  const read = (): unknown => later;
+  console.log(read());
+  later = "k";
+  console.log(read(), later.length);
+}
+describe(0, (n) => "n" + n);
+describe("", () => "z");
+describe(5, () => "five");
+describe(false, () => "r");
+
+function found<T>(value: T | undefined, f: (value: T) => User): void {
+  const user = value && f(value);
+  console.log(user ? user.name : "nobody");
+  if (user) {
+    const age = (): number => user.age;
+    console.log(age());
+  }
+}
+found(0, () => ann);
+found(1, () => ann);
+found("", () => ann);
+
+class Cell<T> {
+  value: T | undefined;
+  constructor(value?: T) { this.value = value; }
+  text(f: (value: T) => string): string {
+    const text = this.value && f(this.value);
+    return "" + text;
+  }
+}
+console.log(new Cell<number>(0).text((n) => "n" + n), new Cell<number>(1).text((n) => "n" + n), new Cell<number>().text((n) => "n" + n));
+
+function listed<T>(values: (T | null)[], f: (value: T) => string): string[] {
+  const out: string[] = [];
+  for (const value of values) {
+    const text = value && f(value);
+    if (text) out.push(text);
+    else out.push("-" + text);
+  }
+  return out;
+}
+console.log(listed([0, 1, null, 2], (n) => "n" + n), listed<string>(["", "a", null], (s) => s + s));

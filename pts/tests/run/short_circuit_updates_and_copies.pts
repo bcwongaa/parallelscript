@@ -1,0 +1,67 @@
+// A local that a `&&` may leave undefined: `++`, `--` and compound assignments make a number
+// of it, NaN for undefined, whether their value is used or not, and a copy of it holds what it
+// holds (H19c review 6, D-246).
+interface User { name: string; age: number; ratio: f32; level: i32 }
+const users: User[] = [{ name: "ann", age: 3, ratio: 0.5 as f32, level: 4 as i32 }];
+
+for (const i of [0, 5]) {
+  const u = users[i];
+  let k = u && u.age;
+  const before = k++;
+  console.log(before, k, ++k, k--, --k);
+  let n = u && u.age;
+  n += 2;
+  const m = (n *= 2);
+  console.log(n, m);
+  n = u && u.age;
+  n -= 1;
+  n |= 4;
+  console.log(n);
+  const step = (): number => ++n;
+  console.log(step(), step());
+  console.log((u && u.ratio) * 2, -(u && u.ratio));
+}
+
+const next = (): number => {
+  const u = users[0];
+  let k = u && u.age;
+  return ++k;
+};
+const xs = [1, 2, 3, 4, 5, 6];
+{
+  const u = users[0];
+  let k = u && u.age;
+  console.log(next(), xs[++k], xs[k++], xs[k - 5]);
+  let level = u && u.level;
+  console.log(level++, level, --level);
+}
+
+for (const i of [0, 5]) {
+  const u = users[i];
+  const name = u && u.name;
+  const same = name;
+  const either = i > 9 ? "z" : same;
+  const last = (i > 9 ? "x" : "") || either;
+  let kept = "a";
+  kept = same;
+  console.log(same, either, last, kept, typeof last, last === undefined, `${kept}`);
+}
+
+// a union that tsc narrowed to its number
+interface Counts { a: number | undefined; b?: i32; c: number | null }
+const counts: Counts = { a: 1, b: 2 as i32, c: 1.5 };
+if (counts.a !== undefined) {
+  const first = counts.a++;
+  console.log(first, counts.a, ++counts.a);
+}
+if (counts.b) console.log(counts.b++, counts.b, --counts.b);
+if (counts.c !== null) console.log(counts.c--, counts.c);
+
+// a fraction next to an integer that may be missing makes a number
+const orHalf = (x: i32 | undefined): number => x ?? 1.5;
+const orQuarter = (x: u8 | undefined): number => x || 0.25;
+console.log(orHalf(undefined), orHalf(3 as i32), orQuarter(undefined), orQuarter(0 as u8), orQuarter(9 as u8));
+for (const x of [undefined, 0 as i32, 3 as i32] as (i32 | undefined)[]) {
+  const kept = x ?? 2.5;
+  console.log(x && 2.5, x || 2.5, kept, kept + 1);
+}

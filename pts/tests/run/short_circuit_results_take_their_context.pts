@@ -1,0 +1,44 @@
+// A function whose result tsc infers without the undefined that a `&&` keeps gives it to a
+// context that takes it: an optional parameter's or a union's function type, a promise's or a
+// generator's, and `resolve` (H19c review 6, D-246).
+interface User { name: string; age: number; admin: boolean; tags: string[] }
+const users: User[] = [{ name: "ann", age: 3, admin: true, tags: ["t"] }];
+type Name = (i: number) => string | undefined;
+
+const optional = (f?: Name): void => { if (f) console.log(f(0), f(5)); };
+optional((i) => { const u = users[i]; return u && u.name; });
+const nullable = (f: Name | null): void => { if (f) console.log(f(0), f(5)); };
+nullable((i) => { const u = users[i]; return u && u.name; });
+const either = (f: Name | string): void => console.log(typeof f === "string" ? f : f(5));
+either((i) => { const u = users[i]; return u && u.name; });
+either("a name");
+const required = (f: Name): void => console.log(f(0), f(5));
+required((i) => { const u = users[i]; return u && u.name; });
+
+const later: (i: number) => Promise<string | undefined> = async (i) => { const u = users[i]; return u && u.name; };
+console.log(await later(0), await later(5));
+const anything: (i: number) => Promise<unknown> = async (i) => { const u = users[i]; return u && u.age; };
+console.log(await anything(0), await anything(5));
+const run = async (f: (i: number) => Promise<string | undefined> | string | undefined): Promise<void> => console.log(await f(0), await f(5));
+await run(async (i) => { const u = users[i]; return u && u.name; });
+const service: { find(i: number): Promise<string | undefined> } = {
+  async find(i) { const u = users[i]; return u && u.name; },
+};
+console.log(await service.find(0), await service.find(5));
+
+const names: () => Generator<string | undefined> = function* () {
+  for (const i of [0, 5]) {
+    const u = users[i];
+    yield u && u.name;
+  }
+};
+console.log([...names()]);
+
+const missing = users[5];
+if (!missing) console.log("missing");
+console.log(await new Promise<string | undefined>((resolve) => resolve(missing && missing.name)));
+console.log((await new Promise<boolean>((resolve) => { resolve(missing && missing.admin); })) ? "admin" : "not an admin");
+
+// predicates take any result, an optional chain's undefined too
+console.log([0, 5].filter((i) => { const u = users[i]; const tags = u && u.tags; return tags?.length; }));
+console.log([0, 5].filter((i) => { const u = users[i]; return u?.admin && u.age; }));

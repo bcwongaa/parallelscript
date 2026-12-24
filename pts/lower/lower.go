@@ -3713,7 +3713,9 @@ func (l *lowerer) increment(node *ast.Node, operand *ast.Node, operator ast.Kind
 	}
 	if u, ok := t.(*ir.Union); ok { // a union that tsc narrowed to its numeric member here
 		if n := l.irType(l.typeAt(operand), operand); n != nil && ir.IsNumeric(n) && u.Has(n) {
-			return l.readAndStore(target, func(target place) ir.Expr { return l.unionIncrement(target, n, operand, op, postfix) })
+			return l.readAndStore(target, func(target place) ir.Expr {
+				return l.unionIncrement(target, n, operand, op, postfix, l.isDiscarded(node))
+			})
 		}
 	}
 	if !ir.IsNumeric(t) {
@@ -3728,7 +3730,7 @@ func (l *lowerer) increment(node *ast.Node, operand *ast.Node, operator ast.Kind
 // unionIncrement is ++ or -- (op) on target, a place of a union that tsc narrowed to its
 // member n at operand. Its value is a number, as in JS, whatever the place holds: undefined
 // that a `&&` kept is NaN (D-246), or a TypeError where n has none.
-func (l *lowerer) unionIncrement(target place, n ir.Type, operand *ast.Node, op ir.BinaryOp, postfix bool) ir.Expr {
+func (l *lowerer) unionIncrement(target place, n ir.Type, operand *ast.Node, op ir.BinaryOp, postfix, discarded bool) ir.Expr {
 	read := l.narrowed(operand, target.read())
 	switch {
 	case read == nil:
@@ -3740,12 +3742,12 @@ func (l *lowerer) unionIncrement(target place, n ir.Type, operand *ast.Node, op 
 			return nil
 		}
 	}
+	if discarded {
+		return target.store(l.convert(&ir.Binary{Op: op, X: read, Y: one(n)}, target.valueType(), operand), false)
+	}
 	old := l.newLocal("old", n)
 	next := &ir.Binary{Op: op, X: &ir.LocalRef{Local: old}, Y: one(n)}
 	stored := l.convert(next, target.valueType(), operand)
-	if stored == nil {
-		return nil
-	}
 	var result ir.Expr = next
 	if postfix {
 		result = &ir.LocalRef{Local: old}

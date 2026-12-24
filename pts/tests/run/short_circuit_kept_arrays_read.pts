@@ -1,0 +1,34 @@
+// An array of a narrower type that `??` or `||` keeps, or a const array of the enclosing code,
+// may be copied where it is only read: no one can tell (D-094, H19c review 6).
+interface Leaf { value: number }
+interface Named extends Leaf { name: string }
+const named = (yes: boolean): Named[] | undefined => (yes ? [{ value: 1, name: "a" }, { value: 2, name: "b" }] : undefined);
+const leaves: Leaf[] = [{ value: 5 }];
+
+for (const yes of [true, false]) {
+  let total = 0;
+  for (const leaf of named(yes) ?? leaves) total += leaf.value;
+  for (const leaf of named(yes) || leaves) total += leaf.value;
+  console.log(total, (named(yes) ?? leaves).length, (named(yes) || leaves).map((leaf) => leaf.value));
+  console.log([...(named(yes) ?? leaves)].length, (named(yes) ?? leaves)[0].value, (named(yes) || leaves).some((leaf) => leaf.value > 2));
+}
+
+const words = ["a", "b"];
+function main(): void {
+  const list: (string | null)[] = words;
+  console.log(list.length, list[1]);
+}
+main();
+main();
+const pair: Named[] = [{ value: 7, name: "c" }];
+function sum(): number {
+  let total = 0;
+  for (const leaf of pair as Leaf[]) total += leaf.value;
+  return total;
+}
+console.log(sum() + sum());
+const defaults = [{ value: 4, name: "d" }];
+function get(): readonly Leaf[] {
+  return defaults;
+}
+console.log(get().length, get()[0].value);

@@ -570,18 +570,14 @@ func (l *lowerer) isWrittenShortCircuit(symbol *ast.Symbol, seen map[*ast.Symbol
 
 // returnsMissing reports whether fn, a function expression whose type leaves it to tsc to
 // infer its result, may return an undefined the inferred type leaves out (missingSources)
-// to a context that takes any result (`users.filter((id) => { const u = byId[id]; return u
-// && u.age; })`, whose predicate returns unknown).
+// to a context that takes it: any result (`users.filter((id) => { const u = byId[id]; return
+// u && u.age; })`, whose predicate returns unknown), or undefined (`run(f?: (i: number) =>
+// string | undefined)`, whose type is a union that gives fn no shape).
 func (l *lowerer) returnsMissing(fn *ast.Node) bool {
-	if fn.Type() != nil || ast.GetFunctionFlags(fn) != ast.FunctionFlagsNormal {
+	if ast.GetFunctionFlags(fn) != ast.FunctionFlagsNormal {
 		return false
 	}
-	contextual := l.contextualType(fn)
-	if contextual == nil {
-		return false
-	}
-	signatures := l.checker.GetSignaturesOfType(l.checker.GetNonNullableType(contextual), checker.SignatureKindCall)
-	if len(signatures) != 1 || l.checker.GetReturnTypeOfSignature(signatures[0]).Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) == 0 {
+	if result := l.resultOfContext(fn); result == nil || result.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) == 0 && !mayHoldUndefined(result) {
 		return false
 	}
 	mayBeMissing := func(value *ast.Node) bool {
