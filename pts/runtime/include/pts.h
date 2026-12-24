@@ -144,7 +144,7 @@ typedef struct pts_method {
   pts_function function; /* takes the object as a pts_object * first (D-036) */
   pts_field_kind result; /* what a getter returns, or a setter takes, for reads and writes through `any` (D-070) */
   const struct pts_check *check; /* its declared type, as pts_field.check (D-072) */
-  pts_dynamic_method dynamic;    /* a method's dynamic entry, in a program that uses `any` (D-074) */
+  pts_dynamic_method dynamic;    /* a method's dynamic entry, in a program that uses `any` (D-074); an accessor's, always */
   const struct pts_check *signature; /* a method's function type, after `this` (D-075) */
 } pts_method;
 
@@ -1242,10 +1242,10 @@ bool pts_check_same(const pts_check *a, const pts_check *b);
 bool pts_check_implies(const pts_check *sub, const pts_check *super);
 /* The value to store for value written to a place of the given kind declared check (D-072): value, or value converted to an object type; TypeError if it doesn't fit. */
 pts_value pts_storable(pts_field_kind kind, const pts_check *check, pts_value value, const char *name, const pts_type *type);
-/* Calls a setter whose argument is of the given kind with value, which is of its type. */
-void pts_call_setter(pts_function setter, pts_field_kind kind, pts_object *object, pts_value value);
-/* Calls a getter whose result is of the given kind, as its C function returns it, and gives the result as a dynamic value. */
-pts_value pts_call_getter(pts_function getter, pts_field_kind kind, pts_object *object);
+/* Calls a setter with value, which is of its type. */
+static inline void pts_call_setter(const pts_method *setter, pts_object *object, pts_value value) { setter->dynamic(object, 1, &value); }
+/* Calls a getter and gives its result as a dynamic value. */
+static inline pts_value pts_call_getter(const pts_method *getter, pts_object *object) { return getter->dynamic(object, 0, NULL); }
 
 /* A value from `any` that isn't of the type expected where it goes. */
 _Noreturn void pts_throw_type_mismatch(pts_value value, const char *expected);

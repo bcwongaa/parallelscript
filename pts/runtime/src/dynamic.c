@@ -232,27 +232,6 @@ static const pts_field *field_named(const pts_type *type, const char *name) {
   return NULL;
 }
 
-pts_value pts_call_getter(pts_function getter, pts_field_kind kind, pts_object *object) {
-#define CALL(T) ((T(*)(pts_object *))getter)(object)
-  switch (kind) {
-  case PTS_FIELD_NUMBER: return pts_value_from_number(CALL(double));
-  case PTS_FIELD_F32: return pts_value_from_number(CALL(float));
-  case PTS_FIELD_BOOL: return pts_value_from_bool(CALL(bool));
-  case PTS_FIELD_STRING:
-  case PTS_FIELD_OBJECT: return pts_value_from_object(CALL(void *));
-  case PTS_FIELD_I8: return pts_value_from_number(CALL(int8_t));
-  case PTS_FIELD_I16: return pts_value_from_number(CALL(int16_t));
-  case PTS_FIELD_I32: return pts_value_from_number(CALL(int32_t));
-  case PTS_FIELD_I64: return pts_value_from_i64(CALL(int64_t));
-  case PTS_FIELD_U8: return pts_value_from_number(CALL(uint8_t));
-  case PTS_FIELD_U16: return pts_value_from_number(CALL(uint16_t));
-  case PTS_FIELD_U32: return pts_value_from_number(CALL(uint32_t));
-  case PTS_FIELD_U64: return pts_value_from_u64(CALL(uint64_t));
-  default: return CALL(pts_value);
-  }
-#undef CALL
-}
-
 /* A method read through `any` (D-075): a closure that calls it on the object it was read from, through its dynamic entry. */
 typedef struct bound_method {
   pts_closure closure;
@@ -329,7 +308,7 @@ static pts_value object_get(pts_object *object, pts_value key) {
   }
   int64_t getter = method_named(type, name, PTS_GETTER);
   if (getter >= 0) {
-    return pts_call_getter(type->methods[getter].function, type->methods[getter].result, object);
+    return pts_call_getter(&type->methods[getter], object);
   }
   int64_t method = method_named(type, name, PTS_METHOD);
   if (method >= 0) {
@@ -547,42 +526,6 @@ pts_value pts_storable(pts_field_kind kind, const pts_check *check, pts_value va
   return value;
 }
 
-void pts_call_setter(pts_function setter, pts_field_kind kind, pts_object *object, pts_value value) {
-  union {
-    double number;
-    float f32;
-    bool boolean;
-    void *pointer;
-    int8_t i8;
-    int16_t i16;
-    int32_t i32;
-    int64_t i64;
-    uint8_t u8;
-    uint16_t u16;
-    uint32_t u32;
-    uint64_t u64;
-  } argument = {0};
-  pts_store_value_in_slot(kind, &argument, value);
-#define SET(T, member) ((void (*)(pts_object *, T))setter)(object, argument.member); return
-  switch (kind) { /* the argument in the setter's C type */
-  case PTS_FIELD_NUMBER: SET(double, number);
-  case PTS_FIELD_F32: SET(float, f32);
-  case PTS_FIELD_BOOL: SET(bool, boolean);
-  case PTS_FIELD_STRING:
-  case PTS_FIELD_OBJECT: SET(void *, pointer);
-  case PTS_FIELD_I8: SET(int8_t, i8);
-  case PTS_FIELD_I16: SET(int16_t, i16);
-  case PTS_FIELD_I32: SET(int32_t, i32);
-  case PTS_FIELD_I64: SET(int64_t, i64);
-  case PTS_FIELD_U8: SET(uint8_t, u8);
-  case PTS_FIELD_U16: SET(uint16_t, u16);
-  case PTS_FIELD_U32: SET(uint32_t, u32);
-  case PTS_FIELD_U64: SET(uint64_t, u64);
-  default: ((void (*)(pts_object *, pts_value))setter)(object, value); return;
-  }
-#undef SET
-}
-
 /* Writes a field or calls a setter; returns the value stored or passed, a copy if converting made one. */
 static pts_value object_set(pts_object *object, pts_value key, pts_value value) {
   const pts_type *type = object->type;
@@ -599,9 +542,9 @@ static pts_value object_set(pts_object *object, pts_value key, pts_value value) 
   }
   int64_t setter = method_named(type, name, PTS_SETTER);
   if (setter >= 0) {
-    pts_field_kind kind = type->methods[setter].result;
-    pts_value passed = pts_storable(kind, type->methods[setter].check, value, name, type);
-    pts_call_setter(type->methods[setter].function, kind, object, passed);
+    const pts_method *accessor = &type->methods[setter];
+    pts_value passed = pts_storable(accessor->result, accessor->check, value, name, type);
+    pts_call_setter(accessor, object, passed);
     return passed;
   }
   if (method_named(type, name, PTS_GETTER) >= 0) {

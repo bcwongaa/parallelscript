@@ -1273,7 +1273,12 @@ func (e *emitter) fromUnion(x *ir.FromUnion) string {
 	if x.X.Type() == ir.Value && x.To != ir.Value {
 		return e.fromValue(value, x.To)
 	}
-	switch t := x.To; {
+	return e.unboxed(value, x.To)
+}
+
+// unboxed is value, a pts_value known to hold a value of type t, as t's C type.
+func (e *emitter) unboxed(value string, t ir.Type) string {
+	switch {
 	case t == ir.Number:
 		return "pts_value_as_number(" + value + ")"
 	case t == ir.I64:

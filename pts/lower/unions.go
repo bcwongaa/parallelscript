@@ -209,9 +209,10 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 // narrowedUnionRead is x, a value of a union read at node, as narrow, the member or smaller
 // union tsc narrowed it to there.
 func (l *lowerer) narrowedUnionRead(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr {
-	if !isCheckedClass(narrow) && l.mayHaveChanged(node) {
+	if !isCheckedClass(narrow) && (l.mayHaveChanged(node) || l.predicateNarrows(node)) {
 		// Its value is checked as a dynamic value is (D-089, D-140): a tuple's or an object
-		// type's too, whose narrowed read isn't (H11b review round 1).
+		// type's too, whose narrowed read isn't (H11b review round 1); and a variable's that a
+		// type predicate narrowed, which may lie (C321).
 		return &ir.FromUnion{X: box(x), To: narrow}
 	}
 	return &ir.FromUnion{X: x, To: narrow}

@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"slices"
+
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
 )
@@ -32,11 +34,26 @@ type testedRead struct {
 // function's start, and from a closure's start to where the closure was made, and answers
 // true where the graph is too large to follow.
 func (l *lowerer) testsValues(node *ast.Node) bool {
+	read := &testedRead{self: l.readSymbol(node), related: l.relatedSymbols(node)}
+	return anyFlow(node, func(flow *ast.FlowNode) bool {
+		switch {
+		case flow.Flags&ast.FlowFlagsCondition != 0:
+			return l.comparesValues(flow.Node, read, 0)
+		case flow.Flags&ast.FlowFlagsSwitchClause != 0:
+			return l.switchComparesValues(flow.Node.AsFlowSwitchClauseData().SwitchStatement, read)
+		}
+		return false
+	})
+}
+
+// anyFlow reports whether found holds for a node of tsc's flow graph on a way to node: back
+// to its function's start, and from a closure's start to where the closure was made. It is
+// true where the graph is too large to follow.
+func anyFlow(node *ast.Node, found func(*ast.FlowNode) bool) bool {
 	data := node.FlowNodeData()
 	if data == nil || data.FlowNode == nil {
 		return false
 	}
-	read := &testedRead{self: l.readSymbol(node), related: l.relatedSymbols(node)}
 	seen := map[*ast.FlowNode]bool{}
 	pending := []*ast.FlowNode{data.FlowNode}
 	for len(pending) > 0 {
@@ -48,16 +65,10 @@ func (l *lowerer) testsValues(node *ast.Node) bool {
 		if seen[flow] = true; len(seen) > maxFlowNodes {
 			return true
 		}
-		switch {
-		case flow.Flags&ast.FlowFlagsCondition != 0:
-			if l.comparesValues(flow.Node, read, 0) {
-				return true
-			}
-		case flow.Flags&ast.FlowFlagsSwitchClause != 0:
-			if l.switchComparesValues(flow.Node.AsFlowSwitchClauseData().SwitchStatement, read) {
-				return true
-			}
-		case flow.Flags&ast.FlowFlagsStart != 0:
+		if found(flow) {
+			return true
+		}
+		if flow.Flags&ast.FlowFlagsStart != 0 {
 			if container := flow.Node; container != nil && container.FlowNodeData() != nil {
 				pending = append(pending, container.FlowNodeData().FlowNode) // a closure: where it was made
 			}
@@ -72,6 +83,57 @@ func (l *lowerer) testsValues(node *ast.Node) bool {
 		pending = append(pending, flow.Antecedent)
 	}
 	return false
+}
+
+// predicateNarrows reports whether a type predicate's call (`isText(v)`, `assertText(v)`)
+// may have narrowed node, a read of a variable. Nothing checks what a predicate answers, so
+// the variable may hold a value the predicate's type leaves out (C321). It errs on the side
+// of true: any such call on the way to node that mentions the variable counts, wherever it
+// is in its condition.
+func (l *lowerer) predicateNarrows(node *ast.Node) bool {
+	read := &testedRead{self: l.readSymbol(node), related: l.relatedSymbols(node)}
+	return anyFlow(node, func(flow *ast.FlowNode) bool {
+		switch {
+		case flow.Flags&(ast.FlowFlagsCondition|ast.FlowFlagsCall) != 0:
+			return l.callsPredicate(flow.Node, read, 0)
+		case flow.Flags&ast.FlowFlagsSwitchClause != 0: // `switch (true)`, whose cases are the tests
+			statement := flow.Node.AsFlowSwitchClauseData().SwitchStatement
+			return ast.SkipParentheses(statement.Expression()).Kind == ast.KindTrueKeyword && l.callsPredicate(statement.AsSwitchStatement().CaseBlock, read, 0)
+		}
+		return false
+	})
+}
+
+// callsPredicate reports whether expression, or a const condition it names, calls a type
+// predicate on an argument that mentions read's variables. Array.isArray, which tells the
+// truth, doesn't count.
+func (l *lowerer) callsPredicate(expression *ast.Node, read *testedRead, depth int) bool {
+	found := false
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
+		switch {
+		case found:
+		case node.Kind == ast.KindCallExpression && l.narrowsByPredicate(node, read):
+			found = true
+		case node.Kind == ast.KindIdentifier && depth < maxAliasDepth:
+			if initializer := aliasedCondition(l.checker.GetSymbolAtLocation(node)); initializer != nil {
+				found = l.callsPredicate(initializer, read, depth+1)
+			}
+		default:
+			node.ForEachChild(visit)
+		}
+		return found
+	}
+	visit(expression)
+	return found
+}
+
+// narrowsByPredicate reports whether call is a type predicate's on an argument that
+// mentions read's variables.
+func (l *lowerer) narrowsByPredicate(call *ast.Node, read *testedRead) bool {
+	return !l.isArrayStatic(ast.SkipParentheses(call.Expression()), "isArray") && slices.ContainsFunc(call.Arguments(), func(argument *ast.Node) bool {
+		return l.isPredicateArgument(call, argument) && l.mentions(argument, read, 0)
+	})
 }
 
 // maxAliasDepth bounds how many aliases (`const isAdd = a.kind === "add"`, `const kind =
