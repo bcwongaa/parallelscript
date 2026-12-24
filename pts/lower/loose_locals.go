@@ -339,6 +339,17 @@ func (l *lowerer) ownLooseness(symbol *ast.Symbol) (bool, []*ast.Symbol) {
 	if (tested || declaredWithUndefined) && l.readsElement(symbol.ValueDeclaration) {
 		return true, nil
 	}
+	if !declaredWithUndefined && symbol.ValueDeclaration.Kind == ast.KindVariableDeclaration {
+		var sources []*ast.Symbol
+		for _, value := range l.writtenValues(symbol) {
+			missing, loose := l.writesShortCircuit(value)
+			if missing {
+				return true, nil
+			}
+			sources = append(sources, loose...)
+		}
+		return false, sources
+	}
 	if !l.narrowsByWrites(symbol) {
 		return false, nil
 	}
@@ -599,6 +610,9 @@ func (l *lowerer) placeType(node *ast.Node) ir.Type {
 	}
 	switch node.Parent.Kind {
 	case ast.KindArrayLiteralExpression:
+		if l.iteratedWithUndefined(node.Parent) {
+			return ir.Value // made to hold undefined
+		}
 		if contextual := l.contextualType(node.Parent); contextual == nil || !checker.IsTupleType(contextual) && !l.checker.IsArrayType(contextual) {
 			return nil // a literal made as its own type (`console.log([k, v])`'s string[]), not its context's
 		}
@@ -739,6 +753,25 @@ func (l *lowerer) looseValue(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr 
 		return &ir.FromUnion{X: box(x), To: t} // a dynamic value's checked conversion
 	}
 	return &ir.FromUnion{X: x, To: t}
+}
+
+// looseUse is x, the union that symbol, a loose local, holds, as the read node of it, which
+// tsc types narrow, uses it: undefined as it is where undefined goes (an optional property,
+// `unknown`, an argument) or is tested for, and else a checked read. One that is loose
+// because of a `&&` reads as the `&&` would (D-246).
+func (l *lowerer) looseUse(x ir.Expr, narrow ir.Type, node *ast.Node, symbol *ast.Symbol) ir.Expr {
+	shortCircuit := l.holdsShortCircuit(symbol)
+	switch {
+	case !shortCircuit && l.goesWhereUndefinedGoes(node):
+		return l.looseValue(x, narrow, node)
+	case l.isTestedOperand(node):
+		return x
+	case shortCircuit && l.takesFalsy(node, ir.Undefined):
+		return l.looseValue(x, narrow, node)
+	case shortCircuit && holdsMember(narrow, ir.Bool) && isUnion(x.Type()):
+		return missingAsFalse(x, narrow, []ir.Type{ir.Undefined})
+	}
+	return l.looseRead(x, narrow, node)
 }
 
 // looseRead is the use of a loose local, x, where tsc gives it the type narrow: checked,

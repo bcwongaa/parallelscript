@@ -100,7 +100,36 @@ func (l *lowerer) arrayLiteral(node *ast.Node) ir.Expr {
 	if arrayType == nil {
 		return nil
 	}
-	return l.arrayLiteralOf(node, arrayType.(*ir.Array))
+	made := arrayType.(*ir.Array)
+	if l.iteratedWithUndefined(node) {
+		made = l.arrayOf(l.withUndefined(made.Elem))
+	}
+	return l.arrayLiteralOf(node, made)
+}
+
+// iteratedWithUndefined reports whether an array literal goes where an iterable of a type
+// with undefined does, which gives the literal no array type to take, and has an element
+// that may be an undefined tsc doesn't know of: `new Set<string | undefined>([user &&
+// user.name])`, whose string[] literal must hold it.
+func (l *lowerer) iteratedWithUndefined(literal *ast.Node) bool {
+	contextual := l.contextualType(literal)
+	if contextual == nil || l.checker.IsArrayType(contextual) || !slices.ContainsFunc(literal.AsArrayLiteralExpression().Elements.Nodes, l.mayBeMissing) {
+		return false
+	}
+	contextual = l.checker.GetNonNullableType(contextual)
+	members := []*checker.Type{contextual}
+	if contextual.Flags()&checker.TypeFlagsUnion != 0 {
+		members = contextual.Types()
+	}
+	return slices.ContainsFunc(members, func(t *checker.Type) bool {
+		if l.checker.IsArrayType(t) {
+			return mayHoldUndefined(l.checker.GetElementTypeOfArrayType(t))
+		}
+		if t.ObjectFlags()&checker.ObjectFlagsReference == 0 || t.Symbol() == nil || t.Symbol().Name != "Iterable" {
+			return false
+		}
+		return mayHoldUndefined(l.checker.GetTypeArguments(t)[0])
+	})
 }
 
 // arrayLiteralOf lowers an array literal to a new array of type array, or reports why it
@@ -254,6 +283,9 @@ func (l *lowerer) arrayElementOperands(node *ast.Node) (ir.Expr, ir.Expr) {
 	index := l.expression(access.ArgumentExpression)
 	if array == nil || index == nil {
 		return nil, nil
+	}
+	if index.Type() == ir.Value && l.hasTypeFlags(access.ArgumentExpression, checker.TypeFlagsNumberLike) {
+		return array, l.checkedConversion(index, ir.Number, access.ArgumentExpression) // `xs[(yield) + 1]`
 	}
 	if !ir.IsNumeric(index.Type()) {
 		l.notSupportedYet(access.ArgumentExpression, fmt.Sprintf("indexing an array with a %s is", index.Type()))

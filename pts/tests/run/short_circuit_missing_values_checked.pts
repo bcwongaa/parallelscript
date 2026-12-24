@@ -1,0 +1,58 @@
+// no-diff: a boolean holds false where JS has undefined, and a place that requires another type throws D-090's TypeError (D-246)
+// What `a && b` does with an undefined that tsc doesn't know of where its place can't hold
+// it (H19c, D-246): a boolean is false, which is as falsy; anything else throws.
+interface User {
+  name: string;
+  age: number;
+  admin: boolean;
+}
+const users: Record<string, User> = {};
+
+function attempt(label: string, f: () => unknown): void {
+  try {
+    console.log(label, f());
+  } catch (e) {
+    console.log(label, `${e}`);
+  }
+}
+
+function isAdmin(id: string): boolean {
+  const u = users[id];
+  return u && u.admin;
+}
+const isAdult = (id: string) => {
+  const u = users[id];
+  return u && u.age > 17 && u.admin;
+};
+async function isAdminLater(id: string): Promise<boolean> {
+  const u = users[id];
+  return u && u.admin;
+}
+class Badge {
+  shown: boolean;
+  constructor(id: string) {
+    const u = users[id];
+    this.shown = u && u.admin;
+  }
+}
+const describe = (admin: boolean): string => (admin ? "admin" : "user");
+
+console.log(isAdmin("bob"), isAdult("bob"), await isAdminLater("bob"), new Badge("bob").shown);
+attempt("argument", () => { const u = users["bob"]; return describe(u && u.admin); });
+attempt("boolean elements", () => { const u = users["bob"]; const flags: boolean[] = [u && u.admin]; return flags; });
+
+const nameOf = (id: string): string => {
+  const u = users[id];
+  return u && u.name;
+};
+const inferredName = (id: string) => {
+  const u = users[id];
+  return u && u.name;
+};
+const lengthOf = (s: string): number => s.length;
+attempt("declared result", () => nameOf("bob"));
+attempt("inferred result", () => inferredName("bob"));
+attempt("parameter", () => { const u = users["bob"]; return lengthOf(u && u.name); });
+attempt("literal of its own type", () => { const u = users["bob"]; return JSON.stringify({ name: u && u.name }); });
+attempt("a use of the local", () => { const u = users["bob"]; const name = u && u.name; return name.length; });
+attempt("a mapped array", () => ["bob"].map((id) => { const u = users[id]; return u && u.name; }));

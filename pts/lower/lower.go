@@ -3050,7 +3050,7 @@ func (l *lowerer) elementEquality(op ir.BinaryOp, loose bool, element *ast.Node,
 	if s == nil || t == nil {
 		return nil
 	}
-	if !elementFirst && !isPure(t) {
+	if !elementFirst && !(isPure(s) && isPure(i)) { // the element's own operands may assign what other reads
 		left := l.newLocal("left", ir.String)
 		var equals ir.Expr = &ir.CallBuiltin{Builtin: ir.StringElementEquals, Args: []ir.Expr{s, i, &ir.LocalRef{Local: left}}}
 		if op == ir.Ne {
@@ -3156,6 +3156,9 @@ func (l *lowerer) operation(node *ast.Node, op ir.BinaryOp, x ir.Expr, y ir.Expr
 		if result, ok := l.dynamicOperation(node, op, x, y); ok {
 			return result
 		}
+	}
+	if (op == ir.Eq || op == ir.Ne) && (isUnion(x.Type()) || isUnion(y.Type())) {
+		return unionEquality(op, x, y)
 	}
 	if n, ok := l.info.OperandType(node); ok {
 		x, y = l.convert(x, numericTypes[n], left), l.convert(y, numericTypes[n], right)
@@ -3723,14 +3726,10 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 		return l.logicalWithDeadRight(node, op, left, trap)
 	}
 	if isDiscarded(node) {
-		x, y := l.expression(left), l.expression(right)
-		if x == nil || y == nil {
+		cond, y := l.condition(left), l.expression(right)
+		if cond == nil || y == nil {
 			return nil
 		}
-		if op == ir.And && neverFalsy(x.Type()) {
-			return &ir.Sequence{X: x, Y: y}
-		}
-		cond := truthOf(x)
 		if op == ir.Or {
 			cond = &ir.Unary{Op: ir.Not, X: cond}
 		}
@@ -3743,35 +3742,30 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 		}
 		return &ir.Logical{Op: op, X: box(x), Y: box(y)}
 	}
-	loose := l.isLooseIdentifier(left) || l.isMatchElement(ast.SkipParentheses(left)) // a union of its type and undefined (D-090, D-133)
-	if op == ir.And && !loose && !l.involvesUnion(node, left, right) && neverFalsy(l.irType(l.typeAt(left), left)) {
-		x, y := l.expression(left), l.expression(right) // `obj && test` is test, after obj (D-089)
-		if x == nil || y == nil {
-			return nil
-		}
+	union := l.isLooseIdentifier(left) || l.isMatchElement(ast.SkipParentheses(left)) || // a union of its type and undefined (D-090, D-133)
+		l.involvesUnion(node, left, right)
+	x, y := l.expression(left), l.expression(right)
+	if x == nil || y == nil {
+		return nil
+	}
+	if op == ir.Or && neverFalsy(x.Type()) && x.Type() != y.Type() {
+		return x // `obj || other` is obj, whatever other is
+	}
+	if op == ir.And && !union && neverFalsy(l.irType(l.typeAt(left), left)) { // `obj && test` is test, after obj (D-089)
 		if neverFalsy(x.Type()) {
 			return &ir.Sequence{X: x, Y: y}
 		}
-		// A stale-narrowed reference kept as its union or ir.Value by testsAnyValue may now
-		// be null or undefined, so test it at run time without leaking ir.Value to typed
-		// consumers.
-		base := y.Type()
-		if base == ir.Void {
+		// a narrowed read that may be null or undefined since: tested when it runs
+		if y.Type() == ir.Void {
 			y = &ir.Sequence{X: y, Y: &ir.UndefinedConst{}}
-			base = ir.Undefined
 		}
-		result := l.shortCircuitAndResult(node, x.Type(), base)
-		return l.unionLogicalResult(node, op, x, y, result, right)
+		return l.unionLogicalAs(node, op, x, y, y.Type(), right)
 	}
-	if loose || l.involvesUnion(node, left, right) || l.mayLowerAsDynamicLeft(left) {
-		x, y := l.expression(left), l.expression(right)
-		if x == nil || y == nil {
-			return nil
-		}
+	narrowedDynamic := x.Type() == ir.Value && !l.isDynamicSource(left) && !l.holdsInstanceofDynamicValue(left) // converted to what tsc narrowed it to
+	if union || narrowedDynamic || isUnion(x.Type()) || isUnion(y.Type()) {
 		return l.unionLogical(node, op, x, y, right)
 	}
-	x, y := l.sameType(node, left, right)
-	if x == nil {
+	if x, y = l.sameTypeOf(node, left, right, x, y, false, false); x == nil {
 		return nil
 	}
 	return &ir.Logical{Op: op, X: x, Y: y}
@@ -3903,6 +3897,12 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 	if x == nil || y == nil {
 		return nil, nil
 	}
+	return l.sameTypeOf(node, a, b, x, y, deadX, deadY)
+}
+
+// sameTypeOf is sameType for the lowered operands x and y; deadX and deadY are for one that
+// an instance's type arguments make dead.
+func (l *lowerer) sameTypeOf(node, a, b *ast.Node, x, y ir.Expr, deadX, deadY bool) (ir.Expr, ir.Expr) {
 	if !deadX && !deadY && x.Type() != y.Type() && l.takesOperandsUndefined(node, a, b) {
 		// A loose local's undefined where undefined goes (`out.push(c ? "none" : v)` to an
 		// unknown[]), or an element that isn't there where any value goes (`const u: unknown
@@ -3912,6 +3912,16 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 				return nil, nil
 			}
 			return x, y
+		}
+	}
+	if !deadX && !deadY && (isUnion(x.Type()) || isUnion(y.Type())) { // an undefined that a `&&` in an operand kept, where node's place takes it
+		if t := l.irTypeOrNone(l.typeAt(node), node); t != nil {
+			if wide := l.withFalsyOf(l.withFalsyOf(t, x.Type(), node), y.Type(), node); wide != t {
+				if x, y = l.convert(x, wide, a), l.convert(y, wide, b); x == nil || y == nil {
+					return nil, nil
+				}
+				return x, y
+			}
 		}
 	}
 	if t := l.numericType(node); t != nil && !isNullish(x.Type()) && !isNullish(y.Type()) { // `c ? undefined : n` is a number | undefined
@@ -4257,7 +4267,7 @@ func (l *lowerer) concatenatesWithUndefined(node *ast.Node) bool {
 // mayBeMissing reports whether node may be undefined though tsc types it without: an
 // element read (D-015) or a loose local (D-090).
 func (l *lowerer) mayBeMissing(node *ast.Node) bool {
-	return l.isElementRead(node) || l.isLooseIdentifier(node)
+	return l.isElementRead(node) || l.isLooseIdentifier(node) || l.mayBeShortCircuited(node)
 }
 
 // concatenatesAsString reports whether every value of type t (of node) is a string or an

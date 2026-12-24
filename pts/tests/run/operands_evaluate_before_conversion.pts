@@ -1,0 +1,36 @@
+// Both operands are evaluated before either is converted, and the left one is read before
+// the right one runs (H19c): arithmetic on `any`, and equality with an element.
+const log: string[] = [];
+let held = 3;
+const dynamic: any = {
+  valueOf(): number {
+    log.push("valueOf");
+    return held;
+  },
+};
+const right = (): number => {
+  log.push("right");
+  held = 50;
+  return 2;
+};
+function flush(value: unknown): void {
+  console.log(value, log.join(" "));
+  log.length = 0;
+  held = 3;
+}
+flush(dynamic - right());
+flush(dynamic * right());
+flush(dynamic & right());
+flush(dynamic < right());
+flush(dynamic ** right());
+flush(dynamic + right());
+
+let letter = "a";
+const word = "ab";
+console.log(letter === word[(letter = "b", 1)], letter);
+let i = 0;
+console.log(word[i] === word[(i = 1, 0)], i);
+
+const nothing: any = null;
+const six: any = 6;
+console.log(5 * (six && nothing), 5 * (nothing || six), (six && nothing) | 1, -(nothing || six), -(six && nothing), 5 * (nothing ?? six));

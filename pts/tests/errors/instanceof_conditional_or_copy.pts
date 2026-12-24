@@ -1,0 +1,22 @@
+// `(yes ? k.items : k.more) || []` would copy the instance's array into an `any[]`, and a
+// push to the copy would miss the instance, as `k.items ?? []` would (D-218, H19c)
+interface Sized<T> {
+  first(): T | undefined;
+}
+class Keeper<T> implements Sized<T> {
+  items: T[] = [];
+  more: T[] | null = null;
+  first(): T | undefined {
+    return this.items[0];
+  }
+}
+function fill(k: Sized<number>, yes: boolean): void {
+  if (k instanceof Keeper) {
+    const all = (yes ? k.items : k.more) || [];
+    all.push(1);
+  }
+}
+const keeper = new Keeper<number>();
+fill(keeper, true);
+console.log(keeper.items.length);
+// error: PTS1001: using the object an `instanceof` narrowing holds as a dynamic value as a value[] where it may be changed or kept

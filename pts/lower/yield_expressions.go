@@ -218,10 +218,14 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 	if t == nil {
 		return nil, false
 	}
+	whenTrue, whenFalse := l.hoistedOperand(expr.WhenTrue), l.hoistedOperand(expr.WhenFalse)
+	if whenTrue == nil || whenFalse == nil {
+		return nil, false
+	}
+	t = l.withFalsyOf(l.withFalsyOf(t, whenTrue.value.Type(), node), whenFalse.value.Type(), node)
 	chosen := l.newLocal("chosen", t)
-	then, thenOK := l.hoistedBranch(expr.WhenTrue, chosen)
-	otherwise, otherwiseOK := l.hoistedBranch(expr.WhenFalse, chosen)
-	if !thenOK || !otherwiseOK {
+	then, otherwise := l.hoistedBranch(whenTrue, chosen), l.hoistedBranch(whenFalse, chosen)
+	if then == nil || otherwise == nil {
 		return nil, false
 	}
 	l.keepAs(node, chosen)
@@ -325,16 +329,17 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 		return l.hoistRightOnly(node, stmts, keptLeft, t)
 	}
 	if op == ast.KindAmpersandAmpersandToken {
-		t = l.shortCircuitAndResult(node, left.Type(), t)
+		t = l.withFalsyOf(t, left.Type(), node)
 	}
 	test := l.shortCircuitTest(op, expr.Left, left, unset)
-	chosen := l.newLocal("chosen", t)
-	then, ok := l.hoistedBranch(expr.Right, chosen)
-	if test == nil || !ok {
+	right := l.hoistedOperand(expr.Right)
+	if test == nil || right == nil {
 		return nil, false
 	}
-	result := l.keepShortCircuitValue(left, t, op == ast.KindAmpersandAmpersandToken, expr.Left)
-	if result == nil {
+	t = l.withFalsyOf(t, right.value.Type(), node)
+	chosen := l.newLocal("chosen", t)
+	then, result := l.hoistedBranch(right, chosen), l.keptOperand(op == ast.KindAmpersandAmpersandToken, left, t, expr.Left)
+	if then == nil || result == nil {
 		return nil, false
 	}
 	otherwise := &ir.Block{At: at, Stmts: []ir.Stmt{&ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: result}}}}
@@ -478,9 +483,13 @@ func (l *lowerer) keepEvaluated(node *ast.Node, read func() ir.Expr) ([]ir.Stmt,
 // the right side: `a ?? b` or `a || b` whose a is null or undefined, or `a && b` whose a
 // is never falsy. b is the value; a is only evaluated.
 func (l *lowerer) hoistRightOnly(node *ast.Node, stmts []ir.Stmt, keptLeft []ir.Stmt, t ir.Type) ([]ir.Stmt, bool) {
-	chosen := l.newLocal("chosen", t)
-	branch, ok := l.hoistedBranch(node.AsBinaryExpression().Right, chosen)
-	if !ok {
+	right := l.hoistedOperand(node.AsBinaryExpression().Right)
+	if right == nil {
+		return nil, false
+	}
+	chosen := l.newLocal("chosen", l.withFalsyOf(t, right.value.Type(), node))
+	branch := l.hoistedBranch(right, chosen)
+	if branch == nil {
 		return nil, false
 	}
 	at := l.pos(node)
@@ -569,7 +578,7 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 		}
 		return &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: x}}
 	}(stored)
-	keptVal := l.keepShortCircuitValue(value, t, expr.OperatorToken.Kind == ast.KindAmpersandAmpersandEqualsToken, node)
+	keptVal := l.keptOperand(expr.OperatorToken.Kind == ast.KindAmpersandAmpersandEqualsToken, value, t, node)
 	var assignKept ir.Stmt
 	if keptVal != nil {
 		assignKept = &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: keptVal}}
@@ -622,21 +631,35 @@ func storesNullish(x ir.Expr) ir.Expr {
 	return &ir.BoolConst{Value: false}
 }
 
-// hoistedBranch is a block that evaluates node, its yields included, into the local chosen.
-func (l *lowerer) hoistedBranch(node *ast.Node, chosen *ir.Local) (*ir.Block, bool) {
+// hoistedOperand is an operand that is evaluated in a branch of its own: the statements its
+// yields need and its value, nil if it fails (reported).
+type hoistedOperand struct {
+	node  *ast.Node
+	stmts []ir.Stmt
+	value ir.Expr
+}
+
+func (l *lowerer) hoistedOperand(node *ast.Node) *hoistedOperand {
 	stmts, ok := l.hoistYields(node)
 	if !ok {
-		return nil, false
+		return nil
 	}
 	x := l.expression(node)
 	if x == nil {
-		return nil, false
+		return nil
 	}
-	if x = l.convert(x, chosen.Type, node); x == nil {
-		return nil, false
+	return &hoistedOperand{node: node, stmts: stmts, value: x}
+}
+
+// hoistedBranch is a block that evaluates operand, its yields included, into chosen; nil
+// if its value doesn't convert (reported).
+func (l *lowerer) hoistedBranch(operand *hoistedOperand, chosen *ir.Local) *ir.Block {
+	x := l.convert(operand.value, chosen.Type, operand.node)
+	if x == nil {
+		return nil
 	}
-	at := l.pos(node)
-	return &ir.Block{At: at, Stmts: append(stmts, &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: x}})}, true
+	at := l.pos(operand.node)
+	return &ir.Block{At: at, Stmts: append(operand.stmts, &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: x}})}
 }
 
 // hoistedDiscardedBranch is a block that evaluates node, its yields included, when the

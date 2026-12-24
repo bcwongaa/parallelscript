@@ -1,0 +1,9 @@
+false false false false
+argument user
+boolean elements [ false ]
+declared result TypeError: Expected string, got undefined
+inferred result TypeError: Expected string, got undefined
+parameter TypeError: Expected string, got undefined
+literal of its own type TypeError: Expected string, got undefined
+a use of the local TypeError: Expected string, got undefined
+a mapped array TypeError: Expected string, got undefined

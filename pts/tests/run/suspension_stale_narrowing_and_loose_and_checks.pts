@@ -1,7 +1,8 @@
 // no-diff: PTS throws checked TypeError (D-140 / D-090) instead of JS's undefined
 // Stale narrowings of outer-declared variables across yield/await (R2) and falsy
-// loose locals in && / &&= (H2) must throw checked TypeError rather than SIGSEGV
-// or producing silent NaN.
+// loose locals in && / &&= (H2) must throw checked TypeError where they are used as
+// their type rather than SIGSEGV or producing silent NaN. Where the place takes the
+// undefined that && keeps it goes on, as in JS (D-246).
 const out: string[] = [];
 
 // 1. Module-scope let mutated while an async function is suspended (was SIGSEGV).
@@ -157,7 +158,8 @@ const g6 = looseAndAssignDiscarded();
 const s6 = g6.next();
 out.push("loose-aa-discard:" + s6.done + ":" + s6.value);
 
-// 7. Loose local string / number in && (with and without suspension; was SIGSEGV / NaN).
+// 7. Loose local string / number in && (with and without suspension; was SIGSEGV / NaN):
+// a member of the result throws, and the result itself is undefined.
 try {
   const xs: string[] = [];
   const [a] = xs;
@@ -300,7 +302,8 @@ try {
 }
 
 // 9. Review-1 F2: loose locals and regex match elements in && / &&= with union target
-// excluding undefined must throw checked TypeError (not SIGSEGV).
+// excluding undefined must throw checked TypeError (not SIGSEGV) where they are used as
+// one of its members; a local that holds the result is undefined until then.
 try {
   const xs: string[] = [];
   const [a] = xs;
@@ -408,18 +411,18 @@ console.log(out.join("\n"));
 // loose-aa-discard:true:undefined
 // loose-str-and-nosus:TypeError
 // loose-str-and-y:TypeError
-// loose-num-and-nosus:TypeError
-// loose-num-and-y:TypeError
+// loose-num-and-nosus:undefined
+// loose-num-and-y:undefined
 // stale-map-and-y:TypeError
 // stale-arr-and-nosus:TypeError
 // stale-getter-and-y:TypeError
 // stale-i32:TypeError
 // stale-void-nosus:TypeError:0
-// loose-and-union-nosus:TypeError
-// loose-and-union-y:TypeError
+// loose-and-union-nosus:undefined
+// loose-and-union-y:undefined
 // loose-and-union-a:TypeError
 // loose-and-obj-union-y:TypeError
-// loose-and-bool-union-y:TypeError
+// loose-and-bool-union-y:undefined
 // loose-aa-union-y:TypeError
-// match-and-union-y:TypeError
+// match-and-union-y:undefined
 // loose-and-getter-union-y:TypeError

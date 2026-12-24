@@ -1,0 +1,42 @@
+// What a yield resumes with is dynamic; where an operation on its type uses it (a member's
+// object, a callee, an index), it is checked to be of that type (H19c).
+function* strings(): Generator<number, void, string> {
+  console.log((yield 1).concat("b"), (yield 2).replace("a", "z"), (yield 3).length, (yield 4)[0], "a".localeCompare(yield 5));
+}
+function* arrays(): Generator<number, void, number[]> {
+  console.log((yield 1).length, (yield 2).map((x) => x + 1), (yield 3)[0], [...(yield 4)]);
+}
+function* maps(): Generator<number, void, Map<string, number>> {
+  console.log((yield 1).get("a"), (yield 2).size);
+}
+function* objects(): Generator<number, void, { a: number; f(): number }> {
+  console.log((yield 1).a, (yield 2).f());
+}
+function* functions(): Generator<number, void, (n: number) => number> {
+  console.log((yield 1)(4), ((yield 2))(5));
+}
+const xs = [1, 2, 3];
+function* indexes(): Generator<number, void, number> {
+  console.log(xs[yield 1], xs[(yield 2) + 1], "abc"[yield 3]);
+  xs[yield 4] = 9;
+  console.log(xs);
+}
+const record: Record<string, number> = { a: 1 };
+function* keys(): Generator<string, void, string> {
+  console.log(record[yield "read"]);
+  record[yield "write"] = 4;
+  console.log(record);
+}
+
+function drive<T>(g: Generator<unknown, void, T>, values: T[]): void {
+  g.next();
+  for (const value of values) g.next(value);
+}
+drive(strings(), ["a", "ab", "abc", "xyz", "b"]);
+drive(arrays(), [[1], [2, 3], [4], [5, 6]]);
+drive(maps(), [new Map([["a", 1]]), new Map<string, number>()]);
+const object = { a: 5, f(): number { return 6; } };
+drive(objects(), [object, object]);
+drive(functions(), [(n: number): number => n * 2, (n: number): number => n + 1]);
+drive(indexes(), [1, 0, 2, 0]);
+drive(keys(), ["a", "b"]);

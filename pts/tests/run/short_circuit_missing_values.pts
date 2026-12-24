@@ -1,0 +1,149 @@
+// The falsy left that `a && b` keeps may be an undefined tsc doesn't know of: an element
+// that isn't there, a match group that took no part (H19c, D-246). It goes on as it is
+// wherever its place takes it, as in JS.
+interface User {
+  name: string;
+  age: number;
+  admin: boolean;
+  addr: { city: string };
+}
+const users: User[] = [{ name: "ann", age: 0, admin: true, addr: { city: "x" } }];
+const byId: Record<string, User> = { ann: users[0] };
+const there = 0;
+const missing = 3;
+
+function constants(i: number): void {
+  const u = users[i];
+  const admin = u && u.admin;
+  const age = u && u.age;
+  const name = u && u.name;
+  const addr = u && u.addr;
+  const city = u && u.addr && u.addr.city;
+  console.log(admin, age, name, addr, city);
+  console.log(admin === undefined, typeof admin, `${admin}`, admin ? 1 : 2, admin === false, admin == null);
+  console.log(age === undefined, age ?? 5, age || 6, name ?? "d", name?.length, !name, addr?.city, city ?? "no city");
+}
+
+function nestedOperators(i: number, yes: boolean, empty: string): void {
+  const u = users[i];
+  const branch = yes ? u && u.name : "no";
+  const afterOr = empty || (u && u.name);
+  const afterNullish = new Map<string, string>().get("k") ?? (u && u.name);
+  const afterAnd = yes && (u && u.name);
+  let commas = 0;
+  const afterComma = (commas++, u && u.name);
+  console.log(branch, afterOr, afterNullish, afterAnd, afterComma, commas);
+}
+
+function assigned(i: number): void {
+  const u = users[i];
+  let age = 1;
+  age = u && u.age;
+  let admin = true;
+  admin = u && u.admin;
+  let counted = u && u.age;
+  counted = 4;
+  counted++;
+  let text: string | undefined = "a";
+  text &&= u && u.name;
+  const later = (): string => (admin ? "admin" : "not") + (age || 7);
+  console.log(age, admin, counted, text, later());
+}
+
+function operands(i: number): void {
+  const u = users[i];
+  console.log((u && u.age) > 18, 3 < (u && u.age), (u && u.age) * 2, 1 + (u && u.age), -(u && u.age), ~(u && u.age));
+  console.log((u && u.age) === 0, 0 !== (u && u.age), (u && u.name) == "ann", (u && u.admin) === false);
+  console.log("n=" + (u && u.name), (u && u.name) + "!", "a" + (u && u.age), `${u && u.name} ${u && u.admin}`);
+  console.log((u && u.addr)?.city, (u && u.name)?.length ?? -1, typeof (u && u.age), !!(u && u.admin));
+  let text = "x";
+  text += u && u.name;
+  let sum = 1;
+  sum += u && u.age;
+  console.log(text, sum);
+}
+
+function optional(s?: string): string {
+  return s ?? "left out";
+}
+
+function places(i: number): void {
+  const u = users[i];
+  console.log(optional(u && u.name), (u && u.name) as string | undefined);
+  const record: { s?: string; n: number | undefined } = { s: u && u.name, n: u && u.age };
+  const pair: [string | undefined, number] = [u && u.name, 1];
+  const list: (string | undefined)[] = [u && u.name];
+  list.push(u && u.name);
+  const map = new Map<string, string | undefined>([["a", u && u.name]]);
+  const set = new Set<string | undefined>([u && u.name, "q"]);
+  console.log(record, pair, list, map.get("a"), map.has("a"), set.size);
+  try {
+    throw u && u.name;
+  } catch (e) {
+    console.log("thrown", e);
+  }
+}
+
+function returned(i: number): string | undefined {
+  const u = users[i];
+  return u && u.name;
+}
+function returnedInBranch(i: number, yes: boolean): string | undefined {
+  const u = users[i];
+  return yes ? u && u.name : "no";
+}
+async function returnedLater(i: number): Promise<string | undefined> {
+  const u = users[i];
+  return u && u.name;
+}
+function* yielded(i: number): Generator<string | undefined, number | undefined, void> {
+  const u = users[i];
+  yield u && u.name;
+  return u && u.age;
+}
+
+function statements(i: number): void {
+  const u = users[i];
+  u && u.admin && console.log("admin");
+  (u && u.name) || console.log("no name");
+  (u && u.name) ?? console.log("nullish name");
+  switch (u && u.name) {
+    case "ann":
+      console.log("ann");
+      break;
+    default:
+      console.log("someone else");
+  }
+}
+
+for (const i of [there, missing]) {
+  constants(i);
+  nestedOperators(i, true, "");
+  nestedOperators(i, false, "e");
+  assigned(i);
+  operands(i);
+  places(i);
+  console.log(returned(i), returnedInBranch(i, true), returnedInBranch(i, false), await returnedLater(i));
+  const it = yielded(i);
+  console.log(it.next(), it.next());
+  statements(i);
+}
+
+// a callback whose context takes any result gives it to the array method as it is
+const ids = ["ann", "bob"];
+console.log(ids.filter((id) => { const u = byId[id]; return u && u.name; }));
+console.log(ids.filter((id) => { const u = byId[id]; return u && u.age; }));
+console.log(ids.some((id) => { const u = byId[id]; return u && u.addr; }));
+console.log(ids.findIndex((id) => { const u = byId[id]; return !(u && u.name); }));
+const show = (f: () => unknown): string => String(f());
+console.log(ids.map((id) => show(() => { const u = byId[id]; return u && u.name; })));
+
+// a match group that took no part, and a call of a function that isn't there
+const m = "ab".match(/(a)(x)?/)!;
+const long = m[2] && m[2].length > 0;
+const length = m[2] && m[2].length;
+console.log(long, length, long ? 1 : 2);
+const handlers: (() => number)[] = [];
+const handler = handlers[0];
+const handled = handler && handler();
+console.log(handled, handled ?? "no handler");

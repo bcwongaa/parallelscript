@@ -1,4 +1,4 @@
-// no-diff: a generic value adapted to a function type whose result the instance's doesn't convert to as it is (a wider type argument, an `any` parameter, `| undefined` inside the box, also with an adapter for an argument) keeps the erased copy, whose `Box<any>` the result's check rejects, and so does a call by a key held as a dynamic value, where Node goes on (C215)
+// no-diff: a generic value adapted to a function type whose result the instance's doesn't convert to as it is (a wider type argument, an `any` parameter, `| undefined` inside the box, also with an adapter for an argument) keeps the erased copy, whose `Box<any>` the result's check rejects, where Node goes on (C215)
 // Where the instance a context implies can't be used (D-194), the adapter or the keyed call
 // takes the erased copy as before, at run time, rather than failing to lower: a lowering
 // failure made the build fall back to fewer instances (D-191's Fallbacks), so the interface
@@ -82,7 +82,7 @@ contexts(<T,>(x: T): Cell<T> => {
 });
 function* keys(): Generator<number, void, "make" | "wrap"> {
   const b: Box<number> = maker[yield 1](5);
-  console.log("key held as a dynamic value", b.value + 1);
+  console.log("key held as a dynamic value", b.value + 1); // converted to its type (D-246), so the call finds the instance
 }
 attempt("keyed call", () => {
   const it = keys();
@@ -101,5 +101,6 @@ attempt("interface call again", () => String(maker.wrap("ab").value.length));
 // callback whose result is dropped 2
 // result taken as unknown 3
 // string cell AB
-// keyed call TypeError Expected Box<number>, got Box<any>
+// key held as a dynamic value 6
+// keyed call done
 // interface call again 2

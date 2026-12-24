@@ -1,0 +1,56 @@
+// `&&`, `||` and `??` whose left is an element, a property or an assignment that a test
+// narrowed: the operator reads the value as it is, not as the type before the test (H19c).
+interface Named {
+  name: string;
+}
+class Box {
+  constructor(public a: number) {}
+}
+
+const texts: (string | null)[] = ["", null];
+if (texts[0] !== null) console.log((texts[0] || "empty").length, texts[0] && 5);
+function five(xs: (number | undefined)[], i: number): number {
+  if (xs[i] !== undefined) return xs[i] && 5;
+  return -1;
+}
+console.log(five([0, undefined, 3], 0), five([0, undefined, 3], 1), five([0, undefined, 3], 2));
+const counts: Record<string, number | null> = { p: 0 };
+const key = "p";
+if (counts[key] !== null) {
+  const six = counts[key] && 6;
+  console.log(six, counts[key] || 7, counts[key] ?? 8);
+}
+
+const holder: { n: number | null; s: string | null } = { n: 0, s: "" };
+if (holder.n !== null && holder.s !== null) {
+  console.log((holder.n && holder.n + 1) === 0, (holder.n || 3) === 3, (holder.n ?? 4) === 0);
+  const orText = holder.s || "d";
+  const nullishText = holder.s ?? "e";
+  const andText = holder.s && "f";
+  console.log(orText, nullishText, andText, orText.length);
+}
+
+// an assignment is what it assigned
+const slot: { box: Box | null; text: string | null } = { box: null, text: null };
+const make = (): Box => new Box(2);
+const box = (slot.box = make()) || make();
+console.log(box.a, (slot.box = make()) && 3, ((slot.box = make()) ?? make()).a);
+const text = (slot.text = "") || "d";
+console.log(text, (slot.text = "x") && text);
+const cache: { user: Named | null } = { user: null };
+const load = (): Named => ({ name: "ann" });
+const current = (): Named => (cache.user = load()) || { name: "none" };
+console.log(current().name, cache.user === current());
+
+// an object is never falsy, so the right operand is never the result, whatever its type
+const maybe = (n: number): Box | null => (n > 0 ? new Box(n) : null);
+const always = box || maybe(0);
+const afterAnd = (box && new Box(4)) || texts[0];
+console.log(always.a, afterAnd.a);
+
+// a right operand that is itself a union or a conditional
+const pick = (n: number | null, yes: boolean, s: string | undefined, t: string): string | number | undefined => n || (yes ? s : t);
+console.log(pick(0, true, "s", "t"), pick(3, true, "s", "t"), pick(null, false, undefined, "t"), pick(0, true, undefined, "t"));
+const mixed: { p: number | string | null | undefined } = { p: 0 };
+const either = (a: string | undefined): unknown => a || mixed.p;
+console.log(either("u"), either(undefined));

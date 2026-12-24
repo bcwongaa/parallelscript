@@ -201,6 +201,9 @@ func (l *lowerer) closureSignature(fn *ir.Func, node *ast.Node) bool {
 	}
 	context := l.contextualFuncType(node)
 	if context == nil {
+		if fn.Result != ir.Void && l.returnsMissing(node) {
+			fn.Result = l.withUndefined(fn.Result)
+		}
 		return true
 	}
 	keepsDefaults := false

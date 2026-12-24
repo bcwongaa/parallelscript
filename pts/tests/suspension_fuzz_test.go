@@ -185,17 +185,32 @@ var suspensionFixedBodies = []string{
 	`const ranges: [number, number][] = []; const last = ranges[ranges.length - 1]; if (last && (SUS 4, last[1] > 0)) { log.push("hit"); } else { log.push("miss"); }`,
 	`const m = "a".match(/(a)(b)?/)!; const seen: string[] = []; m[2] && seen.push(m[2] + (SUS 4)); const r = (m[2] && (SUS 4, m[2].length)) ?? -1; log.push("r:" + seen.length + "," + r);`,
 	`const g1 = { get x(): number { return 9; } }; const g2 = { get x(): number { return 2; } }; const gbox: { v: typeof g1 | null } = { v: g1 }; if (gbox.v !== null) { const r = (gbox.v && (SUS 4, g2)) ?? g1; log.push("r:" + r.x); }`,
+	// the falsy left that && keeps may be an undefined tsc doesn't know of (D-246)
+	`const xs: string[] = []; const s = xs[0]; const r = s && "p" + (SUS 4); log.push("r:" + r + "," + (r ?? "none"));`,
+	`const xs: string[] = ["a"]; const s = xs[0]; const r = s && "p" + (SUS 4); log.push("r:" + r + "," + (r ?? "none"));`,
+	`const xs: string[] = []; const s = xs[0]; const r = cell === 1 ? s && s.length + (SUS 4) : 0; log.push("r:" + r);`,
+	`const xs: string[] = []; const s = xs[0]; const r = (s && s.length > (SUS 4)) || tick("R"); log.push("r:" + show(r));`,
+	`const xs: string[] = []; const s = xs[0]; const o: { a?: string; b: number } = { a: s && s.trim(), b: SUS 4 }; log.push("r:" + JSON.stringify(o));`,
+	`const xs: string[] = []; const s = xs[0]; const g = (a: string | undefined, b: number): string => a + ":" + b; log.push("r:" + g(s && s.trim(), SUS 4));`,
+	`const rows: { n: number }[] = []; const row = rows[0]; let n = 1; n += row && row.n + (SUS 4); log.push("r:" + show(n));`,
+	`if (staleStr !== null) { const r = staleStr && "p" + (SUS 4); log.push("r:" + r); }`,
+	// an operation on the type of what the suspension gives
+	`const r = (SUS 4).toFixed(tick("D")); log.push("r:" + r);`,
+	`const xs = [10, 20]; const r = xs[(SUS 4) & 1]; log.push("r:" + show(r));`,
+	`const xs = [10, 20]; xs[(SUS 4) & 1] = tick("V"); log.push("r:" + xs.join(","));`,
+	`const o = { a: 3, b: 5 }; const r = (tick("O"), o)[(SUS 4) > 5 ? "a" : "b"]; log.push("r:" + show(r));`,
 }
 
 var suspensionOps = []string{"+", "-", "*"}
 var suspensionCmps = []string{"<", "<=", ">", ">=", "===", "!=="}
 
 // randomSuspensionBody is one of the arithmetic, call, array, short-circuit, compound,
-// template, object, conditional or comma shapes with a fresh operator and literal.
+// template, object, conditional or comma shapes with a fresh operator and literal, or a
+// `&&` whose left may be missing.
 // It stays inside the fixed shapes' syntax.
 func randomSuspensionBody(rng *rand.Rand) string {
 	n := 1 + rng.IntN(8)
-	switch rng.IntN(10) {
+	switch rng.IntN(11) {
 	case 0:
 		op := suspensionOps[rng.IntN(len(suspensionOps))]
 		return fmt.Sprintf("const r = tick(\"L\") %s (SUS %d) %s tick(\"R\"); log.push(\"r:\" + show(r));", op, n, op)
@@ -216,6 +231,8 @@ func randomSuspensionBody(rng *rand.Rand) string {
 		return fmt.Sprintf("const o = { a: tick(\"A\"), b: SUS %d, c: cell }; log.push(\"r:\" + o.a + \",\" + o.b + \",\" + o.c);", n)
 	case 8:
 		return fmt.Sprintf("const pick: number | null = cell === %d ? null : %d; const r = pick ?? (SUS %d); log.push(\"r:\" + show(r));", 1+rng.IntN(2), n+10, n)
+	case 9:
+		return fmt.Sprintf("const xs: number[] = [0, 3]; const x = xs[%d]; const r = x && (SUS %d) + x; log.push(\"r:\" + r + (r === undefined));", rng.IntN(3), n)
 	default:
 		return fmt.Sprintf("const made = new Box(tick(\"A\"), SUS %d); log.push(\"r:\" + made.a + \",\" + made.b);", n)
 	}

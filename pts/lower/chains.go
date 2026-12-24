@@ -90,7 +90,7 @@ func (l *lowerer) optionalChainFrom(node, link *ast.Node) ir.Expr {
 	element := l.isElementRead(objectNode)
 	// tsc's type of the object, and so of the chain, may lack the undefined it holds: an
 	// element past the end, or a loose local (`const raw = args[2]; raw?.length`, D-090, D-172).
-	mayBeMissing := element || l.isLooseIdentifier(objectNode)
+	mayBeMissing := element || l.isLooseIdentifier(objectNode) || l.mayBeShortCircuited(objectNode)
 	if element {
 		object = l.valueExpression(objectNode) // `terms[t]?.length` past the end is undefined, as in JS
 	} else {

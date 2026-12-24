@@ -367,7 +367,13 @@ func (l *lowerer) dynamicOperation(node *ast.Node, op ir.BinaryOp, x ir.Expr, y 
 	case ir.Concat:
 		return nil, false
 	}
-	return &ir.Binary{Op: op, X: toNumber(x), Y: toNumber(y)}, true
+	if x.Type() != ir.Value && !isUnion(x.Type()) || isPure(y) {
+		return &ir.Binary{Op: op, X: toNumber(x), Y: toNumber(y)}, true
+	}
+	// Both operands are evaluated before either converts: x's valueOf runs after y.
+	left, right := l.newLocal("left", x.Type()), l.newLocal("right", y.Type())
+	return &ir.Bind{Local: left, Value: x, In: &ir.Bind{Local: right, Value: y,
+		In: &ir.Binary{Op: op, X: toNumber(&ir.LocalRef{Local: left}), Y: toNumber(&ir.LocalRef{Local: right})}}}, true
 }
 
 // toNumber is JS's ToNumber of x: x itself for a number, a number for another numeric type.

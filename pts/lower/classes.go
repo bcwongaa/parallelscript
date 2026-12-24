@@ -855,7 +855,7 @@ func (l *lowerer) readyBinding(class *ir.Class) *ir.Local {
 // superCallStatement lowers the statement `super(args);` in a subclass's constructor:
 // the parent's constructor runs on `this`, then the class's field initialisers.
 func (l *lowerer) superCallStatement(node *ast.Node) []ir.Stmt {
-	call := l.superCall(node.Expression())
+	call := l.withArgumentTemps(func() ir.Expr { return l.superCall(node.Expression()) })
 	if call == nil {
 		return nil
 	}

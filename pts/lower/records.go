@@ -286,11 +286,12 @@ func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallb
 	if record == nil || result == nil {
 		return nil
 	}
+	value := l.expression(fallback)
+	if value == nil {
+		return nil
+	}
+	result = l.withFalsyOf(result, value.Type(), node)
 	x := l.recordFallback(record, key, nullish, result, node, func(t ir.Type) ir.Expr {
-		value := l.expression(fallback)
-		if value == nil {
-			return nil
-		}
 		return l.convert(value, t, fallback)
 	})
 	if x != nil && t != required && !l.takesUndefined(node) {

@@ -386,7 +386,7 @@ func (c *pass) expr(node *ast.Node, expected *Numeric) Numeric {
 		return *expected // an any converts to every numeric type, with a check at run time (D-070)
 	}
 	result := c.exprType(node, expected)
-	if !c.isNullableNumber(node) { // an int | undefined isn't an int; its operands keep their types (D-172)
+	if !c.isNullableNumber(node) && !c.isNeverNumber(node) { // an int | undefined isn't an int; its operands keep their types (D-172)
 		c.info.types[node] = result
 	}
 	return result
@@ -659,6 +659,18 @@ func (c *pass) isNullableNumber(node *ast.Node) bool {
 	return numeric && slices.ContainsFunc(t.Types(), func(member *checker.Type) bool {
 		return member.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined) != 0
 	})
+}
+
+// isNeverNumber reports whether node, an operand of an expression that may be a number
+// (`s` in `n || s`, the `any` in `5 * (a && b)`), isn't typed as one itself: any, or a type
+// of strings, booleans, objects, null and undefined only.
+func (c *pass) isNeverNumber(node *ast.Node) bool {
+	const others = checker.TypeFlagsAny | checker.TypeFlagsStringLike | checker.TypeFlagsBooleanLike | checker.TypeFlagsNull | checker.TypeFlagsUndefined | checker.TypeFlagsObject
+	t := c.tc.GetTypeAtLocation(node)
+	if t.Flags()&checker.TypeFlagsUnion == 0 {
+		return t.Flags()&others != 0
+	}
+	return !slices.ContainsFunc(t.Types(), func(member *checker.Type) bool { return member.Flags()&others == 0 })
 }
 
 // isNullish reports whether tsc types node as null or undefined.

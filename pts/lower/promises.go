@@ -82,9 +82,39 @@ func (l *lowerer) suspensionPoint(node *ast.Node) ([]ir.Stmt, ir.Expr) {
 	case node.Kind == ast.KindAwaitExpression:
 		return l.awaitPoint(node)
 	case l.function.AsyncGenerator:
-		return l.asyncYieldPoint(node)
+		stmts, x := l.asyncYieldPoint(node)
+		return stmts, l.resumedAsItsType(x, node)
 	}
-	return l.yieldPoint(node)
+	stmts, x := l.yieldPoint(node)
+	return stmts, l.resumedAsItsType(x, node)
+}
+
+// resumedAsItsType is x, the dynamic value a yield resumed with, converted with a check to
+// tsc's type for the yield where an operation on that type uses it: a member's object, a
+// callee or an index (`(yield).concat("b")`, `xs[yield]`). Elsewhere the place it goes to
+// converts it.
+func (l *lowerer) resumedAsItsType(x ir.Expr, node *ast.Node) ir.Expr {
+	if x == nil || x.Type() != ir.Value {
+		return x
+	}
+	used := node
+	for used.Parent.Kind == ast.KindParenthesizedExpression {
+		used = used.Parent
+	}
+	switch parent := used.Parent; parent.Kind {
+	case ast.KindPropertyAccessExpression, ast.KindCallExpression:
+		if parent.Expression() != used {
+			return x
+		}
+	case ast.KindElementAccessExpression:
+	default:
+		return x
+	}
+	t := l.irType(l.typeAt(node), node)
+	if t == nil || isDynamic(t) || isNullish(t) || t == ir.Void {
+		return x
+	}
+	return l.checkedConversion(x, t, node)
 }
 
 // awaitPoint lowers `await x`: the function suspends with x, which the runtime turns into

@@ -924,10 +924,7 @@ func (l *lowerer) shorthandValue(property *ast.Node) ir.Expr {
 			if t == nil {
 				return nil
 			}
-			if l.goesWhereUndefinedGoes(name) {
-				return l.looseValue(x, t, name) // `{ kind, column }` for an optional column: undefined as it is
-			}
-			return l.looseRead(x, t, name) // D-090
+			return l.looseUse(x, t, name, symbol) // `{ kind, column }` for an optional column: undefined as it is (D-090)
 		}
 		return l.narrowed(name, x)
 	}

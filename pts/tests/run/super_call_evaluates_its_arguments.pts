@@ -1,0 +1,21 @@
+// A `super(…)` statement's arguments may need a temporary: `&&`, `||` and `??` of values
+// that may be missing, and conditionals of them (H19c; it was an internal compiler error).
+class Shape {
+  constructor(readonly name?: string, readonly sides?: number) {}
+}
+const names: string[] = ["square"];
+const sides: Record<string, number> = { square: 4 };
+class Known extends Shape {
+  constructor(i: number) {
+    const name = names[i];
+    const count = sides[name ?? "none"];
+    super(name && name.toUpperCase(), count && count + 1);
+  }
+}
+class Fallback extends Shape {
+  constructor(name: string | null, count: number | undefined) {
+    super(name || "none", count ?? 1);
+  }
+}
+console.log(new Known(0), new Known(1));
+console.log(new Fallback(null, undefined), new Fallback("a", 0));
