@@ -89,6 +89,8 @@ typedef struct loop_state {
   timer_list **buckets; /* every list by its duration: as many buckets as the heap has room for lists, a power of two */
   size_t count, capacity;
   uint64_t order;
+  uint64_t earliest; /* on_timer runs no sooner than this, in the loop's ms */
+  bool running;      /* on_timer is running callbacks */
   size_t referenced; /* active timers that keep the loop alive */
   immediate *first, *last;
 } loop_state;
@@ -230,14 +232,17 @@ static uint64_t now_of(loop_state *s) {
   return uv_now(s->loop);
 }
 
-/* Arms the uv timer for the first list due, but not before earliest (in the loop's ms), and keeps the loop alive while a referenced timer waits. libuv waits from the time it last read, so the time is read afresh: callbacks may have run since. */
-static void arm(loop_state *s, uint64_t earliest) {
+/* Arms the uv timer for the first list due, and keeps the loop alive while a referenced timer waits. libuv waits from the time it last read, so the time is read afresh: callbacks may have run since. What timer callbacks do to the timers is armed for once, when they have all run (on_timer): reading the time at each set, clear or unref would push `earliest` past timers that are already due. */
+static void arm(loop_state *s) {
+  if (s->running) {
+    return; /* on_timer arms once its timers have run */
+  }
   if (s->count == 0) {
     uv_timer_stop(s->timer);
     return;
   }
   uint64_t now = now_of(s);
-  uint64_t due = s->heap[0]->due > earliest ? s->heap[0]->due : earliest;
+  uint64_t due = s->heap[0]->due > s->earliest ? s->heap[0]->due : s->earliest;
   uv_timer_start(s->timer, on_timer, due > now ? due - now : 0, 0);
   if (s->referenced > 0) {
     uv_ref((uv_handle_t *)s->timer);
@@ -322,11 +327,12 @@ static void run_list(loop_state *s, timer_list *list, uint64_t now) {
   }
 }
 
-/* Node's processTimers: every list due by now, in order. The next one fires no sooner than 1 ms after libuv last read the time, as in Node's RunTimers. That was before the last callback unless the callback set a timer, so an overdue timer waits only after callbacks that set one. */
+/* Node's processTimers: every list due by now, in order. The next one runs no sooner than 1 ms after libuv last read the time, as in Node's RunTimers: that was before the last callback, unless the callback set a timer. */
 static void on_timer(uv_timer_t *handle) {
   loop_state *s = handle->data;
   uint64_t now = now_of(s);
   bool ran = false;
+  s->running = true;
   while (s->count > 0 && s->heap[0]->due <= now) {
     timer_list *list = s->heap[0];
     if (ran) {
@@ -335,8 +341,10 @@ static void on_timer(uv_timer_t *handle) {
     ran = true;
     run_list(s, list, now);
   }
-  arm(s, uv_now(s->loop) + 1);
+  s->earliest = uv_now(s->loop) + 1;
   pts_run_microtasks();
+  s->running = false;
+  arm(s);
 }
 
 /* The delay setTimeout takes: at least 1 ms, and 1 for anything that isn't a number of ms up to 2^31 - 1, as Node's. */
@@ -364,7 +372,7 @@ pts_value pts_timer_set(pts_value callback, pts_value ms, pts_array *args, bool 
   atomic_init(&timer->phase, TIMER_ACTIVE);
   atomic_init(&timer->referenced, true);
   schedule(state, timer, now_of(state));
-  arm(state, 0);
+  arm(state);
   pts_publish();
   return pts_value_from_object(timer);
 }
@@ -398,7 +406,7 @@ static void remove_cleared(void *data) {
     if (atomic_load(&timer->referenced) && list->first == NULL) {
       remove_list(state, list);
     }
-    arm(state, 0);
+    arm(state);
   }
 }
 
@@ -416,7 +424,7 @@ static void apply_ref(void *data) {
   if (timer->list != NULL && timer->counted != referenced) {
     timer->counted = referenced;
     state->referenced += referenced ? 1 : (size_t)-1;
-    arm(state, 0);
+    arm(state);
   }
 }
 
@@ -439,7 +447,7 @@ static void reschedule(void *data) {
   enum timer_phase fired = TIMER_FIRED;
   if (atomic_compare_exchange_strong(&timer->phase, &fired, TIMER_ACTIVE) || fired == TIMER_ACTIVE) {
     schedule(state, timer, now_of(state));
-    arm(state, 0);
+    arm(state);
   }
 }
 
