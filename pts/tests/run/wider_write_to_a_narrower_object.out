@@ -1,0 +1,7 @@
+TypeError: Cannot set property retries of Object: expected number, got null
+TypeError: Cannot set property max of Object: expected number, got null
+TypeError: Cannot set property retries of Object: expected number, got null
+TypeError: Cannot set property retries of Object: expected number, got null
+TypeError: Cannot set property retries of Object: expected number, got null
+written
+[{"path":"a","retries":3,"limits":{"max":6}}]

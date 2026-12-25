@@ -1,0 +1,86 @@
+// An object goes where a wider object type goes as it is, not as a copy: a write to it is
+// seen by whoever else holds it (D-192, D-246, H19c review 11). A property of a narrower
+// type (a number where a `number | null` goes, a callback's result, a getter's) is
+// converted where it is read.
+interface Conf { path: string; retries: number }
+interface Loose { path: string; retries: number | null }
+const confs: Conf[] = [{ path: "a", retries: 1 }, { path: "b", retries: 0 }];
+const loose: Loose[] = [{ path: "z", retries: null }];
+const some = <T>(list: T[]): T[] | undefined => (list.length > 0 ? list : undefined);
+const show = (): void => { console.log(confs.map((c) => c.path + c.retries).join(), loose.length); };
+
+// The elements of a kept array, however they are read.
+for (const c of some(confs) ?? loose) c.path += "1";
+(some(confs) ?? loose).forEach((c) => { c.path += "2"; });
+(some(confs) ?? loose)[0].path += "3";
+(some(confs) ?? loose).at(-1)!.path += "4";
+const [first, ...others] = some(confs) ?? loose;
+first.path += "5";
+for (const c of others) c.path += "6";
+for (const c of [...(some(confs) ?? loose)]) c.path += "7";
+for (const [i, c] of (some(confs) ?? loose).entries()) c.path += i;
+(some(confs) ?? loose).map((c) => c).forEach((c) => { c.path += "8"; });
+(some(confs) ?? loose).reduce((last, c) => { last.path += "9"; return c; }).path += "!";
+show();
+console.log((some(confs) ?? loose).map((c) => (c.retries === null ? "none" : c.retries + 1)).join());
+
+// Those of a new array, where the fallback may be missing too.
+interface Settings { confs?: Conf[]; loose?: Loose[]; extra: Loose[] | null }
+const settings: Settings = { confs, loose, extra: null };
+for (const c of confs) c.path = c.path[0];
+for (const c of settings.confs?.filter((c) => c.retries > 0) ?? settings.loose ?? []) c.path += "a";
+for (const c of settings.confs?.slice() || settings.extra || loose) c.path += "b";
+const sorted = settings.confs?.toSorted((a, b) => a.retries - b.retries) ?? settings.loose;
+sorted?.forEach((c) => { c.path += "c"; });
+const values = (): Loose[] | undefined => (confs.length > 0 ? Object.values({ x: confs[0] }) : undefined) ?? settings.loose;
+for (const c of values() ?? []) c.path += "d";
+for (const c of confs.filter((c) => c.retries > 0) || loose) c.path += "e";
+show();
+
+// What a function reads of them, and what comes through any.
+const mark = (list: Loose[]): void => { for (const c of list) { c.path += "f"; c.retries = 7; } };
+mark(confs);
+const held: any = confs[1];
+const same: Loose = held;
+same.path = "g";
+console.log(same.path === confs[1].path, held === confs[1]);
+const byName = new Map<string, Loose>();
+for (const c of some(confs)?.slice(0, 1) ?? loose) byName.set("h", c);
+byName.get("h")!.path = "h";
+show();
+
+// Callbacks, getters, nested objects and recursive ones.
+interface Button { label: string; click: () => number; style: { width: number } }
+interface AnyButton { label: string; click: () => void; style: { width: number | "auto" } }
+const buttons: Button[] = [{ label: "ok", click: () => { console.log("clicked"); return 1; }, style: { width: 5 } }];
+const anyButtons: AnyButton[] = [];
+for (const b of some(buttons) ?? anyButtons) { b.click(); b.label += "!"; b.style.width = 6; console.log(b.style.width); }
+console.log(buttons[0].label, buttons[0].style.width);
+class Timer { ticks = 0; get next(): number { return this.ticks + 1; } }
+interface Ticking { ticks: number; readonly next: number | undefined }
+const timers = [new Timer()];
+const tickings: Ticking[] = [];
+(some(timers) ?? tickings).forEach((t) => { t.ticks++; console.log(t.next); });
+console.log(timers[0].ticks, some(timers)?.slice()[0] === timers[0]);
+interface Item { value: number; next?: Item }
+interface AnyItem { value: number | string; next?: AnyItem }
+const items: Item[] = [{ value: 1, next: { value: 2, next: { value: 3 } } }];
+const anyItems: AnyItem[] = [];
+for (const item of some(items)?.toReversed() ?? anyItems) for (let at: AnyItem | undefined = item; at; at = at.next) at.value = Number(at.value) * 10;
+console.log(JSON.stringify(items));
+
+// Elements made with the array, in more ways than a literal in a callback.
+const rows = [{ id: 1, name: "x", tags: ["t"] }, { id: 2, name: "y", tags: [] }];
+interface Row { id: number | null; name: string; tags?: string[] }
+const none: Row[] = [];
+const toRow = (r: { id: number; name: string }): { id: number; name: string } => ({ id: r.id, name: r.name });
+class Named { constructor(public id: number, public name: string) {} }
+for (const r of some(rows)?.map((r) => { const o = { id: r.id, name: r.name }; return o; }) ?? none) console.log(r.id, r.name);
+for (const r of some(rows)?.map((r) => ({ id: r.id, name: r.name }) as { id: number; name: string }) ?? none) console.log(r.id, r.name);
+for (const r of some(rows)?.flatMap((r) => [{ id: r.id, name: r.name }]) ?? none) console.log(r.id, r.name);
+for (const r of some(rows)?.map(toRow).concat([{ id: 3, name: "z" }]) ?? none) console.log(r.id, r.name);
+for (const r of some(rows)?.map(({ tags, ...rest }) => rest).toSpliced(0, 1) ?? none) console.log(r.id, r.name);
+for (const r of some(rows)?.map((r) => new Named(r.id, r.name)) ?? none) console.log(r.id, r.name, r instanceof Named);
+const seen = new Map<string, { id: number; name: string }>();
+for (const r of some(rows)?.map((r) => ({ id: r.id, name: r.name })).filter((r) => { seen.set(r.name, r); return true; }) ?? none) r.name += "!";
+console.log([...seen.values()].map((r) => r.name).join());

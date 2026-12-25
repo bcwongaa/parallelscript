@@ -382,10 +382,18 @@ func copiesHeldElements(node *ast.Node, from ir.Type, target ir.Type) bool {
 }
 
 // copiesElementsOf reports whether an array of type from that converts to target, an array
-// type, has its elements copied.
+// type or a union that holds some (`more ?? undefined`), has its elements copied.
 func copiesElementsOf(from ir.Type, target ir.Type) bool {
-	array, ok := target.(*ir.Array)
-	return ok && !takesElements(from, array)
+	arrays := 0
+	for _, m := range membersOf(target) {
+		if array, ok := m.(*ir.Array); ok {
+			if takesElements(from, array) {
+				return false
+			}
+			arrays++
+		}
+	}
+	return arrays > 0
 }
 
 // keepsOtherArray reports whether node is a `||` or `??` one of whose operands may be an
@@ -407,7 +415,7 @@ func (l *lowerer) keepsOtherArray(node *ast.Node) bool {
 	}
 	converts := l.readsElements(outermost)
 	return !anyFallbackOperand(outermost, func(operand *ast.Node) bool {
-		return !l.isNewArray(operand) && converts && !l.takesElementsOf(operand, whole)
+		return converts && !l.takesElementsOf(operand, whole) && !(l.isNewArray(operand) && l.makesElements(operand, whole.Elem))
 	}) && anyFallbackOperand(node, func(operand *ast.Node) bool {
 		return !l.isNewArray(operand) && l.fallbackArray(operand) != own
 	})

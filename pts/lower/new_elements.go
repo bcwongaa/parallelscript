@@ -35,7 +35,7 @@ func (l *lowerer) makesElements(node *ast.Node, elem ir.Type) bool {
 			return l.mapsToMade(arguments[0], elem)
 		case owner == "ArrayConstructor" && method == "from" && len(arguments) > 1:
 			return l.mapsToMade(arguments[1], elem)
-		case isMethod && sameElementsMethods[method] && l.checker.GetNonNullableType(l.typeAt(node)) == l.checker.GetNonNullableType(l.typeAt(callee.Expression())):
+		case isMethod && sameElementsMethods[method] && !takesCallback(method, arguments) && l.checker.GetNonNullableType(l.typeAt(node)) == l.checker.GetNonNullableType(l.typeAt(callee.Expression())):
 			return makes(callee.Expression())
 		}
 	case ast.KindIdentifier:
@@ -47,6 +47,12 @@ func (l *lowerer) makesElements(node *ast.Node, elem ir.Type) bool {
 	return len(operands) > 0 && !slices.ContainsFunc(operands, func(operand *ast.Node) bool {
 		return !isNullishLiteral(operand) && !makes(operand)
 	})
+}
+
+// takesCallback reports whether a call of a method of sameElementsMethods with arguments
+// gives the elements to a function, which may keep them (`filter((c) => seen.add(c))`).
+func takesCallback(method string, arguments []*ast.Node) bool {
+	return method != "slice" && len(arguments) > 0
 }
 
 // mapsToMade is makesElements for an array of the values that mapper returns.
@@ -88,7 +94,7 @@ func (l *lowerer) makesValue(node *ast.Node, to ir.Type) bool {
 // object type of to declares for it.
 func (l *lowerer) makesProperty(property *ast.Node, value *ast.Node, to ir.Type) bool {
 	return property.Name().Kind != ast.KindComputedPropertyName && !slices.ContainsFunc(membersOf(to), func(m ir.Type) bool {
-		t := propertyType(m, property.Name().Text())
+		t := entryType(m, property.Name().Text())
 		return t != nil && !l.makesValue(value, t)
 	})
 }
@@ -97,16 +103,35 @@ func (l *lowerer) makesProperty(property *ast.Node, value *ast.Node, to ir.Type)
 // declares goes as it is where the object types of to declare it.
 func (l *lowerer) spreadsAsItIs(node *ast.Node, to ir.Type) bool {
 	from := l.irTypeOrNone(l.typeAt(node), node)
-	if from == nil {
-		return false
-	}
-	return !slices.ContainsFunc(membersOf(to), func(m ir.Type) bool {
-		names, _ := objectProperties(m)
-		return slices.ContainsFunc(names, func(name string) bool {
-			own := propertyType(from, name)
-			return own != nil && !takenAsItIs(own, propertyType(m, name))
-		})
+	return from != nil && !slices.ContainsFunc(membersOf(from), func(source ir.Type) bool {
+		return !isNullish(source) && slices.ContainsFunc(membersOf(to), func(m ir.Type) bool { return !spreadsInto(source, m) })
 	})
+}
+
+// spreadsInto reports whether each property that a source, the type of a spread object,
+// declares goes as it is into an object of type to, where that declares it.
+func spreadsInto(source, to ir.Type) bool {
+	record, isRecord := to.(*ir.MapType)
+	names, ok := objectProperties(to)
+	if own, fromRecord := source.(*ir.MapType); fromRecord { // any key may be there
+		return isRecord && takenAsItIs(own.Value, record.Value) ||
+			ok && !slices.ContainsFunc(names, func(name string) bool { return !takenAsItIs(own.Value, propertyType(to, name)) })
+	}
+	if isRecord {
+		names, ok = objectProperties(source)
+	}
+	return ok && isObject(source) && !slices.ContainsFunc(names, func(name string) bool {
+		own := propertyType(source, name)
+		return own != nil && !takenAsItIs(own, entryType(to, name))
+	})
+}
+
+// entryType is the type that t, an object type or a Record, declares its property name as, or nil.
+func entryType(t ir.Type, name string) ir.Type {
+	if record, ok := t.(*ir.MapType); ok {
+		return record.Value
+	}
+	return propertyType(t, name)
 }
 
 // membersOf is the members of t, a union, or t itself.

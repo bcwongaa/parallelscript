@@ -1,0 +1,22 @@
+// no-diff: JS writes the null; a property declared as a number can't hold one
+// An object that goes where a wider object type goes stays the object it is, so its
+// properties take only what their own types hold: a wider write is a TypeError, not a
+// write to a copy (D-073, D-192, D-246).
+interface Conf { path: string; retries: number; limits: { max: number } }
+interface Loose { path: string; retries: number | null; limits: { max: number | null } }
+const confs: Conf[] = [{ path: "a", retries: 1, limits: { max: 5 } }];
+const loose: Loose[] = [];
+const some = <T>(list: T[]): T[] | undefined => (list.length > 0 ? list : undefined);
+const attempt = (write: () => void): void => {
+  try { write(); console.log("written"); } catch (e) { console.log(String(e)); }
+};
+attempt(() => { for (const c of some(confs) ?? loose) c.retries = null; });
+attempt(() => { for (const c of some(confs)?.slice() ?? loose) c.limits.max = null; });
+attempt(() => { for (const c of some(confs)?.map((c) => ({ path: c.path, retries: 0, limits: { max: 1 } })) ?? loose) c.retries = null; });
+const clear = (list: Loose[]): void => { for (const c of list) c.retries = null; };
+attempt(() => { clear(confs); });
+const held: any = confs[0];
+const wide: Loose = held;
+attempt(() => { wide.retries = null; });
+attempt(() => { wide.retries = 3; wide.limits.max = 6; });
+console.log(JSON.stringify(confs));

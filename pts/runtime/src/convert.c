@@ -576,7 +576,7 @@ static bool descriptor_has_properties(implying *s, const pts_type *type, const p
     }
     /* A getter, which sites call as returning the property's representation; an optional property's box what it returns, as they do a field. */
     const pts_method *getter = getter_named(type, property->name);
-    if (getter != NULL ? !(readable ? implies(s, pts_check_declared(getter->result, getter->check), property->check)
+    if (getter != NULL ? !(readable ? readable_as(s, pts_check_declared(getter->result, getter->check), property->check)
                                     : place_implies(s, getter->result, pts_check_declared(getter->result, getter->check), property))
                        : !property->optional) {
       return false;
@@ -697,18 +697,33 @@ bool pts_check_implies(const pts_check *sub, const pts_check *super) {
   return entry->holds;
 }
 
-/* Whether an object is one of an object type as it is: its descriptor's declared types imply the type's properties. */
-static bool object_fits(const pts_object *object, const pts_check *check) {
-  implying s; /* not zero-filled, as in pts_check_implies */
-  s.depth = 0;
-  return descriptor_implies(&s, object->type, check);
+/*
+ * How objects of a descriptor go where an object type does, decided once per thread as
+ * implies_cache is: descriptors and checks are static data.
+ */
+typedef struct fitting_entry {
+  const pts_type *type;
+  const pts_check *check;
+  bool fits;     /* its declared types imply the type's properties: an object is one as it is */
+  bool readable; /* sites of the type read its properties as they are, converted (descriptor_has_properties) */
+} fitting_entry;
+static _Thread_local fitting_entry fitting_cache[256];
+
+static const fitting_entry *fitting(const pts_object *object, const pts_check *check) {
+  const pts_type *type = pts_unfrozen(object->type);
+  fitting_entry *entry = &fitting_cache[pair_hash(type, check) >> (64 - 8)];
+  if (entry->type != type || entry->check != check) {
+    implying s; /* not zero-filled, as in pts_check_implies */
+    s.depth = 0;
+    bool fits = descriptor_implies(&s, type, check);
+    *entry = (fitting_entry){type, check, fits, !check->result && (fits || descriptor_has_properties(&s, type, check, true))};
+  }
+  return entry;
 }
 
-/* Whether sites of an object type read an object's properties as they are, converted (descriptor_has_properties). */
+/* Whether sites of an object type read an object's properties as they are, converted. */
 static bool object_readable(const pts_object *object, const pts_check *check) {
-  implying s; /* not zero-filled, as in pts_check_implies */
-  s.depth = 0;
-  return check->kind == PTS_CHECK_OBJECT && !check->result && descriptor_has_properties(&s, pts_unfrozen(object->type), check, true);
+  return check->kind == PTS_CHECK_OBJECT && fitting(object, check)->readable;
 }
 
 /*
@@ -1086,11 +1101,12 @@ static bool convert(converting *c, pts_value value, const pts_check *check, bool
   bool converted = false;
   switch (check->kind) {
   case PTS_CHECK_OBJECT:
-    if (object->type->kind == PTS_KIND_OBJECT && (adapt || object_fits(object, check))) {
+    if (object->type->kind == PTS_KIND_OBJECT && (adapt || fitting(object, check)->fits || (copy && fitting(object, check)->readable))) {
       /*
-       * As it is. A read (adapt) takes any object as an object type: its properties are only
-       * ever read through sites, which verify each one's declared type as it is read (D-192),
-       * so a property it reads as another type need not hold for the others.
+       * As it is, and not as a copy, which writes to the object wouldn't reach, wherever
+       * the type's sites read its properties as they are: sites verify each one's declared
+       * type as it is read (D-192) and convert what is written to it. A read (adapt) takes
+       * any object: a property it reads as another type need not hold for the others.
        */
       converted = true;
     } else if (copy) {

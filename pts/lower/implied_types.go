@@ -12,20 +12,60 @@ import (
 
 // takenAsItIs reports whether a dynamic value of type from goes where a to does as it is, and
 // not as a copy, which writes to the value wouldn't reach: a number, a closure (adapted), an
-// instance of a subclass, or an object whose declared properties imply to's. An array, a
-// tuple, a map or a set goes as its own type only.
+// instance of a subclass, or an object whose declared properties a read takes as to's
+// (isReadAs). An array, a tuple, a map or a set goes as its own type only.
 func takenAsItIs(from, to ir.Type) bool {
 	if u, ok := from.(*ir.Union); ok {
 		return !slices.ContainsFunc(u.Members, func(m ir.Type) bool { return !takenAsItIs(m, to) })
 	}
 	if u, ok := to.(*ir.Union); ok {
 		members := covering(u, from)
-		if class, ok := from.(*ir.Class); len(members) == 0 || ok && !class.Shape {
-			members = u.Members // which are asked next, and a class's instance is copied last of all
+		if len(members) == 0 {
+			members = u.Members // which are asked next
 		}
-		return slices.ContainsFunc(members, func(m ir.Type) bool { return takenAsItIs(from, m) })
+		class, ok := from.(*ir.Class)
+		return slices.ContainsFunc(members, func(m ir.Type) bool { return takenAsItIs(from, m) }) ||
+			ok && !class.Shape && slices.ContainsFunc(u.Members, func(m ir.Type) bool { return implies(from, m, true, map[typePair]bool{}) }) // a class's instance is copied last of all
 	}
-	return ir.IsNumeric(from) && ir.IsNumeric(to) || isFunction(from) && isFunction(to) || implies(from, to, map[typePair]bool{})
+	return ir.IsNumeric(from) && ir.IsNumeric(to) || isReadAs(from, to, true, map[typePair]bool{})
+}
+
+// isReadAs reports whether a read of type to takes every value of type from as it is,
+// converted (convert.c's readable_as): one that implies to, a closure where a function goes
+// (adapted), or an object whose properties are read so, like a number where a `number | null`
+// goes. isConverted is for the value that is converted itself, whose descriptor the runtime
+// asks, not one that a property holds, of which it knows the declared type (impliesMethod).
+// reading are the pairs being decided, which hold for recursive types.
+func isReadAs(from, to ir.Type, isConverted bool, reading map[typePair]bool) bool {
+	pair := typePair{from, to, isConverted}
+	if isFunction(from) && isFunction(to) || implies(from, to, isConverted, map[typePair]bool{}) || reading[pair] {
+		return true
+	}
+	if u, ok := from.(*ir.Union); ok {
+		return !slices.ContainsFunc(u.Members, func(m ir.Type) bool { return !isReadAs(m, to, isConverted, reading) })
+	}
+	switch to := to.(type) {
+	case *ir.Union:
+		return slices.ContainsFunc(to.Members, func(m ir.Type) bool { return isReadAs(from, m, isConverted, reading) })
+	case *ir.Interface:
+		if to.Result || !isObject(from) || isArray(from) || isTuple(from) {
+			return false
+		}
+		if class, ok := from.(*ir.Class); !isConverted && len(to.Methods) > 0 && (!ok || class.Shape) {
+			return false
+		}
+		reading[pair] = true
+		defer delete(reading, pair)
+		return !slices.ContainsFunc(to.Methods, func(method *ir.InterfaceMethod) bool { return !impliesMethod(from, method, isConverted) }) &&
+			!slices.ContainsFunc(to.Fields, func(property *ir.Field) bool {
+				own := propertyType(from, property.Name)
+				if own == nil || isOptionalProperty(from, property.Name) && !property.Optional {
+					return own != nil || !property.Optional
+				}
+				return !isReadAs(own, property.Type, false, reading)
+			})
+	}
+	return false
 }
 
 // takesElements reports whether the elements of from, an array or a tuple, go into the
@@ -81,23 +121,27 @@ func objectProperties(t ir.Type) (names []string, ok bool) {
 	return names, true
 }
 
-// typePair is a question that implies answers.
-type typePair struct{ sub, super ir.Type }
+// typePair is a question that implies and isReadAs answer.
+type typePair struct {
+	sub, super  ir.Type
+	isConverted bool
+}
 
 // implies reports whether every value of type sub is one of type super, held as super holds
-// it, as convert.c's implies decides it at run time. It errs on the side of false. deciding
-// are the pairs being decided, which hold for recursive types; one that is decided leaves it.
-func implies(sub, super ir.Type, deciding map[typePair]bool) bool {
-	pair := typePair{sub, super}
+// it, as convert.c's implies decides it at run time. It errs on the side of false.
+// isConverted is as for isReadAs. deciding are the pairs being decided, which hold for
+// recursive types; one that is decided leaves it.
+func implies(sub, super ir.Type, isConverted bool, deciding map[typePair]bool) bool {
+	pair := typePair{sub, super, isConverted}
 	if super == ir.Value || holdsAsItIs(super, sub) || super == ir.Number && ir.IsNumeric(sub) || deciding[pair] {
 		return true
 	}
 	if u, ok := sub.(*ir.Union); ok {
-		return !slices.ContainsFunc(u.Members, func(m ir.Type) bool { return !implies(m, super, deciding) })
+		return !slices.ContainsFunc(u.Members, func(m ir.Type) bool { return !implies(m, super, isConverted, deciding) })
 	}
 	switch super := super.(type) {
 	case *ir.Union:
-		return slices.ContainsFunc(covering(super, sub), func(m ir.Type) bool { return implies(sub, m, deciding) })
+		return slices.ContainsFunc(covering(super, sub), func(m ir.Type) bool { return implies(sub, m, isConverted, deciding) })
 	case *ir.Class:
 		class, ok := sub.(*ir.Class)
 		return ok && !super.Shape && isSubclassOf(class, super)
@@ -107,7 +151,7 @@ func implies(sub, super ir.Type, deciding map[typePair]bool) bool {
 		}
 		deciding[pair] = true
 		defer delete(deciding, pair)
-		return !slices.ContainsFunc(super.Methods, func(method *ir.InterfaceMethod) bool { return !impliesMethod(sub, method, len(deciding) == 1) }) &&
+		return !slices.ContainsFunc(super.Methods, func(method *ir.InterfaceMethod) bool { return !impliesMethod(sub, method, isConverted) }) &&
 			!slices.ContainsFunc(super.Fields, func(property *ir.Field) bool { return !impliesProperty(sub, property, deciding) })
 	}
 	return false
@@ -124,7 +168,7 @@ func impliesProperty(t ir.Type, property *ir.Field, deciding map[typePair]bool) 
 	if isOptionalProperty(t, property.Name) && !property.Optional {
 		return false
 	}
-	return (isHeldAs(own, property.Type) || property.Optional && !isDynamic(own)) && implies(own, property.Type, deciding)
+	return (isHeldAs(own, property.Type) || property.Optional && !isDynamic(own)) && implies(own, property.Type, false, deciding)
 }
 
 // impliesMethod reports whether objects of type t have an object type's method as it is. A
