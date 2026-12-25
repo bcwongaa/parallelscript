@@ -123,3 +123,17 @@ own<string | undefined>(undefined, (s) => s!);
 own<string | undefined>("", (s) => s!);
 own<number | null>(0, (n) => "n" + n);
 own<boolean | undefined>(false, () => "b");
+
+// One value given on both through a `??`, which replaces its null, and as it is.
+function shown<T>(value: T, f: (value: T) => string, plain: boolean): void {
+  const text = value && f(value);
+  const either = plain ? text : (text ?? "none");
+  const other = plain ? (text ?? "none") : text;
+  let last = text ?? "first";
+  console.log(either, other, last);
+  last = text;
+  console.log(last === text, last);
+}
+shown<User | null>(null, (u) => u!.name, true);
+shown<User | null>(null, (u) => u!.name, false);
+shown<User | null>(ann, (u) => u!.name, false);

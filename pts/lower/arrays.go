@@ -1723,7 +1723,11 @@ func (l *lowerer) arrayTypeOfOnlyUse(symbol *ast.Symbol) ir.Type {
 		ast.WalkUpParenthesizedExpressions(use.Parent).Kind == ast.KindSatisfiesExpression { // whose value has the array's own type
 		return nil
 	}
-	contextual := l.contextualType(outermostFallback(use)) // `ints ?? once` alone asks for nothing: tsc's context there is the type of ints
+	whole := outermostFallback(use) // of `ints ?? once` too: tsc's context for once there is the type of ints
+	contextual := l.contextualType(whole)
+	if contextual == nil && whole != use {
+		contextual = l.typeAt(whole) // `() => leaves ?? once`
+	}
 	if contextual == nil {
 		return nil
 	}

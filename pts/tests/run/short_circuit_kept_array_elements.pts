@@ -63,3 +63,35 @@ for (let i = 0; i < 3; i++) {
   (maybeGauges(true) ?? readable).forEach((gauge) => { gauge.value *= 2; console.log(gauge.note, gauge.value); });
 }
 console.log(counters, gauges, (maybeGauges(true) ?? readable)[0] === gauges[0]);
+
+// Methods with other parameters or another result, chains in any grouping, a member of a union
+// that declares all of an element's properties, and a const next to a kept array.
+interface Grower { size: number; copy(): Shape; fit(other: Square): boolean }
+class Growing extends Shape {
+  copy(): Square { return new Square(this.size); }
+  fit(other: Shape): boolean { return other.size <= this.size; }
+}
+const growing = [new Growing(3)];
+const growers: Grower[] = [];
+const maybeGrowing = (yes: boolean): Growing[] | undefined => (yes ? growing : undefined);
+for (const g of maybeGrowing(true) ?? growers) { g.size++; console.log(g.copy().size, g.fit(new Square(4)), g.fit(new Square(5))); }
+(maybeGrowing(true) ?? growers).forEach((g) => { g.size += 10; });
+const [grown] = maybeGrowing(true) ?? growers;
+grown.size += 100;
+console.log(growing[0].size);
+for (const shape of tiles() ?? (maybeSquares(true) ?? shapes)) shape.size = 7;
+for (const shape of (tiles() || maybeSquares(true)) || shapes) shape.size++;
+for (const shape of tiles() ?? maybeSquares(true) ?? [new Shape(1)]) shape.size++;
+console.log(squares);
+type Block = { kind: "text"; x: number } | { kind: "list"; x: number; items: Shape[] };
+const lists: Extract<Block, { kind: "list" }>[] = [{ kind: "list", x: 1, items: [] }];
+const texts: { kind: "text"; x: number }[] = [{ kind: "text", x: 5 }];
+const blocks: Block[] = [];
+const ifAny = <T>(list: T[]): T[] | undefined => (list.length > 0 ? list : undefined);
+for (const block of ifAny(lists) ?? blocks) { block.x++; if (block.kind === "list") block.items.push(new Shape(block.x)); }
+for (const block of ifAny(texts) ?? blocks) block.x *= 2;
+console.log(lists, texts);
+const spare = [{ value: 1, name: "spare" }];
+const pick = (list?: { value: number }[]) => list ?? spare;
+pick()[0].value++;
+console.log(pick(), pick([]).length);

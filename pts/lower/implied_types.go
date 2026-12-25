@@ -19,9 +19,66 @@ func takenAsItIs(from, to ir.Type) bool {
 		return !slices.ContainsFunc(u.Members, func(m ir.Type) bool { return !takenAsItIs(m, to) })
 	}
 	if u, ok := to.(*ir.Union); ok {
-		return slices.ContainsFunc(u.Members, func(m ir.Type) bool { return takenAsItIs(from, m) })
+		members := covering(u, from)
+		if class, ok := from.(*ir.Class); len(members) == 0 || ok && !class.Shape {
+			members = u.Members // which are asked next, and a class's instance is copied last of all
+		}
+		return slices.ContainsFunc(members, func(m ir.Type) bool { return takenAsItIs(from, m) })
 	}
 	return ir.IsNumeric(from) && ir.IsNumeric(to) || isFunction(from) && isFunction(to) || implies(from, to, map[typePair]bool{})
+}
+
+// takesElements reports whether the elements of from, an array or a tuple, go into the
+// array to as they are.
+func takesElements(from ir.Type, to *ir.Array) bool {
+	if array, ok := from.(*ir.Array); ok {
+		return takenAsItIs(array.Elem, to.Elem)
+	}
+	return isTuple(from) && !slices.ContainsFunc(from.(*ir.Class).Fields, func(elem *ir.Field) bool { return !takenAsItIs(elem.Type, to.Elem) })
+}
+
+// covering is the members of u that a value of type t is read as: those that declare every
+// property that t declares and that one of u's object types declares (convert.c's
+// covering). The others would leave out one of its properties: a `{ kind: "list", items }`
+// is no `{ kind: "text" }`, though the IR's types, where a tag is a string, say it fits.
+func covering(u *ir.Union, t ir.Type) []ir.Type {
+	var declared []string
+	objects := 0
+	for _, m := range u.Members {
+		if names, ok := objectProperties(m); ok {
+			objects++
+			declared = append(declared, names...)
+		}
+	}
+	if objects < 2 {
+		return u.Members
+	}
+	return slices.DeleteFunc(slices.Clone(u.Members), func(m ir.Type) bool {
+		return slices.ContainsFunc(declared, func(name string) bool { return propertyType(t, name) != nil && propertyType(m, name) == nil })
+	})
+}
+
+// objectProperties is the names of the properties an object type declares, other than its
+// methods; ok is false for other types, classes among them.
+func objectProperties(t ir.Type) (names []string, ok bool) {
+	var fields []*ir.Field
+	switch t := t.(type) {
+	case *ir.Interface:
+		fields = t.Fields
+	case *ir.Class:
+		if !t.Shape || t.Tuple {
+			return nil, false
+		}
+		fields = t.Fields
+	default:
+		return nil, false
+	}
+	for _, field := range fields {
+		if !field.Method {
+			names = append(names, field.Name)
+		}
+	}
+	return names, true
 }
 
 // typePair is a question that implies answers.
@@ -40,7 +97,7 @@ func implies(sub, super ir.Type, deciding map[typePair]bool) bool {
 	}
 	switch super := super.(type) {
 	case *ir.Union:
-		return slices.ContainsFunc(super.Members, func(m ir.Type) bool { return implies(sub, m, deciding) })
+		return slices.ContainsFunc(covering(super, sub), func(m ir.Type) bool { return implies(sub, m, deciding) })
 	case *ir.Class:
 		class, ok := sub.(*ir.Class)
 		return ok && !super.Shape && isSubclassOf(class, super)
@@ -49,7 +106,7 @@ func implies(sub, super ir.Type, deciding map[typePair]bool) bool {
 			return false
 		}
 		deciding[pair] = true
-		return !slices.ContainsFunc(super.Methods, func(method *ir.InterfaceMethod) bool { return !providesMethod(sub, method) }) &&
+		return !slices.ContainsFunc(super.Methods, func(method *ir.InterfaceMethod) bool { return !impliesMethod(sub, method, len(deciding) == 1) }) &&
 			!slices.ContainsFunc(super.Fields, func(property *ir.Field) bool { return !impliesProperty(sub, property, deciding) })
 	}
 	return false
@@ -67,6 +124,29 @@ func impliesProperty(t ir.Type, property *ir.Field, deciding map[typePair]bool) 
 		return false
 	}
 	return (isHeldAs(own, property.Type) || property.Optional && !isDynamic(own)) && implies(own, property.Type, deciding)
+}
+
+// impliesMethod reports whether objects of type t have an object type's method as it is. A
+// class's method of the name does, and that of any object that is converted itself: a call
+// converts its arguments and its result (D-078). What an object type says of an object that
+// a property holds must be the same signature.
+func impliesMethod(t ir.Type, method *ir.InterfaceMethod, isConverted bool) bool {
+	switch t := t.(type) {
+	case *ir.Class:
+		if !t.Shape {
+			return t.Method(method.Name, ir.Plain) != nil
+		}
+		field := t.Field(method.Name)
+		if field == nil || !field.Method {
+			return false
+		}
+		ft := field.Type.(*ir.FuncType)
+		return isConverted || ft.Result == method.Result && slices.Equal(ft.Params[1:], method.Params)
+	case *ir.Interface:
+		own := t.Method(method.Name)
+		return own != nil && (isConverted || own.Result == method.Result && slices.Equal(own.Params, method.Params))
+	}
+	return false
 }
 
 // isOptionalProperty reports whether the object type t declares its property name optional.

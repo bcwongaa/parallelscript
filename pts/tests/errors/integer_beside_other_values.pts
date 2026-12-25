@@ -1,0 +1,14 @@
+// The operand of a `?:`, `??` or `||` that is a string or null beside an integer is checked
+// like any other expression (C454, H19c review 9).
+function show(n: i32): string { return "s" + n; }
+function text(x: i32 | string): string { return "" + x; }
+function orNull(x: i32 | null): string { return "" + x; }
+const half: number = 1.5;
+const seven = 7 as i32;
+console.log(text(seven > 3 ? show(half) : seven));
+console.log(text(seven > 8 ? seven : show(half)));
+console.log(orNull(seven > 3 ? null : half));
+
+// error: integer_beside_other_values.pts:8:35 - error PTS2001: a number doesn't convert to i32
+// error: integer_beside_other_values.pts:9:43 - error PTS2001: a number doesn't convert to i32
+// error: integer_beside_other_values.pts:10:20 - error PTS2001: a number doesn't convert to i32

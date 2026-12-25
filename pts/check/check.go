@@ -622,9 +622,11 @@ func (c *pass) pair(node *ast.Node, a *ast.Node, aType *Numeric, b *ast.Node, ex
 		aType = ptr(c.nullishLeft(a, expected))
 	}
 	if expected != nil && aType == nil && c.holdsOther(b) { // `c ? 7 : undefined` where an int | undefined goes (D-172)
+		c.visit(b)
 		return c.expr(a, expected)
 	}
 	if expected != nil && aType == nil && c.holdsOther(a) {
+		c.visit(a)
 		return c.expr(b, expected)
 	}
 	switch {

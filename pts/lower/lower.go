@@ -1126,7 +1126,7 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 		return &ir.NewArray{Array: target.(*ir.Array), Length: value.(*ir.NewArray).Length} // `new Array<string>(n)` as a `(string | undefined)[]`
 	case isDynamicArray(value.Type()) && isArray(target):
 		return l.dynamicConversion(box(value), target, node) // an any[] (`new Array(n).fill(0)`, `Array.from(…, () => [])`) copied and checked, as dynamic data is (D-071)
-	case (isArray(value.Type()) || isTuple(value.Type())) && isArray(target) && (l.isNewArray(node) || l.isReadOnlyArgument(node) || l.isFlattened(node)) && !l.copiesInstanceElements(target, node):
+	case (isArray(value.Type()) || isTuple(value.Type())) && isArray(target) && (l.isNewArray(node) || l.isReadOnlyArgument(node) && !copiesHeldElements(node, value.Type(), target) || l.isFlattened(node)) && !l.copiesInstanceElements(target, node):
 		if isTuple(value.Type()) {
 			return l.tupleAsArray(value, target.(*ir.Array), node)
 		}

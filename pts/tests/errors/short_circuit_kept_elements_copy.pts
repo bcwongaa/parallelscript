@@ -20,8 +20,30 @@ for (const group of kept(groups) ?? others) group.n++;
 for (const row of kept(rows) ?? otherRows) row.push(new Base(1));
 (kept(maps) ?? otherMaps).forEach((map) => map.set("a", new Base(1)));
 (kept(configs) ?? loose).forEach((config) => { config.path += "!"; });
+type Block = { kind: "text"; x: number } | { kind: "list"; x: number; items: Base[] };
+const lists: { kind: "list"; x: number; items: Sub[] }[] = [];
+const blocks: Block[] = [];
+for (const block of kept(lists) ?? blocks) block.x++;
+interface Named extends Group { name: string }
+const named: Named[] = [];
+for (const group of kept(named) ?? kept(groups) ?? others) group.n++;
+const fill = (list: Base[][]): void => { for (const row of list) row.push(new Base(1)); };
+fill(kept(rows) ?? otherRows);
+interface Maker { make(): Sub }
+const makers: { n: number; maker: Maker }[] = [];
+const otherMakers: { n: number; maker: { make(): Base } }[] = [];
+for (const entry of kept(makers) ?? otherMakers) entry.n++;
+interface Button { label: string; click: () => number }
+const buttons: Button[] = [];
+const otherButtons: { label: string; click: () => void }[] = [];
+(kept(buttons) ?? otherButtons).forEach((button) => { button.label += "!"; });
 
 // error: short_circuit_kept_elements_copy.pts:19:21 - error PTS1001: using a {items: Sub[]; n: number}[] as a {items: Base[]; n: number}[] where it may be changed or kept
 // error: short_circuit_kept_elements_copy.pts:20:19 - error PTS1001: using a Sub[][] as a Base[][] where it may be changed or kept
 // error: short_circuit_kept_elements_copy.pts:21:2 - error PTS1001: using a Map<string, Sub>[] as a Map<string, Base>[] where it may be changed or kept
 // error: short_circuit_kept_elements_copy.pts:22:2 - error PTS1001: using a {path: string; retries: number}[] as a {path: string; retries: null | number}[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:26:21 - error PTS1001: using a {items: Sub[]; kind: string; x: number}[] as a ({items: Base[]; kind: string; x: number} | {kind: string; x: number})[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:29:21 - error PTS1001: using a {items: Sub[]; n: number; name: string}[] as a {items: Sub[]; n: number}[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:31:6 - error PTS1001: using a Sub[][] as a Base[][] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:35:21 - error PTS1001: using a {maker: {make(): Sub}; n: number}[] as a {maker: {make(): Base}; n: number}[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:39:2 - error PTS1001: using a {click: () => number; label: string}[] as a {click: () => void; label: string}[] where it may be changed or kept
