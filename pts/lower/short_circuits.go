@@ -351,20 +351,26 @@ func (l *lowerer) keptOperand(falsy bool, x ir.Expr, target ir.Type, node *ast.N
 
 // mayCopyKept reports whether the arrays, tuples and maps among members, the types of x that
 // target doesn't hold, may convert to target by a copy (D-094: a new array, or an argument
-// only read), and reports the first that may not. x is the value of node, the left of a
-// `||` or `??`; a member tsc narrowed out doesn't count.
+// only read, whose elements go as they are or are new too), and reports the first that may
+// not. x is the value of node, the left of a `||` or `??`; a member tsc narrowed out doesn't
+// count.
 func (l *lowerer) mayCopyKept(x ir.Expr, members []ir.Type, target ir.Type, node *ast.Node) bool {
 	whole := valueConsumer(node).Parent // `f(maybe || [])`, an argument that f only reads
 	argument := l.isReadOnlyArgument(valueConsumer(whole))
+	isNew := l.isNewArray(node)
 	mayCopy := func(m ir.Type) bool {
-		return !isMap(m) && (l.isNewArray(node) || argument && !copiesHeldElements(whole, m, target)) && !l.copiesInstanceElements(target, node)
+		return !isMap(m) && (isNew || argument && !copiesHeldElements(whole, m, target)) && !l.copiesInstanceElements(target, node)
 	}
 	narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(node)), node)
 	return !slices.ContainsFunc(members, func(m ir.Type) bool {
-		if narrowed == nil || !holdsMember(narrowed, m) || !isArray(m) && !isTuple(m) && !isMap(m) || mayCopy(m) {
+		if narrowed == nil || !holdsMember(narrowed, m) || !isArray(m) && !isTuple(m) && !isMap(m) {
 			return false
 		}
-		return l.convert(fromUnion(x, m), target, whole) == nil
+		if isNew && copiesElementsOf(m, target) && !l.makesElements(node, elementOf(target)) {
+			l.reportKeptCopy(m, target, whole)
+			return true
+		}
+		return !mayCopy(m) && l.convert(fromUnion(x, m), target, whole) == nil
 	})
 }
 
@@ -372,8 +378,14 @@ func (l *lowerer) mayCopyKept(x ir.Expr, members []ir.Type, target ir.Type, node
 // from, and a copy of it into target copies its elements too, so that what a function writes
 // to one through its parameter would be lost (`fill(rows ?? others)` with `row.push(…)`).
 func copiesHeldElements(node *ast.Node, from ir.Type, target ir.Type) bool {
+	return isFallback(skipParensAndSatisfies(node)) && copiesElementsOf(from, target)
+}
+
+// copiesElementsOf reports whether an array of type from that converts to target, an array
+// type, has its elements copied.
+func copiesElementsOf(from ir.Type, target ir.Type) bool {
 	array, ok := target.(*ir.Array)
-	return ok && isFallback(skipParensAndSatisfies(node)) && !takesElements(from, array)
+	return ok && !takesElements(from, array)
 }
 
 // keepsOtherArray reports whether node is a `||` or `??` one of whose operands may be an
@@ -409,9 +421,13 @@ func (l *lowerer) takesElementsOf(operand *ast.Node, whole *ir.Array) bool {
 }
 
 // fallbackArray is the type of the array that the value of node, a `||` or `??` or an operand
-// of one, may be, or nil if it may be something else than an array, null or undefined.
+// of one, may be, or nil if it may be something else than an array, null or undefined; a
+// falsy value too for the left of a `||`, which replaces it (`(on && subs) || bases`).
 func (l *lowerer) fallbackArray(node *ast.Node) *ir.Array {
 	t := l.checker.GetNonNullableType(l.typeAt(node))
+	if value := valueConsumer(node); isFallback(value.Parent) && value.Parent.AsBinaryExpression().OperatorToken.Kind == ast.KindBarBarToken && value.Parent.AsBinaryExpression().Left == value {
+		t = l.checker.PtsTruthyType(t)
+	}
 	if !l.checker.IsArrayType(t) {
 		return nil
 	}

@@ -86,7 +86,7 @@ type typePair struct{ sub, super ir.Type }
 
 // implies reports whether every value of type sub is one of type super, held as super holds
 // it, as convert.c's implies decides it at run time. It errs on the side of false. deciding
-// are the pairs being decided, which hold for recursive types.
+// are the pairs being decided, which hold for recursive types; one that is decided leaves it.
 func implies(sub, super ir.Type, deciding map[typePair]bool) bool {
 	pair := typePair{sub, super}
 	if super == ir.Value || holdsAsItIs(super, sub) || super == ir.Number && ir.IsNumeric(sub) || deciding[pair] {
@@ -106,6 +106,7 @@ func implies(sub, super ir.Type, deciding map[typePair]bool) bool {
 			return false
 		}
 		deciding[pair] = true
+		defer delete(deciding, pair)
 		return !slices.ContainsFunc(super.Methods, func(method *ir.InterfaceMethod) bool { return !impliesMethod(sub, method, len(deciding) == 1) }) &&
 			!slices.ContainsFunc(super.Fields, func(property *ir.Field) bool { return !impliesProperty(sub, property, deciding) })
 	}

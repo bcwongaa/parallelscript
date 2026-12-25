@@ -37,6 +37,19 @@ interface Button { label: string; click: () => number }
 const buttons: Button[] = [];
 const otherButtons: { label: string; click: () => void }[] = [];
 (kept(buttons) ?? otherButtons).forEach((button) => { button.label += "!"; });
+interface SubBox { kind: string; inner: { items: Sub[] } }
+interface BaseBox { kind: string; inner: { items: Base[] } }
+const boxed: { n: number; box: SubBox }[] = [];
+const otherBoxed: { n: number; box: BaseBox | (BaseBox & { note?: string }) | null }[] = [];
+for (const entry of kept(boxed) ?? otherBoxed) entry.n++;
+// A new array holds the elements it was made of.
+for (const group of kept(groups)?.filter((group) => group.n > 0) ?? others) group.n++;
+for (const config of kept(configs)?.slice() || loose) config.path += "!";
+const active = Date.now() > 0 ? configs.toSorted((a, b) => a.retries - b.retries) : undefined;
+(active ?? loose).forEach((config) => { config.path += "!"; });
+for (const config of kept(configs)?.map((config) => config) ?? loose) config.path += "!";
+for (const row of (Date.now() > 0 ? [rows[0]] : undefined) ?? otherRows) row.push(new Base(1));
+for (const group of kept(groups)?.map((group) => ({ n: group.n, items: group.items })) ?? others) group.items.push(new Base(1));
 
 // error: short_circuit_kept_elements_copy.pts:19:21 - error PTS1001: using a {items: Sub[]; n: number}[] as a {items: Base[]; n: number}[] where it may be changed or kept
 // error: short_circuit_kept_elements_copy.pts:20:19 - error PTS1001: using a Sub[][] as a Base[][] where it may be changed or kept
@@ -47,3 +60,10 @@ const otherButtons: { label: string; click: () => void }[] = [];
 // error: short_circuit_kept_elements_copy.pts:31:6 - error PTS1001: using a Sub[][] as a Base[][] where it may be changed or kept
 // error: short_circuit_kept_elements_copy.pts:35:21 - error PTS1001: using a {maker: {make(): Sub}; n: number}[] as a {maker: {make(): Base}; n: number}[] where it may be changed or kept
 // error: short_circuit_kept_elements_copy.pts:39:2 - error PTS1001: using a {click: () => number; label: string}[] as a {click: () => void; label: string}[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:44:21 - error PTS1001: using a {box: {inner: {items: Sub[]}; kind: string}; n: number}[] as a {box: null | {inner: {items: Base[]}; kind: string; note?: string | undefined} | {inner: {items: Base[]}; kind: string}; n: number}[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:46:21 - error PTS1001: using a {items: Sub[]; n: number}[] as a {items: Base[]; n: number}[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:47:22 - error PTS1001: using a {path: string; retries: number}[] as a {path: string; retries: null | number}[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:49:2 - error PTS1001: using a {path: string; retries: number}[] as a {path: string; retries: null | number}[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:50:22 - error PTS1001: using a {path: string; retries: number}[] as a {path: string; retries: null | number}[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:51:19 - error PTS1001: using a Sub[][] as a Base[][] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:52:21 - error PTS1001: using a {items: Sub[]; n: number}[] as a {items: Base[]; n: number}[] where it may be changed or kept

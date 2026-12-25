@@ -145,6 +145,12 @@ func (c *Checker) PtsReducedType(t *Type) *Type {
 	return c.getReducedType(t)
 }
 
+// PtsTruthyType is t without the members whose values are all falsy: what `x || y` keeps of
+// an x of type t.
+func (c *Checker) PtsTruthyType(t *Type) *Type {
+	return c.removeDefinitelyFalsyTypes(t)
+}
+
 // PtsFlowTypeOfReference returns the type that control flow analysis narrows reference to
 // where it is, starting from declaredType instead of the reference's declared type: what
 // the tests before it leave of a wider type's values, such as an enum's representation's
