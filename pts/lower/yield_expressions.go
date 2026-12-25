@@ -686,13 +686,20 @@ func (l *lowerer) hoistedBranchValue(node *ast.Node, target ir.Type) ([]ir.Stmt,
 	if x == nil {
 		return nil, nil, false
 	}
-	if x.Type() == ir.Value && rightValue(node).Kind == ast.KindYieldExpression && !l.isDynamicSource(node) {
-		if pt := l.irTypeOrNone(l.typeAt(node), node); pt != nil && pt != ir.Void && isPrimitiveOrNullishIR(pt) && targetHoldsType(target, pt) {
-			if conv := l.checkedConversion(x, pt, node); conv != nil {
-				if fu, ok := conv.(*ir.FromUnion); ok {
-					l.checkedPrimitives[fu] = true
+	if x.Type() == ir.Value && !cannotHoldArrayOrTuple(target) && !l.isDynamicSource(node) {
+		rv := rightValue(node)
+		if rv.Kind == ast.KindYieldExpression || rv.Kind == ast.KindAwaitExpression {
+			pt := l.irTypeOrNone(l.typeAt(node), node)
+			if rv.Kind == ast.KindAwaitExpression && pt == ir.Void {
+				pt = ir.Undefined
+			}
+			if pt != nil && pt != ir.Void && isPrimitiveOrNullishIR(pt) && targetHoldsType(target, pt) {
+				if rv.Kind == ast.KindYieldExpression && holdsMember(target, ir.Undefined) && !holdsMember(pt, ir.Undefined) {
+					pt = l.withUndefined(pt)
 				}
-				x = conv
+				if conv := l.checkedConversion(x, pt, node); conv != nil {
+					x = conv
+				}
 			}
 		}
 	}

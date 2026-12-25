@@ -220,42 +220,42 @@ func (l *lowerer) narrowedUnionRead(x ir.Expr, narrow ir.Type, node *ast.Node) i
 		// Its value is checked as a dynamic value is (D-089, D-140): a tuple's or an object
 		// type's too, whose narrowed read isn't (H11b review round 1).
 		read := &ir.FromUnion{X: box(x), To: narrow}
-		if narrow != ir.Void && isPrimitiveOrNullishIR(narrow) && l.isFixedTuplePrimitiveSlot(node) {
-			l.checkedPrimitives[read] = true
+		if !cannotHoldArrayOrTuple(x.Type()) && l.fixedTuplePrimitiveSlotType(node) == nil {
+			l.staleNarrowings[read] = true
 		}
 		return read
 	}
 	return &ir.FromUnion{X: x, To: narrow}
 }
 
-// isFixedTuplePrimitiveSlot reports whether node is an element access at a constant index
-// strictly before any rest/variadic element of a tuple whose declared slot type is
-// primitive or nullish (never a stale control-flow narrowing of a container union).
-func (l *lowerer) isFixedTuplePrimitiveSlot(node *ast.Node) bool {
+// fixedTuplePrimitiveSlotType reports the primitive/nullish IR type of node when node is
+// an element access at a constant index strictly before any rest/variadic element of a
+// tuple whose declared slot type is primitive or nullish; nil otherwise.
+func (l *lowerer) fixedTuplePrimitiveSlotType(node *ast.Node) ir.Type {
 	if node == nil || node.Kind != ast.KindElementAccessExpression {
-		return false
+		return nil
 	}
 	access := node.AsElementAccessExpression()
 	index := ast.SkipParentheses(access.ArgumentExpression)
 	if index.Kind != ast.KindNumericLiteral {
-		return false
+		return nil
 	}
 	idx, err := strconv.Atoi(index.Text())
 	if err != nil || idx < 0 {
-		return false
+		return nil
 	}
 	objType := l.checker.GetNonNullableType(l.typeAt(access.Expression))
 	if !checker.IsTupleType(objType) {
-		return false
+		return nil
 	}
 	flags := objType.TargetTupleType().ElementFlags()
 	args := l.checker.GetTypeArguments(objType)
 	if idx >= len(flags) || idx >= len(args) {
-		return false
+		return nil
 	}
 	for i := 0; i <= idx; i++ {
 		if flags[i]&checker.ElementFlagsVariable != 0 {
-			return false
+			return nil
 		}
 	}
 	slotType := args[idx]
@@ -263,7 +263,10 @@ func (l *lowerer) isFixedTuplePrimitiveSlot(node *ast.Node) bool {
 		slotType = l.instantiate(slotType)
 	}
 	slotIR := l.irTypeOrNone(slotType, node)
-	return slotIR != nil && slotIR != ir.Void && isPrimitiveOrNullishIR(slotIR)
+	if slotIR != nil && slotIR != ir.Void && isPrimitiveOrNullishIR(slotIR) {
+		return slotIR
+	}
+	return nil
 }
 
 // isCheckedClass reports whether t is a class, not a shape or a tuple: a union's value
@@ -749,6 +752,29 @@ func isPrimitiveOrNullishIR(t ir.Type) bool {
 	return ir.IsNumeric(t) || t == ir.Bool || t == ir.String || t == ir.Null || t == ir.Undefined || t == ir.Void
 }
 
+// cannotHoldArrayOrTuple reports whether a value of IR type t can never be an array or
+// tuple at run time (primitives, null/undefined/void, non-tuple classes/shapes, functions,
+// maps/sets/records, and unions solely of those; interfaces and ir.Value stay false).
+func cannotHoldArrayOrTuple(t ir.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t := t.(type) {
+	case *ir.Union:
+		for _, m := range t.Members {
+			if !cannotHoldArrayOrTuple(m) {
+				return false
+			}
+		}
+		return len(t.Members) > 0
+	case *ir.Class:
+		return !t.Tuple
+	case *ir.FuncType, *ir.MapType:
+		return true
+	}
+	return isPrimitiveOrNullishIR(t)
+}
+
 // exprMentionsLocal reports whether expr references local anywhere inside it.
 func exprMentionsLocal(local *ir.Local, expr ir.Expr) bool {
 	if expr == nil {
@@ -979,7 +1005,7 @@ func localDoesNotEscape(local *ir.Local, expr ir.Expr) bool {
 		return localDoesNotEscape(local, e.In)
 	case *ir.ArrayCall:
 		switch e.Op {
-		case ir.ArrayLength, ir.ArrayReverse, ir.ArraySort, ir.ArraySortWith, ir.ArrayFill,
+		case ir.ArrayLength, ir.ArraySetLength, ir.ArrayReverse, ir.ArraySort, ir.ArraySortWith, ir.ArrayFill,
 			ir.ArraySplice, ir.ArrayCopy, ir.ArraySlice, ir.ArrayHas, ir.ArrayIndexOf,
 			ir.ArrayLastIndexOf, ir.ArrayIncludes, ir.ArrayJoin, ir.ArrayKeys, ir.ArrayWith:
 			if len(e.Args) > 0 && !localDoesNotEscape(local, e.Args[0]) {
@@ -1015,6 +1041,9 @@ func (l *lowerer) constFreshAt(decl *ast.Node) bool {
 	name := decl.Name().Text()
 	var visit func(n *ast.Node) bool
 	visit = func(n *ast.Node) bool {
+		if ast.IsTypeNode(n) {
+			return false
+		}
 		if n.Kind == ast.KindIdentifier && n != decl.Name() && n.Text() == name && l.valueSymbolAt(n) == symbol {
 			uses++
 			useIdent = n
@@ -1049,16 +1078,16 @@ func (l *lowerer) isNewNullableArrayIR(x ir.Expr, bindVals map[*ir.Local]ir.Expr
 	}
 	switch e := x.(type) {
 	case *ir.FromUnion:
-		// Checked unboxing of a fixed pre-rest primitive tuple slot (`[false, ...Sub[][]][0]`)
-		// or a dynamic-get primitive read (`rec["other"]` on an intersection record) checks
-		// the primitive tag at run time and can never produce an array. Otherwise (including
-		// stale-narrowed `FromUnion{Box(x), ir.Bool}` and `kept as any`), require the
-		// underlying source expression to be primitive/nullish or fresh.
-		if e.To != ir.Void && isPrimitiveOrNullishIR(e.To) {
-			if l.checkedPrimitives[e] {
-				return true
-			}
-			if cb, ok := e.X.(*ir.CallBuiltin); ok && cb.Builtin == ir.DynamicGet {
+		// Checked unboxing to a non-container type (or an unboxed non-stale narrowing to a
+		// primitive/nullish type or from a non-container union) can never produce an array
+		// or tuple, except stale-narrowed reads of container unions (marked by
+		// narrowedUnionRead so D-094 rejects them consistently).
+		if e.To != ir.Void && !l.staleNarrowings[e] {
+			if e.X.Type() == ir.Value {
+				if cannotHoldArrayOrTuple(e.To) {
+					return true
+				}
+			} else if cannotHoldArrayOrTuple(e.X.Type()) || isPrimitiveOrNullishIR(e.To) {
 				return true
 			}
 		}
@@ -1072,7 +1101,7 @@ func (l *lowerer) isNewNullableArrayIR(x ir.Expr, bindVals map[*ir.Local]ir.Expr
 	case *ir.Sequence:
 		return l.isNewNullableArrayIR(e.Y, bindVals, seen)
 	case *ir.Bind:
-		if isPrimitiveOrNullishIR(e.Type()) {
+		if cannotHoldArrayOrTuple(e.Type()) {
 			return true
 		}
 		next := make(map[*ir.Local]ir.Expr, len(bindVals)+1)
@@ -1082,8 +1111,26 @@ func (l *lowerer) isNewNullableArrayIR(x ir.Expr, bindVals map[*ir.Local]ir.Expr
 		}
 		return l.isNewNullableArrayIR(e.In, next, seen)
 	case *ir.Conditional:
-		return l.isNewNullableArrayIR(e.Then, bindVals, seen) &&
-			l.isNewNullableArrayIR(e.Else, bindVals, seen)
+		thenVals, elseVals := bindVals, bindVals
+		if truthy, ok := e.Cond.(*ir.Truthy); ok {
+			if ref, ok := truthy.X.(*ir.LocalRef); ok {
+				if _, bound := bindVals[ref.Local]; bound {
+					elseVals = make(map[*ir.Local]ir.Expr, len(bindVals))
+					maps.Copy(elseVals, bindVals)
+					elseVals[ref.Local] = &ir.BoolConst{Value: false}
+				}
+			}
+		} else if nullish, ok := e.Cond.(*ir.IsNullish); ok {
+			if ref, ok := nullish.X.(*ir.LocalRef); ok {
+				if _, bound := bindVals[ref.Local]; bound {
+					thenVals = make(map[*ir.Local]ir.Expr, len(bindVals))
+					maps.Copy(thenVals, bindVals)
+					thenVals[ref.Local] = &ir.NullConst{}
+				}
+			}
+		}
+		return l.isNewNullableArrayIR(e.Then, thenVals, seen) &&
+			l.isNewNullableArrayIR(e.Else, elseVals, seen)
 	case *ir.Logical:
 		if e.Op == ir.And {
 			return l.isNewNullableArrayIR(e.Y, bindVals, seen)
@@ -1106,28 +1153,39 @@ func (l *lowerer) isNewNullableArrayIR(x ir.Expr, bindVals map[*ir.Local]ir.Expr
 			return false
 		case ir.ArrayElement, ir.ArrayPop, ir.ArrayShift, ir.ArrayAt:
 			if len(e.Args) > 0 {
-				if arr, ok := e.Args[0].Type().(*ir.Array); ok && isPrimitiveOrNullishIR(arr.Elem) {
+				if arr, ok := e.Args[0].Type().(*ir.Array); ok && cannotHoldArrayOrTuple(arr.Elem) {
 					return true
 				}
 			}
 			return false
 		}
 	case *ir.MapCall:
-		if e.Op == ir.MapGet && e.Map != nil && isPrimitiveOrNullishIR(e.Map.Value) {
+		if e.Op == ir.MapGet && e.Map != nil && cannotHoldArrayOrTuple(e.Map.Value) {
 			return true
 		}
 	case *ir.CallBuiltin:
 		switch e.Builtin {
-		case ir.StringSplit, ir.ArrayFromString, ir.ValueKeyArray, ir.ValueToArray,
-			ir.ValueValues, ir.ValueEntries, ir.IterationRest:
+		case ir.StringSplit, ir.ArrayFromString, ir.ValueKeys, ir.ValueKeyArray, ir.ValueToArray,
+			ir.ValueValues, ir.ValueEntries, ir.IterationRest,
+			ir.StringElement, ir.StringAt, ir.StringCodePointAt, ir.JSONStringify:
 			return true
 		}
 	case *ir.Call:
-		if e.Func != nil && e.Func.Builds && isArray(e.Func.Result) {
-			return true
+		if e.Func != nil {
+			if e.Func.Builds && isArray(e.Func.Result) {
+				return true
+			}
+			if l.nonContainerFns[e.Func] {
+				return true
+			}
+			switch e.Func.Extern {
+			case "pts_typed_array_at", "pts_typed_array_element", "pts_typed_array_to_array",
+				"pts_regexp_exec", "pts_string_match", "pts_string_split_value":
+				return true
+			}
 		}
 	case *ir.LocalRef:
-		if isPrimitiveOrNullishIR(e.Local.Type) {
+		if cannotHoldArrayOrTuple(e.Local.Type) {
 			return true
 		}
 		if seen[e.Local] {
@@ -1150,7 +1208,7 @@ func (l *lowerer) isNewNullableArrayIR(x ir.Expr, bindVals map[*ir.Local]ir.Expr
 		}
 		return false
 	}
-	return isPrimitiveOrNullishIR(x.Type())
+	return cannotHoldArrayOrTuple(x.Type())
 }
 
 // narrowedIncludes reports whether tsc's narrowed non-nullish IR type includes member m.
@@ -1238,9 +1296,6 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 		} else if x.Type() != ir.Value {
 			return l.convert(x, target, leftNode)
 		}
-		if isCheckable(target) {
-			return l.checkedConversion(x, target, wholeNode)
-		}
 		if tu, ok := target.(*ir.Union); ok {
 			var falsyMembers []ir.Type
 			for _, m := range tu.Members {
@@ -1265,6 +1320,9 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 				return &ir.ToUnion{X: checked, To: tu}
 			}
 		}
+		if isCheckable(target) {
+			return l.checkedConversion(x, target, wholeNode)
+		}
 		return throwTypeMismatch(target)
 	}
 	if u, ok := x.Type().(*ir.Union); ok {
@@ -1285,17 +1343,19 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 	}
 	if x.Type() == ir.Value {
 		if !l.isDynamicSource(leftNode) {
-			if narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(leftNode)), leftNode); narrowed != nil {
-				var members []ir.Type
-				if nu, ok := narrowed.(*ir.Union); ok {
-					members = nu.Members
-				} else {
-					members = []ir.Type{narrowed}
-				}
-				for _, m := range members {
-					if m != ir.Null && m != ir.Undefined && !holdsMember(target, m) {
-						if l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR) {
-							return nil
+			if !isDynamicArray(target) {
+				if narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(leftNode)), leftNode); narrowed != nil {
+					var members []ir.Type
+					if nu, ok := narrowed.(*ir.Union); ok {
+						members = nu.Members
+					} else {
+						members = []ir.Type{narrowed}
+					}
+					for _, m := range members {
+						if m != ir.Null && m != ir.Undefined && !holdsMember(target, m) {
+							if l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR) {
+								return nil
+							}
 						}
 					}
 				}

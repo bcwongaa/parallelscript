@@ -1,0 +1,198 @@
+// Regression tests for CI cohort_retention failure and H19c Review-9 findings — must match Node verbatim.
+// expect:
+// ci-map-array:1,2,3|0,1,0
+// yield-tnext-undef:y=1,x=undefined|y=1,x=undefined|y=1,x=undefined|side,y=1,x=undefined
+// narrowed-nonstale:15|16|17|18|19
+// tuple-and-typeof:2|15|12|r=3,a0=1|r=3,a0=2
+// builtins-and-find:15|16|17|18|19|a|20
+// async-and-yield-and:15|16|17|18|kept=1,r=2,a0=15|kept=1,r=2,a0=3|kept=1,r=2,a0=21|kept=1,r=2,a0=3
+
+class R9Base { constructor(public a: number) {} }
+class R9Sub extends R9Base { constructor(a: number, public b: string) { super(a); } }
+
+function testMapUntypedArrayFallback(): string {
+  const m = new Map<string, number[]>();
+  m.set("k1", [1, 2, 3]);
+  const r1 = m.get("k1") ?? new Array(3).fill(0);
+  const r2 = m.get("k2") ?? new Array(3).fill(0);
+  r2[1]++;
+  m.set("k2", r2);
+  return r1.join(",") + "|" + m.get("k2")!.join(",");
+}
+
+function testYieldPrimitiveTNextUndefined(): string {
+  const parts: string[] = [];
+  {
+    const log: string[] = [];
+    function* g(pick: boolean): Generator<number, void, number> {
+      const x: number | undefined = pick ? undefined : (yield 1);
+      log.push("x=" + x);
+    }
+    const it: Generator<number, void, any> = g(false);
+    for (const v of it) log.push("y=" + v);
+    parts.push(log.join(","));
+  }
+  {
+    const log: string[] = [];
+    function* g(pick: boolean, c: boolean): Generator<number, void, number> {
+      const x: string | number | undefined = pick ? (c ? "hi" : undefined) : (yield 1);
+      log.push("x=" + x);
+    }
+    const it: Generator<number, void, any> = g(false, false);
+    for (const v of it) log.push("y=" + v);
+    parts.push(log.join(","));
+  }
+  {
+    const log: string[] = [];
+    function* g(): Generator<number, void, number> {
+      const a: string | null = null;
+      const x: string | number | undefined = a ?? (yield 1);
+      log.push("x=" + x);
+    }
+    const it: Generator<number, void, any> = g();
+    for (const v of it) log.push("y=" + v);
+    parts.push(log.join(","));
+  }
+  {
+    const log: string[] = [];
+    function* g(): Generator<number, void, number> {
+      const x: number | undefined = false ? undefined : (log.push("side"), yield 1);
+      log.push("x=" + x);
+    }
+    const it: Generator<number, void, any> = g();
+    for (const v of it) log.push("y=" + v);
+    parts.push(log.join(","));
+  }
+  return parts.join("|");
+}
+
+function testNarrowedNonStale(): string {
+  const flag = true;
+  const x1: false | R9Base = false;
+  let n1 = 0;
+  if (x1 === false) {
+    const r: R9Base[] = (flag ? [new R9Sub(15, "a")] : x1) || [new R9Base(3)];
+    n1 = r[0].a;
+  }
+  let x2: R9Sub[] | false = false;
+  let n2 = 0;
+  if (x2 === false) {
+    const r: R9Base[] = (flag ? [new R9Sub(16, "a")] : x2) || [new R9Base(3)];
+    n2 = r[0].a;
+  }
+  const fParam = (p: false | { n: number }): number => {
+    if (p === false) {
+      const r: R9Base[] = (flag ? [new R9Sub(17, "a")] : p) || [new R9Base(3)];
+      return r[0].a;
+    }
+    return 0;
+  };
+  const n3 = fParam(false);
+  const o: { v: false | R9Base } = { v: false };
+  let n4 = 0;
+  if (o.v === false) {
+    const r: R9Base[] = (flag ? [new R9Sub(18, "a")] : o.v) || [new R9Base(3)];
+    n4 = r[0].a;
+  }
+  const fLocal = (fl: boolean): number => {
+    let lx: R9Sub[] | false = false;
+    if (lx === false) {
+      const r: R9Base[] = (fl ? [new R9Sub(19, "a")] : lx) || [new R9Base(3)];
+      return r[0].a;
+    }
+    return 0;
+  };
+  const n5 = fLocal(true);
+  return [n1, n2, n3, n4, n5].join("|");
+}
+
+function testTupleAndTypeof(): string {
+  const flag = true;
+  const kept: R9Sub[] = [new R9Sub(1, "a")];
+  const t1: [false?, ...R9Sub[][]] = [false, kept];
+  const r1: R9Base[] = (flag ? [new R9Sub(2, "b")] : t1[0]) || [new R9Base(3)];
+  const t2: [false, ...R9Sub[][]] | null = [false, kept];
+  const r2: R9Base[] = (flag ? [new R9Sub(15, "a")] : t2?.[0]) || [new R9Base(3)];
+  const c: R9Sub[] | null = flag ? [new R9Sub(12, "a")] : null;
+  type C = typeof c;
+  const _check: C = null;
+  const r3: R9Base[] = c || [new R9Base(3)];
+  const t3: [R9Sub, R9Sub?] = [new R9Sub(2, "b"), new R9Sub(1, "a")];
+  const fb: (R9Base | undefined)[] = [new R9Base(3)];
+  const r4: (R9Base | undefined)[] = (flag ? t3.toSorted((x, y) => (x?.a ?? 0) - (y?.a ?? 0)) : null) || fb;
+  r4.push(new R9Base(99));
+  const t4: [R9Sub, R9Sub?] = [new R9Sub(1, "a")];
+  const r5: (R9Base | undefined)[] = (flag ? t4.toSpliced(0, 0, new R9Sub(2, "b")) : null) || fb;
+  r5.push(new R9Base(99));
+  void _check;
+  return [
+    r1[0].a,
+    r2[0].a,
+    r3[0].a,
+    "r=" + r4.length + ",a0=" + (r4[0]?.a ?? -1),
+    "r=" + r5.length + ",a0=" + (r5[0]?.a ?? -1),
+  ].join("|");
+}
+
+function testBuiltinsAndFind(): string {
+  const flag = true;
+  const s = "abc";
+  const b1: R9Base[] | string = (flag ? [new R9Sub(15, "a")] : s.at(5)) || [new R9Base(3)];
+  const b2: R9Base[] | number = (flag ? [new R9Sub(16, "a")] : s.codePointAt(5)) || [new R9Base(3)];
+  const u8 = new Uint8Array([0]);
+  const b3: R9Base[] | number = (flag ? [new R9Sub(17, "a")] : u8.at(0)) || [new R9Base(3)];
+  const a: false[] = [false];
+  const b4: R9Base[] = (flag ? [new R9Sub(18, "a")] : a.find(() => true)) || [new R9Base(3)];
+  const b5: R9Base[] = (flag ? [new R9Sub(19, "a")] : a.findLast(() => true)) || [new R9Base(3)];
+  const anyObj: any = { a: 1 };
+  const fb: (string | number)[] = [1];
+  const b6: (string | number)[] = (flag ? Object.keys(anyObj) : false) || fb;
+  const b7: R9Base[] | string = (flag ? [new R9Sub(20, "a")] : JSON.stringify(undefined)) || [new R9Base(3)];
+  const num = (v: R9Base[] | string | number): string | number =>
+    typeof v === "string" || typeof v === "number" ? v : v[0].a;
+  return [num(b1), num(b2), num(b3), b4[0].a, b5[0].a, b6.join(","), num(b7)].join("|");
+}
+
+async function getVoid(): Promise<void> {}
+async function getUndef(): Promise<undefined> { return undefined; }
+
+async function testAsyncAndYieldAnd(): Promise<string> {
+  const flag = true;
+  const a1: R9Base[] = (flag ? [new R9Sub(15, "a")] : await getVoid()) || [new R9Base(3)];
+  const a2: R9Base[] = (flag ? [new R9Sub(16, "a")] : await getUndef()) || [new R9Base(3)];
+  const v3 = flag ? [new R9Sub(17, "a")] : await getVoid();
+  const a3: R9Base[] = v3 || [new R9Base(3)];
+  async function* ag(fl: boolean): AsyncGenerator<number, number, void> {
+    const r: R9Base[] = (fl ? [new R9Sub(18, "a")] : await getVoid()) || [new R9Base(3)];
+    yield 1;
+    return r[0].a;
+  }
+  const ait = ag(true);
+  await ait.next();
+  const a4 = (await ait.next()).value;
+  const kept: R9Sub[] = [new R9Sub(1, "a")];
+  function* gy(): Generator<number, string, R9Sub[] | false> {
+    const r: R9Base[] = ((yield 1) && [new R9Sub(15, "a")]) || [new R9Base(3)];
+    r.push(new R9Base(99));
+    return "kept=" + kept.length + ",r=" + r.length + ",a0=" + r[0].a;
+  }
+  const it1 = gy();
+  it1.next();
+  const y1 = it1.next(kept).value;
+  const it2 = gy();
+  it2.next();
+  const y2 = it2.next(false).value;
+  const syncAnd = (u: R9Sub[] | false): string => {
+    const r: R9Base[] = (u && [new R9Sub(21, "a")]) || [new R9Base(3)];
+    r.push(new R9Base(99));
+    return "kept=" + kept.length + ",r=" + r.length + ",a0=" + r[0].a;
+  };
+  return [a1[0].a, a2[0].a, a3[0].a, a4, y1, y2, syncAnd(kept), syncAnd(false)].join("|");
+}
+
+console.log("ci-map-array:" + testMapUntypedArrayFallback());
+console.log("yield-tnext-undef:" + testYieldPrimitiveTNextUndefined());
+console.log("narrowed-nonstale:" + testNarrowedNonStale());
+console.log("tuple-and-typeof:" + testTupleAndTypeof());
+console.log("builtins-and-find:" + testBuiltinsAndFind());
+console.log("async-and-yield-and:" + await testAsyncAndYieldAnd());

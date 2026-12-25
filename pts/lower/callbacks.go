@@ -214,6 +214,9 @@ func (h *helperBuilder) build() *ir.Func {
 	if h.failed {
 		return nil
 	}
+	if (base == "find" || base == "findLast") && result == ir.Value && (key.typed != nil || (key.array != nil && cannotHoldArrayOrTuple(key.array.Elem))) {
+		l.nonContainerFns[h.fn] = true
+	}
 	return h.fn
 }
 

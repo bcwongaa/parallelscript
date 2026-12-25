@@ -194,7 +194,7 @@ func programWith(ctx context.Context, program *frontend.Program, info *check.Inf
 		mapsInProgress: map[*checker.Type]bool{}, chainObjects: map[*ast.Node]chainObject{}, chainRests: map[*ast.Node]bool{}, instanceofInstances: map[instanceofKey]instanceofResult{}, instanceofLocals: map[instanceofLocal]bool{}, anyMentions: map[*checker.Type]bool{}, generics: map[*ast.Symbol]*genericFunc{}, tableMethodNames: map[string]bool{}, classReceivers: map[*ast.Node]bool{},
 		genericClasses: map[*ast.Symbol]*genericClass{}, classIdentities: map[string]classIdentity{}, classComputed: map[*genericClass]*classComputed{}, computingDecls: map[*ast.Node]*declarationTypes{}, genericStatics: map[*ast.Node]*genericFunc{}, classInstances: map[*ir.Class]*classInstance{}, membersStarted: map[*ir.Class]bool{},
 		tuples: map[string]*ir.Class{}, inKeys: map[string]bool{}, tuplesInProgress: map[*checker.Type]bool{}, bindings: map[*ir.Func][]*parameterBinding{}, paramLocals: map[*ir.Func][]*ir.Local{}, rests: map[*ir.Array]*ir.Rest{}, libObjectTypes: map[*ast.Symbol]bool{},
-		looseSymbols: map[*ast.Symbol]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, constInits: map[*ir.Local]ir.Expr{}, constDecls: map[*ir.Local]*ast.Node{}, hoistedFresh: map[*ir.Local]bool{}, checkedPrimitives: map[*ir.FromUnion]bool{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
+		looseSymbols: map[*ast.Symbol]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, constInits: map[*ir.Local]ir.Expr{}, constDecls: map[*ir.Local]*ast.Node{}, hoistedFresh: map[*ir.Local]bool{}, staleNarrowings: map[*ir.FromUnion]bool{}, nonContainerFns: map[*ir.Func]bool{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
 		genericConstNodes: map[*ast.Node]*genericFunc{}, instanceCounts: map[recursionBudget]int{}, specialized: map[[3]int]bool{}, droppedFuncs: map[*ir.Func]bool{}, instanceAdapters: map[*ir.Func]*ir.Func{}, instanceKeys: map[string]string{}, receives: map[receiving]bool{}, deadTests: map[*substitution]*substitution{}, funcUses: map[*ir.Func]use{}}
 	l.injectedFailure, l.injectedFailureLeft = diagnostic.InjectedFailure(ctx, "lowering"), diagnostic.InjectedFailure(ctx, "after lowering")
 	defer diagnostic.Locate("lowering", func() (diagnostic.Diagnostic, []diagnostic.Diagnostic) {
@@ -430,8 +430,9 @@ type lowerer struct {
 	looseSymbols         map[*ast.Symbol]bool        // loose locals and the variables known not to be (isLoose)
 	constInits           map[*ir.Local]ir.Expr       // lowered initializers of non-exported const declarations (D-094 freshness)
 	constDecls           map[*ir.Local]*ast.Node     // VariableDeclaration nodes of constInits locals
-	hoistedFresh         map[*ir.Local]bool          // hoisted compiler temps whose value is always a fresh array/tuple or primitive/nullish
-	checkedPrimitives    map[*ir.FromUnion]bool      // checked FromUnion reads of declared primitive/nullish values (fixed pre-rest tuple slots, primitive yield TNext)
+	hoistedFresh         map[*ir.Local]bool          // hoisted compiler temps whose value is always a fresh array/tuple or non-container
+	staleNarrowings      map[*ir.FromUnion]bool      // stale-narrowed FromUnion reads of unions that may hold arrays or tuples
+	nonContainerFns      map[*ir.Func]bool           // generated array/typed-array find/findLast helpers whose elements cannot hold arrays or tuples
 	decidingLooseness    int                         // isLoose is deciding: typeAt gives tsc's own types, the same in every instance
 	madeLiterals         map[*ast.Node]ir.Type       // the shape or hash-map type an object literal being lowered makes (literalFieldType)
 	intrinsics           map[*ast.Symbol]*ir.Func    // the extern functions of the pts: modules' intrinsics (D-116); nil if reported
@@ -1693,7 +1694,14 @@ func (l *lowerer) valueExpression(node *ast.Node) ir.Expr {
 	case l.isStringElement(inner):
 		return l.stringElement(inner, ir.StringElement)
 	case l.isArrayElement(inner):
-		return l.arrayElement(inner, ir.ArrayElement)
+		x := l.arrayElement(inner, ir.ArrayElement)
+		if x == nil {
+			return nil
+		}
+		if slot := l.fixedTuplePrimitiveSlotType(inner); slot != nil {
+			return l.checkedConversion(x, l.withUndefined(slot), inner)
+		}
+		return x
 	case l.isTypedArrayElement(inner):
 		return l.typedArrayElement(inner, true)
 	case l.isRecordElement(inner):
