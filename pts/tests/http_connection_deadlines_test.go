@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -32,11 +33,8 @@ const (
 	// stop() is requested as soon as the answer is queued. The unread wait after
 	// that is longer than connectionStopWriteBudget, so a timer that keeps running
 	// across stop() cuts the body.
-	connectionStopWriteBudget = 1500 * time.Millisecond
-	connectionStopUnreadAfter = 2 * time.Second
-	// A body the socket buffer can accept whole. The 8 MiB tests never see this:
-	// their libuv queue stays non-zero, so they pass while this body is unacked.
-	connectionKernelBody          = kernelHeldBytes
+	connectionStopWriteBudget     = 1500 * time.Millisecond
+	connectionStopUnreadAfter     = 2 * time.Second
 	connectionKernelWriteBudget   = 800 * time.Millisecond
 	connectionUnackedWriteBudget  = 5 * time.Second
 	connectionUnackedKeepAlive    = 400 * time.Millisecond
@@ -44,6 +42,19 @@ const (
 	connectionFollowerWriteBudget = 1500 * time.Millisecond
 	connectionFollowerFirstLook   = 900 * time.Millisecond
 )
+
+// connectionKernelBody is a body the kernel socket buffers accept whole (so libuv's
+// write queue drains to zero) while leaving >64 KiB unacknowledged in the server's
+// Send-Q. On Linux with SO_RCVBUF=4096, client Recv-Q caps at ~4 KiB so 256 KiB leaves
+// ~252 KiB in Send-Q. On macOS loopback, client Recv-Q absorbs ~303–319 KiB even with
+// SO_RCVBUF=4096, so 416 KiB leaves ~97–113 KiB in Send-Q while still fitting inside
+// macOS's Recv-Q + Send-Q floor (~431–463 KiB).
+func connectionKernelBody() int {
+	if runtime.GOOS == "darwin" {
+		return 416 * 1024
+	}
+	return 256 * 1024
+}
 
 type connectionDeadlinePolicy struct {
 	keepAlive time.Duration
@@ -66,7 +77,7 @@ func startConnectionEndpoint(t *testing.T, exe string, secure bool, threads int,
 		"H14_REUSE_PORT=1",
 		"H14_KEEPALIVE_TIMEOUT=" + keepAlive,
 		"H14_WRITE_TIMEOUT=" + write,
-		fmt.Sprintf("H14_MEDIUM_BYTES=%d", connectionKernelBody),
+		fmt.Sprintf("H14_MEDIUM_BYTES=%d", connectionKernelBody()),
 	}
 	protocol := "http"
 	var config *tls.Config
@@ -618,7 +629,7 @@ func TestHTTPServerWriteTimeoutClosesUnreadKernelBufferedResponse(t *testing.T) 
 		link.send(t, connectionRequest("/medium"))
 		waitConnection(t, connectionObservation)
 		state, sendQ, raw := serverPeerSnapshot(t, link.tcp)
-		t.Logf("kernel-buffered %d bytes, writeTimeout %s: state=%s sendq=%d\n%s", connectionKernelBody, connectionKernelWriteBudget, state, sendQ, raw)
+		t.Logf("kernel-buffered %d bytes, writeTimeout %s: state=%s sendq=%d\n%s", connectionKernelBody(), connectionKernelWriteBudget, state, sendQ, raw)
 		assert.Check(t, state != "ESTAB", "writeTimeout left an unacked response established: state=%s sendq=%d", state, sendQ)
 	})
 }

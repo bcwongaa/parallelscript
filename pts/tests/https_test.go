@@ -34,6 +34,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/microsoft/typescript-go/pts/driver"
+	"github.com/microsoft/typescript-go/pts/toolchain"
 	"gotest.tools/v3/assert"
 )
 
@@ -1082,24 +1083,6 @@ func TestFetchHTTPSNameConstraints(t *testing.T) {
 // publicSite is the site TestFetchHTTPSPublicSite fetches.
 const publicSite = "example.com"
 
-// systemBundleVerifies reports whether Go's TLS client verifies host with the certificates of
-// macOS's /etc/ssl/cert.pem alone, the only system store the runtime reads there (D-223).
-func systemBundleVerifies(t *testing.T, host string) bool {
-	t.Helper()
-	bundle, err := os.ReadFile("/etc/ssl/cert.pem")
-	assert.NilError(t, err)
-	roots := x509.NewCertPool()
-	assert.Assert(t, roots.AppendCertsFromPEM(bundle))
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", host+":443", &tls.Config{RootCAs: roots, ServerName: host})
-	if err != nil {
-		var unknown x509.UnknownAuthorityError
-		assert.Assert(t, errors.As(err, &unknown), "%s: %v", host, err)
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
 // TestFetchHTTPSPublicSite fetches https://example.com/ (H33) with the system's CAs, also
 // when NODE_EXTRA_CA_CERTS adds one and when SSL_CERT_FILE names a file that doesn't exist
 // (the system's directories are still read), and requires a 200, as Node gets. It skips
@@ -1119,9 +1102,6 @@ func TestFetchHTTPSPublicSite(t *testing.T) {
 			t.Skipf("Node can't fetch %s either: %s%s", publicSite, got.stdout, got.stderr)
 		}
 	}
-	if runtime.GOOS == "darwin" && !systemBundleVerifies(t, publicSite) {
-		t.Skipf("macOS's /etc/ssl/cert.pem has no root for %s, and pts reads no other store there (C447)", publicSite)
-	}
 	dir := t.TempDir()
 	extra := writePEM(t, dir, "extra.pem", newAuthority(t, "PTS Extra CA", "p256", nil, nil).cert)
 	for _, env := range [][]string{nil, {"NODE_EXTRA_CA_CERTS=" + extra}, {"SSL_CERT_FILE=" + filepath.Join(dir, "missing.pem")}} {
@@ -1133,5 +1113,49 @@ func TestFetchHTTPSPublicSite(t *testing.T) {
 		}
 		got := runTLSProgram(t, env, exe, "https://"+publicSite+"/")
 		assert.Check(t, got.stdout == want && got.exitCode == 0, "%v: got exit code %d, stdout %q, want %q; stderr:\n%s", env, got.exitCode, got.stdout, want, got.stderr)
+	}
+}
+
+func TestMacOSSystemRootAnchorLoader(t *testing.T) {
+	t.Parallel()
+	tc, err := toolchain.New()
+	assert.NilError(t, err)
+	dir := t.TempDir()
+	ca := newAuthority(t, "PTS macOS Anchor Test CA", "p256", nil, nil)
+	derPath := filepath.Join(dir, "ca.der")
+	assert.NilError(t, os.WriteFile(derPath, ca.cert.Raw, 0o600))
+
+	want := strings.Join([]string{
+		"mode=0 ok=1 has_cert=1 live_refs=0",
+		"mode=1 ok=0 has_cert=0 live_refs=0",
+		"mode=2 ok=0 has_cert=0 live_refs=0",
+		"mode=3 ok=0 has_cert=0 live_refs=0",
+		"mode=4 ok=0 has_cert=0 live_refs=0",
+		"mode=5 ok=1 has_cert=1 live_refs=0",
+		"mode=6 ok=0 has_cert=0 live_refs=0",
+		"mode=7 ok=0 has_cert=0 live_refs=0",
+		"mode=8 ok=0 has_cert=0 live_refs=0",
+		"mode=9 ok=0 has_cert=0 live_refs=0",
+		"mode=10 ok=0 has_cert=0 live_refs=0",
+	}, "\n") + "\n"
+
+	for _, profile := range []struct {
+		name string
+		p    toolchain.Profile
+	}{
+		{"release", toolchain.Release},
+		{"sanitize", toolchain.Sanitize},
+	} {
+		t.Run(profile.name, func(t *testing.T) {
+			rt, err := tc.Runtime(t.Context(), profile.p)
+			assert.NilError(t, err)
+			rt.IncludeDirs = append(rt.IncludeDirs, filepath.Join(tc.Home, "pts/runtime/src"))
+			exe := filepath.Join(dir, "roots-"+profile.name)
+			assert.NilError(t, tc.CompileProgram(t.Context(), rt, []string{"testdata/macos_roots/roots.c"}, exe))
+			got := execute(t, dir, nil, exe, derPath)
+			assert.Equal(t, got.exitCode, 0, "stdout:\n%s\nstderr:\n%s", got.stdout, got.stderr)
+			assert.Equal(t, got.stdout, want, "stderr:\n%s", got.stderr)
+			assert.Equal(t, got.stderr, "")
+		})
 	}
 }

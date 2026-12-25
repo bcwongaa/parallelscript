@@ -16,15 +16,6 @@ import (
 // netinet/tcp_fsm.h TCPS_ESTABLISHED, reported by TCP_CONNECTION_INFO.
 const tcpEstablished uint8 = 4
 
-// kernelHeldBytes and windowHeldBytes are as in http_socket_linux_test.go. On macOS's loopback
-// a client that reads nothing takes about 318 KiB whatever its SO_RCVBUF (its TCP hands data
-// to the peer's socket directly), and the server's send buffer holds about 253 KiB more (both
-// from netstat in CI run 51636302870), so a response between the two sums is the one held.
-const (
-	kernelHeldBytes = 448 * 1024
-	windowHeldBytes = 448 * 1024
-)
-
 func tcpInfoState(conn net.Conn) (uint8, error) {
 	sys, ok := conn.(syscall.Conn)
 	if !ok {

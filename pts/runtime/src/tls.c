@@ -138,11 +138,95 @@ static void load_extra(mbedtls_x509_crt *roots, const char *file) {
   }
 }
 
+#if (defined(__APPLE__) && defined(__MACH__)) || defined(PTS_TEST_MACOS_ROOTS)
+#include <dlfcn.h>
+
+typedef int32_t pts_os_status;
+typedef const void *pts_cf_ref;
+typedef long pts_cf_index;
+
 /*
- * Fills roots with the trust store's certificates: SSL_CERT_FILE's bundle or the system's,
- * the certificates in SSL_CERT_DIR's directories or in the usual ones, and
- * NODE_EXTRA_CA_CERTS's. The usual directories hold the usual bundle's certificates, so
- * they are read only without one of those. Certificates mbedTLS can't parse are left out.
+ * Loads macOS's System Root anchor certificates lazily through Security.framework and
+ * CoreFoundation.framework via dlopen, keeping binaries linked only against libSystem
+ * (D-228). Returns true if at least one anchor certificate parsed into roots.
+ */
+static bool load_macos_roots_with(mbedtls_x509_crt *roots, void *(*open_fn)(const char *, int), void *(*sym_fn)(void *, const char *)) {
+  _Static_assert(sizeof(void *) == sizeof(void (*)(void)), "POSIX dlsym requires pointer compatibility");
+  void *sec = open_fn("/System/Library/Frameworks/Security.framework/Versions/A/Security", RTLD_LAZY | RTLD_LOCAL);
+  if (sec == NULL) {
+    return false;
+  }
+  void *cf = open_fn("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
+  if (cf == NULL) {
+    return false;
+  }
+  pts_os_status (*copy_anchors)(pts_cf_ref *) = NULL;
+  pts_cf_ref (*copy_data)(pts_cf_ref) = NULL;
+  pts_cf_index (*array_count)(pts_cf_ref) = NULL;
+  const void *(*array_value)(pts_cf_ref, pts_cf_index) = NULL;
+  const unsigned char *(*data_bytes)(pts_cf_ref) = NULL;
+  pts_cf_index (*data_len)(pts_cf_ref) = NULL;
+  void (*cf_release)(pts_cf_ref) = NULL;
+  void *s_copy_anchors = sym_fn(sec, "SecTrustCopyAnchorCertificates");
+  void *s_copy_data = sym_fn(sec, "SecCertificateCopyData");
+  void *s_array_count = sym_fn(cf, "CFArrayGetCount");
+  void *s_array_value = sym_fn(cf, "CFArrayGetValueAtIndex");
+  void *s_data_bytes = sym_fn(cf, "CFDataGetBytePtr");
+  void *s_data_len = sym_fn(cf, "CFDataGetLength");
+  void *s_cf_release = sym_fn(cf, "CFRelease");
+  if (s_copy_anchors == NULL || s_copy_data == NULL || s_array_count == NULL || s_array_value == NULL || s_data_bytes == NULL ||
+      s_data_len == NULL || s_cf_release == NULL) {
+    return false;
+  }
+  memcpy(&copy_anchors, &s_copy_anchors, sizeof copy_anchors);
+  memcpy(&copy_data, &s_copy_data, sizeof copy_data);
+  memcpy(&array_count, &s_array_count, sizeof array_count);
+  memcpy(&array_value, &s_array_value, sizeof array_value);
+  memcpy(&data_bytes, &s_data_bytes, sizeof data_bytes);
+  memcpy(&data_len, &s_data_len, sizeof data_len);
+  memcpy(&cf_release, &s_cf_release, sizeof cf_release);
+
+  pts_cf_ref anchors = NULL;
+  if (copy_anchors(&anchors) != 0 || anchors == NULL) {
+    if (anchors != NULL) {
+      cf_release(anchors);
+    }
+    return false;
+  }
+  bool parsed = false;
+  pts_cf_index count = array_count(anchors);
+  for (pts_cf_index i = 0; i < count; i++) {
+    const void *cert = array_value(anchors, i);
+    if (cert == NULL) {
+      continue;
+    }
+    pts_cf_ref data = copy_data(cert);
+    if (data == NULL) {
+      continue;
+    }
+    const unsigned char *bytes = data_bytes(data);
+    pts_cf_index len = data_len(data);
+    if (bytes != NULL && len > 0 && mbedtls_x509_crt_parse_der(roots, bytes, (size_t)len) == 0) {
+      parsed = true;
+    }
+    cf_release(data);
+  }
+  cf_release(anchors);
+  return parsed;
+}
+
+#if defined(__APPLE__) && defined(__MACH__)
+static bool load_macos_roots(mbedtls_x509_crt *roots) { return load_macos_roots_with(roots, dlopen, dlsym); }
+#endif
+#endif
+
+/*
+ * Fills roots with the trust store's certificates: SSL_CERT_FILE's bundle or the system's
+ * (on macOS, Security.framework's System Root anchors loaded lazily via dlopen, falling
+ * back to CA_BUNDLES), the certificates in SSL_CERT_DIR's directories or in the usual
+ * ones, and NODE_EXTRA_CA_CERTS's. The usual directories hold the usual bundle's
+ * certificates, so they are read only without one of those. Certificates mbedTLS can't
+ * parse are left out.
  */
 static void load_roots(mbedtls_x509_crt *roots) {
   const char *file = getenv("SSL_CERT_FILE"), *directories = getenv("SSL_CERT_DIR"), *extra = getenv("NODE_EXTRA_CA_CERTS");
@@ -150,6 +234,11 @@ static void load_roots(mbedtls_x509_crt *roots) {
   if (file != NULL && *file != '\0') {
     mbedtls_x509_crt_parse_file(roots, file);
   }
+#if defined(__APPLE__) && defined(__MACH__)
+  if (file == NULL || *file == '\0') {
+    system_bundle = load_macos_roots(roots);
+  }
+#endif
   for (size_t i = 0; (file == NULL || *file == '\0') && !system_bundle && i < sizeof CA_BUNDLES / sizeof CA_BUNDLES[0]; i++) {
     system_bundle = access(CA_BUNDLES[i], R_OK) == 0 && mbedtls_x509_crt_parse_file(roots, CA_BUNDLES[i]) >= 0;
   }

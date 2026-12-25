@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"slices"
 	"syscall"
 	"testing"
@@ -21,7 +22,15 @@ const queuedStopBytes = 8 * 1024 * 1024
 
 // windowStopBytes is small enough that a tight receive window leaves a tail queued while a
 // pipelined follower is already in flight (MAX_QUEUED is 1 MiB; an 8 MiB answer stays in draining).
-const windowStopBytes = windowHeldBytes
+// Linux loopback accepts ~1.71 MiB into kernel buffers so 2 MiB leaves ~300 KiB in libuv.
+// macOS loopback accepts ~463–655 KiB, so 2 MiB leaves > MAX_QUEUED and enters draining;
+// 1 MiB leaves ~369–561 KiB in libuv and stays at or below MAX_QUEUED.
+func windowStopBytes() int {
+	if runtime.GOOS == "darwin" {
+		return 1024 * 1024
+	}
+	return 2 * 1024 * 1024
+}
 
 // queuedRead is one HTTP response read without failing the test on a short body.
 type queuedRead struct {
@@ -63,7 +72,7 @@ type queuedServer struct {
 
 func startQueuedStop(t *testing.T, exe string, secure bool, threads int, extra ...string) *queuedServer {
 	t.Helper()
-	env := append([]string{fmt.Sprintf("PTS_THREADS=%d", threads), fmt.Sprintf("H14_WINDOW_BYTES=%d", windowStopBytes)}, extra...)
+	env := append([]string{fmt.Sprintf("PTS_THREADS=%d", threads)}, extra...)
 	var config *tls.Config
 	if threads > 1 {
 		env = append(env, "H14_REUSE_PORT=1")
@@ -371,7 +380,8 @@ func TestHTTPQueuedStop(t *testing.T) {
 	})
 
 	t.Run("http_stop_true_keeps_body_beside_inflight", func(t *testing.T) {
-		server := startQueuedStop(t, exe, false, 1)
+		wantBytes := windowStopBytes()
+		server := startQueuedStop(t, exe, false, 1, fmt.Sprintf("H14_WINDOW_BYTES=%d", wantBytes))
 		client := server.openWindow(t)
 		client.send(t, queuedRequest("/window")+queuedRequest("/hold-b"))
 		assert.Equal(t, serverLine(t, server.httpServer), "answered /window")
@@ -379,7 +389,7 @@ func TestHTTPQueuedStop(t *testing.T) {
 		server.stopAndRead(t, "/stop-true", "stopped true", "bye-true")
 		assert.Equal(t, serverLine(t, server.httpServer), "b aborted true")
 		got := client.answer(t, 20*time.Second)
-		assert.Check(t, got.err == nil && got.status == http.StatusOK && len(got.body) == windowStopBytes && leadingQ(got.body) == windowStopBytes,
+		assert.Check(t, got.err == nil && got.status == http.StatusOK && len(got.body) == wantBytes && leadingQ(got.body) == wantBytes,
 			"queued answer beside an in-flight request: %s", got.note())
 		assert.Check(t, !bytes.Contains(got.body, []byte("b-late")), "stop(true) delivered the in-flight handler's body")
 		awaitExit(t, server.httpServer)

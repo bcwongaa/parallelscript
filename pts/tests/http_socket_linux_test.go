@@ -18,15 +18,6 @@ import (
 // linux/tcp_states.h TCP_ESTABLISHED. unix has no constant for the TCP_INFO state.
 const tcpEstablished uint8 = 1
 
-// kernelHeldBytes is a response the server's kernel takes whole (libuv's queue is empty) and
-// a client that reads nothing, with a small receive buffer, doesn't acknowledge whole.
-// windowHeldBytes is one that also leaves libuv's queue while the client reads nothing; the
-// send buffer grows to 4 MiB here (net.ipv4.tcp_wmem).
-const (
-	kernelHeldBytes = 256 * 1024
-	windowHeldBytes = 2 * 1024 * 1024
-)
-
 func tcpInfoState(conn net.Conn) (uint8, error) {
 	sys, ok := conn.(syscall.Conn)
 	if !ok {
