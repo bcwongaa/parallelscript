@@ -3,6 +3,7 @@ package lower
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
@@ -734,6 +735,268 @@ func isPrimitiveOrNullishType(t *checker.Type) bool {
 	return t.Flags()&safe != 0
 }
 
+// declaredExprType returns an un-narrowed checker type for node suitable for soundness
+// checks (never trusting control-flow narrowings on variables, properties, or elements),
+// or nil when no un-narrowed type is known.
+func (l *lowerer) declaredExprType(node *ast.Node) *checker.Type {
+	if node == nil {
+		return nil
+	}
+	for {
+		node = rightValue(node)
+		switch node.Kind {
+		case ast.KindAsExpression, ast.KindNonNullExpression:
+			node = node.Expression()
+			continue
+		}
+		break
+	}
+	switch node.Kind {
+	case ast.KindIdentifier:
+		if isUndefined(node) {
+			return l.checker.GetUndefinedType()
+		}
+		if sym := l.valueSymbolAt(node); sym != nil {
+			return l.typeOfSymbol(sym)
+		}
+		return nil
+	case ast.KindThisKeyword, ast.KindSuperKeyword:
+		return l.typeAt(node)
+	case ast.KindConditionalExpression:
+		cond := node.AsConditionalExpression()
+		t1, t2 := l.declaredExprType(cond.WhenTrue), l.declaredExprType(cond.WhenFalse)
+		if t1 == nil || t2 == nil {
+			return nil
+		}
+		return l.checker.GetUnionType([]*checker.Type{t1, t2})
+	case ast.KindBinaryExpression:
+		b := node.AsBinaryExpression()
+		if b.OperatorToken.Kind == ast.KindQuestionQuestionToken || b.OperatorToken.Kind == ast.KindBarBarToken {
+			t1, t2 := l.declaredExprType(b.Left), l.declaredExprType(b.Right)
+			if t1 == nil || t2 == nil {
+				return nil
+			}
+			return l.checker.GetUnionType([]*checker.Type{t1, t2})
+		}
+		return nil
+	case ast.KindPropertyAccessExpression:
+		if l.checker.GetConstantValue(node) != nil {
+			return l.typeAt(node) // enum constant
+		}
+		objType := l.declaredExprType(node.Expression())
+		return l.declaredPropertyType(objType, node.Name().Text())
+	case ast.KindElementAccessExpression:
+		access := node.AsElementAccessExpression()
+		objType := l.declaredExprType(access.Expression)
+		return l.declaredElementType(objType, access.ArgumentExpression)
+	case ast.KindCallExpression, ast.KindNewExpression,
+		ast.KindObjectLiteralExpression, ast.KindArrayLiteralExpression,
+		ast.KindNullKeyword, ast.KindFalseKeyword, ast.KindTrueKeyword,
+		ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression, ast.KindBigIntLiteral:
+		return l.typeAt(node)
+	}
+	return nil
+}
+
+// declaredPropertyType returns the un-narrowed type of property name on objType, checking
+// every non-nullish constituent of a union; nil if any constituent is dynamic or lacks it.
+func (l *lowerer) declaredPropertyType(objType *checker.Type, name string) *checker.Type {
+	if objType == nil {
+		return nil
+	}
+	objType = l.instantiate(objType)
+	if objType.Flags()&checker.TypeFlagsUnion != 0 {
+		var types []*checker.Type
+		for _, m := range objType.Types() {
+			if m.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoid|checker.TypeFlagsNever) != 0 {
+				types = append(types, l.checker.GetUndefinedType())
+				continue
+			}
+			pt := l.declaredPropertyType(m, name)
+			if pt == nil {
+				return nil
+			}
+			types = append(types, pt)
+		}
+		if len(types) == 0 {
+			return nil
+		}
+		return l.checker.GetUnionType(types)
+	}
+	if objType.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsTypeParameter) != 0 {
+		return nil
+	}
+	if prop := l.checker.GetPropertyOfType(objType, name); prop != nil {
+		return l.typeOfSymbol(prop)
+	}
+	if infos := l.checker.GetIndexInfosOfType(objType); len(infos) > 0 {
+		var types []*checker.Type
+		for _, info := range infos {
+			types = append(types, l.instantiate(info.ValueType()))
+		}
+		return l.checker.GetUnionType(types)
+	}
+	return nil
+}
+
+// declaredElementType returns the un-narrowed type of indexing objType by key, checking
+// every non-nullish constituent of a union; nil if any constituent is dynamic or may hold
+// a non-matching element type.
+func (l *lowerer) declaredElementType(objType *checker.Type, key *ast.Node) *checker.Type {
+	if objType == nil {
+		return nil
+	}
+	objType = l.instantiate(objType)
+	if objType.Flags()&checker.TypeFlagsUnion != 0 {
+		var types []*checker.Type
+		for _, m := range objType.Types() {
+			if m.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoid|checker.TypeFlagsNever) != 0 {
+				types = append(types, l.checker.GetUndefinedType())
+				continue
+			}
+			et := l.declaredElementType(m, key)
+			if et == nil {
+				return nil
+			}
+			types = append(types, et)
+		}
+		if len(types) == 0 {
+			return nil
+		}
+		return l.checker.GetUnionType(types)
+	}
+	if objType.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsTypeParameter) != 0 {
+		return nil
+	}
+	if objType.Flags()&checker.TypeFlagsStringLike != 0 {
+		return l.checker.GetStringType()
+	}
+	if checker.IsTupleType(objType) {
+		flags := objType.TargetTupleType().ElementFlags()
+		elems := l.checker.GetTypeArguments(objType)[:len(flags)]
+		k := ast.SkipParentheses(key)
+		if k.Kind == ast.KindNumericLiteral {
+			if idx, err := strconv.Atoi(k.Text()); err == nil && idx >= 0 && idx < len(elems) && flags[idx]&checker.ElementFlagsVariable == 0 {
+				return l.instantiate(elems[idx])
+			}
+		}
+		if len(elems) == 0 {
+			return nil
+		}
+		var types []*checker.Type
+		for _, e := range elems {
+			types = append(types, l.instantiate(e))
+		}
+		return l.checker.GetUnionType(types)
+	}
+	if l.checker.IsArrayType(objType) {
+		return l.instantiate(l.checker.GetElementTypeOfArrayType(objType))
+	}
+	if infos := l.checker.GetIndexInfosOfType(objType); len(infos) > 0 {
+		var types []*checker.Type
+		for _, info := range infos {
+			types = append(types, l.instantiate(info.ValueType()))
+		}
+		for _, prop := range l.checker.GetPropertiesOfType(objType) {
+			types = append(types, l.typeOfSymbol(prop))
+		}
+		return l.checker.GetUnionType(types)
+	}
+	k := ast.SkipParentheses(key)
+	switch k.Kind {
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral, ast.KindNumericLiteral:
+		if prop := l.checker.GetPropertyOfType(objType, k.Text()); prop != nil {
+			return l.typeOfSymbol(prop)
+		}
+		return nil
+	}
+	if props := l.checker.GetPropertiesOfType(objType); len(props) > 0 {
+		var types []*checker.Type
+		for _, prop := range props {
+			types = append(types, l.typeOfSymbol(prop))
+		}
+		return l.checker.GetUnionType(types)
+	}
+	return nil
+}
+
+// isAlwaysPrimitiveOrNullish reports whether node can only ever evaluate to a primitive,
+// null, or undefined value at run time (never an array, tuple, object, or stale-narrowed
+// reference that may hold one).
+func (l *lowerer) isAlwaysPrimitiveOrNullish(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	for {
+		node = rightValue(node)
+		switch node.Kind {
+		case ast.KindAsExpression, ast.KindNonNullExpression:
+			node = node.Expression()
+			continue
+		}
+		break
+	}
+	switch node.Kind {
+	case ast.KindNullKeyword, ast.KindVoidExpression, ast.KindFalseKeyword, ast.KindTrueKeyword,
+		ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression, ast.KindBigIntLiteral, ast.KindTypeOfExpression,
+		ast.KindDeleteExpression, ast.KindPostfixUnaryExpression:
+		return true
+	case ast.KindPrefixUnaryExpression:
+		switch node.AsPrefixUnaryExpression().Operator {
+		case ast.KindExclamationToken, ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken,
+			ast.KindPlusPlusToken, ast.KindMinusMinusToken:
+			return true
+		}
+		return false
+	case ast.KindIdentifier:
+		if isUndefined(node) {
+			return true
+		}
+		if sym := l.valueSymbolAt(node); sym != nil && isPrimitiveOrNullishType(l.typeOfSymbol(sym)) {
+			return true
+		}
+		return false
+	case ast.KindPropertyAccessExpression:
+		if l.checker.GetConstantValue(node) != nil {
+			return true
+		}
+		return isPrimitiveOrNullishType(l.declaredExprType(node))
+	case ast.KindElementAccessExpression:
+		return isPrimitiveOrNullishType(l.declaredExprType(node))
+	case ast.KindCallExpression:
+		return isPrimitiveOrNullishType(l.typeAt(node))
+	case ast.KindConditionalExpression:
+		cond := node.AsConditionalExpression()
+		return l.isAlwaysPrimitiveOrNullish(cond.WhenTrue) && l.isAlwaysPrimitiveOrNullish(cond.WhenFalse)
+	case ast.KindBinaryExpression:
+		b := node.AsBinaryExpression()
+		switch b.OperatorToken.Kind {
+		case ast.KindPlusToken, ast.KindMinusToken, ast.KindAsteriskToken, ast.KindSlashToken,
+			ast.KindPercentToken, ast.KindAsteriskAsteriskToken, ast.KindLessThanToken,
+			ast.KindLessThanEqualsToken, ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
+			ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken, ast.KindEqualsEqualsEqualsToken,
+			ast.KindExclamationEqualsEqualsToken, ast.KindLessThanLessThanToken,
+			ast.KindGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanGreaterThanToken,
+			ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken, ast.KindInKeyword,
+			ast.KindInstanceOfKeyword,
+			ast.KindPlusEqualsToken, ast.KindMinusEqualsToken, ast.KindAsteriskEqualsToken,
+			ast.KindSlashEqualsToken, ast.KindPercentEqualsToken, ast.KindAsteriskAsteriskEqualsToken,
+			ast.KindLessThanLessThanEqualsToken, ast.KindGreaterThanGreaterThanEqualsToken,
+			ast.KindGreaterThanGreaterThanGreaterThanEqualsToken, ast.KindAmpersandEqualsToken,
+			ast.KindBarEqualsToken, ast.KindCaretEqualsToken:
+			return true
+		case ast.KindEqualsToken:
+			return l.isAlwaysPrimitiveOrNullish(b.Right)
+		case ast.KindQuestionQuestionToken, ast.KindBarBarToken, ast.KindAmpersandAmpersandToken,
+			ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
+			return l.isAlwaysPrimitiveOrNullish(b.Left) && l.isAlwaysPrimitiveOrNullish(b.Right)
+		}
+	}
+	return false
+}
+
 // isNewNullableArray reports whether node evaluates only to freshly created arrays (never
 // an aliased/kept array) or non-array primitive/nullish values, e.g. `(flag ? [new Sub()] : null)`
 // or `(flag ? [new Sub()] : false)`.
@@ -750,24 +1013,11 @@ func (l *lowerer) isNewNullableArray(node *ast.Node) bool {
 		}
 		break
 	}
-	switch node.Kind {
-	case ast.KindNullKeyword, ast.KindVoidExpression, ast.KindFalseKeyword, ast.KindTrueKeyword,
-		ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateExpression, ast.KindBigIntLiteral, ast.KindTypeOfExpression:
+	if l.isAlwaysPrimitiveOrNullish(node) {
 		return true
-	case ast.KindPrefixUnaryExpression:
-		switch node.AsPrefixUnaryExpression().Operator {
-		case ast.KindExclamationToken, ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken:
-			return true
-		}
-		return false
+	}
+	switch node.Kind {
 	case ast.KindIdentifier:
-		if isUndefined(node) {
-			return true
-		}
-		if sym := l.valueSymbolAt(node); sym != nil && isPrimitiveOrNullishType(l.typeOfSymbol(sym)) {
-			return true
-		}
 		if init := l.singleUseConstFreshHere(node); init != nil {
 			return l.isNewNullableArray(init)
 		}
@@ -782,15 +1032,6 @@ func (l *lowerer) isNewNullableArray(node *ast.Node) bool {
 			return l.isNewNullableArray(b.Left) && l.isNewNullableArray(b.Right)
 		case ast.KindAmpersandAmpersandToken:
 			return l.isNewNullableArray(b.Right)
-		case ast.KindPlusToken, ast.KindMinusToken, ast.KindAsteriskToken, ast.KindSlashToken,
-			ast.KindPercentToken, ast.KindAsteriskAsteriskToken, ast.KindLessThanToken,
-			ast.KindLessThanEqualsToken, ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
-			ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken, ast.KindEqualsEqualsEqualsToken,
-			ast.KindExclamationEqualsEqualsToken, ast.KindLessThanLessThanToken,
-			ast.KindGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanGreaterThanToken,
-			ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken, ast.KindInKeyword,
-			ast.KindInstanceOfKeyword:
-			return true
 		}
 		return false
 	case ast.KindCallExpression:
@@ -801,9 +1042,6 @@ func (l *lowerer) isNewNullableArray(node *ast.Node) bool {
 			if (owner == "Array" || owner == "ReadonlyArray") && sameArrayMethods[method] {
 				return l.isNewNullableArray(callee.Expression())
 			}
-		}
-		if isPrimitiveOrNullishType(l.typeAt(node)) {
-			return true
 		}
 	}
 	return l.isNewArray(node)

@@ -253,6 +253,8 @@ func (l *lowerer) rollbackQuiet(mark int) {
 func (l *lowerer) quietly(f func() bool) bool {
 	reported := l.reportedSoFar()
 	foreign := l.trial != nil && l.trial.foreign
+	prevDynamicWrite, prevDynamicCall := l.firstDynamicWrite, l.firstDynamicCall
+	prevDemands, prevErased := len(l.demands), len(l.erasedValues)
 	mark := l.quietMark()
 	l.quiet++
 	ok := f()
@@ -264,6 +266,13 @@ func (l *lowerer) quietly(f func() bool) bool {
 		return true
 	}
 	l.rollbackQuiet(mark)
+	l.firstDynamicWrite, l.firstDynamicCall = prevDynamicWrite, prevDynamicCall
+	if len(l.demands) > prevDemands {
+		l.demands = l.demands[:prevDemands]
+	}
+	if len(l.erasedValues) > prevErased {
+		l.erasedValues = l.erasedValues[:prevErased]
+	}
 	l.restoreReported(reported) // a trial counts reports (tryInstance)
 	if l.trial != nil {
 		l.trial.foreign = foreign

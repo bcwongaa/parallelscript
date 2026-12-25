@@ -713,6 +713,7 @@ func (l *lowerer) literalFieldType(property *ast.Node) ir.Type {
 	}
 	lit := l.literalType(literal)
 	var prop *ast.Symbol
+	var propName string
 	if isIteratorName(name) {
 		want := memberName(property)
 		for _, p := range l.checker.GetPropertiesOfType(lit) {
@@ -722,7 +723,6 @@ func (l *lowerer) literalFieldType(property *ast.Node) ir.Type {
 			}
 		}
 	} else {
-		var propName string
 		switch name.Kind {
 		case ast.KindComputedPropertyName:
 			constant, ok := l.constantName(name)
@@ -735,6 +735,26 @@ func (l *lowerer) literalFieldType(property *ast.Node) ir.Type {
 				propName = sym.Name
 			} else {
 				propName = name.Text()
+			}
+		}
+		if value, ok := l.iteratorResultValue(lit); ok {
+			switch propName {
+			case "done":
+				return ir.Bool
+			case "value":
+				var fieldType ir.Type
+				before := l.reports
+				l.quietly(func() bool {
+					v := l.irType(value, literal)
+					if v == nil || l.reports != before {
+						return false
+					}
+					fieldType = l.withUndefined(v)
+					return true
+				})
+				return fieldType
+			default:
+				return nil
 			}
 		}
 		prop = l.checker.GetPropertyOfType(lit, propName)

@@ -1,0 +1,274 @@
+// Regression tests for H19c Review-7 findings (F1, F2, F3) — must match Node verbatim.
+// expect:
+// f1-direct:42
+// f1-nested:43
+// f1-array:44
+// f1-union:45
+// f1-record:46
+// f1-tuple:47
+// f2-iter-valid:104|c=1
+// f2-iter-any-valid:4|c=1
+// f2-iter-empty:ERR:true
+// f3-prims:15|16|17|18|19|20|21|22|23|24|25|26|27|28|29
+
+const out: string[] = [];
+
+// --- F1: makeCopyShape() rollback inside quietly() must restore iface.Copy ---
+interface R7Target1 { a: number; }
+interface R7Inner2 { v: number; }
+interface R7Outer2 { inner: R7Inner2; }
+interface R7Item3 { a: number; }
+interface R7Target4 { a: number; }
+interface R7Target5 { a: number; }
+interface R7Target6 { a: number; }
+
+class R7Base1 { m(x: unknown): void {} }
+class R7Sub1<T> extends R7Base1 {
+  m(x: R7Target1 = { a: 1 }): void {}
+  v: T;
+  constructor(v: T) { super(); this.v = v; }
+}
+class R7Base2 { m(x: unknown): void {} }
+class R7Sub2<T> extends R7Base2 {
+  m(x: R7Outer2 = { inner: { v: 1 } }): void {}
+  v: T;
+  constructor(v: T) { super(); this.v = v; }
+}
+class R7Base3 { m(x: unknown): void {} }
+class R7Sub3<T> extends R7Base3 {
+  m(x: R7Item3[] = [{ a: 1 }]): void {}
+  v: T;
+  constructor(v: T) { super(); this.v = v; }
+}
+class R7Base4 { m(x: unknown): void {} }
+class R7Sub4<T> extends R7Base4 {
+  m(x: R7Target4 | string = "x"): void {}
+  v: T;
+  constructor(v: T) { super(); this.v = v; }
+}
+class R7Base5 { m(x: unknown): void {} }
+class R7Sub5<T> extends R7Base5 {
+  m(x: Record<string, R7Target5> = {}): void {}
+  v: T;
+  constructor(v: T) { super(); this.v = v; }
+}
+class R7Base6 { m(x: unknown): void {} }
+class R7Sub6<T> extends R7Base6 {
+  m(x: [R7Target6] = [{ a: 1 }]): void {}
+  v: T;
+  constructor(v: T) { super(); this.v = v; }
+}
+
+type R7W1 = { sub: R7Sub1<number>; bad: { 0: number; x: string } };
+type R7W2 = { sub: R7Sub2<number>; bad: { 0: number; x: string } };
+type R7W3 = { sub: R7Sub3<number>; bad: { 0: number; x: string } };
+type R7W4 = { sub: R7Sub4<number>; bad: { 0: number; x: string } };
+type R7W5 = { sub: R7Sub5<number>; bad: { 0: number; x: string } };
+type R7W6 = { sub: R7Sub6<number>; bad: { 0: number; x: string } };
+
+function r7Use1(t: R7Target1): number { return t.a; }
+function r7Use2(t: R7Outer2): number { return t.inner.v; }
+function r7Use3(t: R7Item3[]): number { return t[0].a; }
+function r7Use4(t: R7Target4 | string): number { return typeof t === "string" ? -1 : t.a; }
+function r7Use5(t: Record<string, R7Target5>): number { return t["k"].a; }
+function r7Use6(t: [R7Target6]): number { return t[0].a; }
+
+function r1<U>(x: U): number {
+  if (typeof x === "string") {
+    const len = x.length;
+    const dead: R7W1 = null as any;
+    return len + dead.sub.v;
+  }
+  const d: unknown = { a: 42 };
+  const t: R7Target1 = d as R7Target1;
+  return r7Use1(t);
+}
+function r2<U>(x: U): number {
+  if (typeof x === "string") {
+    const len = x.length;
+    const dead: R7W2 = null as any;
+    return len + dead.sub.v;
+  }
+  const d: unknown = { inner: { v: 43 } };
+  const t: R7Outer2 = d as R7Outer2;
+  return r7Use2(t);
+}
+function r3<U>(x: U): number {
+  if (typeof x === "string") {
+    const len = x.length;
+    const dead: R7W3 = null as any;
+    return len + dead.sub.v;
+  }
+  const d: unknown = [{ a: 44 }];
+  const t: R7Item3[] = d as R7Item3[];
+  return r7Use3(t);
+}
+function r4<U>(x: U): number {
+  if (typeof x === "string") {
+    const len = x.length;
+    const dead: R7W4 = null as any;
+    return len + dead.sub.v;
+  }
+  const d: unknown = { a: 45 };
+  const t: R7Target4 | string = d as R7Target4 | string;
+  return r7Use4(t);
+}
+function r5<U>(x: U): number {
+  if (typeof x === "string") {
+    const len = x.length;
+    const dead: R7W5 = null as any;
+    return len + dead.sub.v;
+  }
+  const d: unknown = { k: { a: 46 } };
+  const t: Record<string, R7Target5> = d as Record<string, R7Target5>;
+  return r7Use5(t);
+}
+function r6<U>(x: U): number {
+  if (typeof x === "string") {
+    const len = x.length;
+    const dead: R7W6 = null as any;
+    return len + dead.sub.v;
+  }
+  const d: unknown = [{ a: 47 }];
+  const t: [R7Target6] = d as [R7Target6];
+  return r7Use6(t);
+}
+{
+  out.push("f1-direct:" + r1(1));
+  out.push("f1-nested:" + r2(1));
+  out.push("f1-array:" + r3(1));
+  out.push("f1-union:" + r4(1));
+  out.push("f1-record:" + r5(1));
+  out.push("f1-tuple:" + r6(1));
+}
+
+// --- F2: literalFieldType() must handle iteratorResultValue() for IteratorResult spreads ---
+{
+  type Rec = Partial<Record<string, number>>;
+  type Pair = { a?: number; b: number };
+  function mkRec(o: Pair | Rec): Rec {
+    if ("a" in o && typeof o.a === "number") return { a: o.a + 100 };
+    return { a: 0 };
+  }
+  const prev: { done: false; value: Rec } = { done: false, value: { z: 1 } };
+  const nums: number[] = [10];
+  const [n] = nums;
+  let c = 0;
+  const tick = (): number => ++c;
+  function* gValid(): Generator<number, string, number> {
+    const res: IteratorResult<Rec, Rec> = {
+      ...prev,
+      done: false,
+      value: mkRec({ a: (tick(), n && 4), b: yield 1 }),
+    };
+    if (res.done) return "DONE";
+    return String(res.value["a"]) + "|c=" + c;
+  }
+  const it = gValid();
+  it.next();
+  out.push("f2-iter-valid:" + it.next(7).value);
+}
+
+{
+  type Rec = Partial<Record<string, number>>;
+  const prev: { done: false; value: Rec } = { done: false, value: { z: 1 } };
+  const nums: number[] = [10];
+  const [n] = nums;
+  let c = 0;
+  const tick = (): number => ++c;
+  function takeAny(o: any): Rec { return { a: o.a }; }
+  function* gAnyValid(): Generator<number, string, number> {
+    const res: IteratorResult<Rec, Rec> = {
+      ...prev,
+      done: false,
+      value: takeAny({ a: (tick(), n && 4), b: yield 1 } satisfies Rec as any),
+    };
+    if (res.done) return "DONE";
+    return String(res.value["a"]) + "|c=" + c;
+  }
+  const it = gAnyValid();
+  it.next();
+  out.push("f2-iter-any-valid:" + it.next(7).value);
+}
+
+{
+  type Rec = Partial<Record<string, string | number>>;
+  function takeObj(o: { a: string | number; b: number }): Rec {
+    const s = o.a;
+    if (typeof s === "number") return { a: "NUM:" + (s + 1) };
+    return { a: "STR:" + s.length };
+  }
+  const prev: { done: false; value: Rec } = { done: false, value: { z: 1 } };
+  const xs: string[] = [];
+  const [a] = xs;
+  let c = 0;
+  const tick = (): number => ++c;
+  function* gEmpty(): Generator<number, string, number> {
+    const res: IteratorResult<Rec, Rec> = {
+      ...prev,
+      done: false,
+      value: takeObj({ a: (tick(), a && 4), b: yield 1 } satisfies Rec as any),
+    };
+    if (res.done) return "DONE";
+    return String(res.value["a"]);
+  }
+  let res = "none";
+  try {
+    const it = gEmpty();
+    it.next();
+    res = String(it.next(7).value);
+  } catch (e) {
+    res = "ERR:" + (e instanceof TypeError);
+  }
+  out.push("f2-iter-empty:" + res);
+}
+
+// --- F3: isNewNullableArray() with non-array primitive expressions (enum/prop/elem/length/++/assign) ---
+enum NumE { Zero = 0, One = 1 }
+enum StrE { Empty = "", NonEmpty = "x" }
+class F7Base { constructor(public a: number) {} }
+class F7Sub extends F7Base { constructor(a: number, public b: string) { super(a); } }
+class F7Cfg {
+  off: false = false;
+  sub: { off: false } = { off: false };
+}
+{
+  const flag = true;
+  const objCfg: { off: false; sub: { off: false } } = { off: false, sub: { off: false } };
+  const clsCfg = new F7Cfg();
+  const optCfg: { off: false; sub?: { off: false } } | null = { off: false, sub: { off: false } };
+  const flags: false[] = [false];
+  const tup: readonly [] = [];
+  const rec: Record<string, false> = { k: false };
+  const xs: number[] = [];
+  let n = 0;
+
+  const r1: F7Base[] = (flag ? [new F7Sub(15, "a")] : NumE.Zero) || [new F7Base(1)];
+  const r2: F7Base[] = (flag ? [new F7Sub(16, "b")] : StrE.Empty) || [new F7Base(1)];
+  const r3: F7Base[] = (flag ? [new F7Sub(17, "c")] : objCfg.off) || [new F7Base(1)];
+  const r4: F7Base[] = (flag ? [new F7Sub(18, "d")] : clsCfg.off) || [new F7Base(1)];
+  const r5: F7Base[] = (flag ? [new F7Sub(19, "e")] : flags[0]) || [new F7Base(1)];
+  const r6: F7Base[] = (flag ? [new F7Sub(20, "f")] : tup.length) || [new F7Base(1)];
+  const r7: F7Base[] = (flag ? [new F7Sub(21, "g")] : optCfg?.off) || [new F7Base(1)];
+  const r8: F7Base[] = (flag ? [new F7Sub(22, "h")] : rec["k"]) || [new F7Base(1)];
+  const c9 = flag ? [new F7Sub(23, "i")] : xs.length;
+  const r9: F7Base[] | number = c9 || [new F7Base(1)];
+  const c10 = flag ? [new F7Sub(24, "j")] : Number.NaN;
+  const r10: F7Base[] | number = c10 || [new F7Base(1)];
+  const c11 = flag ? [new F7Sub(25, "k")] : n--;
+  const r11: F7Base[] | number = c11 || [new F7Base(1)];
+  const c12 = flag ? [new F7Sub(26, "l")] : (n = 0);
+  const r12: F7Base[] = c12 || [new F7Base(1)];
+  const r13: F7Base[] = (flag ? [new F7Sub(27, "m")] : objCfg.sub.off) || [new F7Base(1)];
+  const r14: F7Base[] = (flag ? [new F7Sub(28, "n")] : optCfg?.sub?.off) || [new F7Base(1)];
+  const c15 = flag ? [new F7Sub(29, "o")] : (n -= 0);
+  const r15: F7Base[] | number = c15 || [new F7Base(1)];
+
+  const val = (v: F7Base[] | number): number => (typeof v === "number" ? v : v[0].a);
+  out.push("f3-prims:" + [
+    r1[0].a, r2[0].a, r3[0].a, r4[0].a, r5[0].a, r6[0].a, r7[0].a, r8[0].a,
+    val(r9), val(r10), val(r11), r12[0].a, r13[0].a, r14[0].a, val(r15),
+  ].join("|"));
+}
+
+console.log(out.join("\n"));

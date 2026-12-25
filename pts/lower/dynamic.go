@@ -486,7 +486,14 @@ func (l *lowerer) makeCopyShape(iface *ir.Interface, node *ast.Node) string {
 		for _, property := range l.checker.GetPropertiesOfType(checkerType) {
 			order = append(order, shape.Field(property.Name))
 		}
+		prevCopy, prevOrder, prevOrders := iface.Copy, iface.CopyOrder, len(shape.Orders)
 		iface.Copy, iface.CopyOrder = shape, shape.Order(order)
+		l.onQuietUndo(func() {
+			iface.Copy, iface.CopyOrder = prevCopy, prevOrder
+			if len(shape.Orders) > prevOrders {
+				shape.Orders = shape.Orders[:prevOrders]
+			}
+		})
 		return ""
 	}
 	if accessors {

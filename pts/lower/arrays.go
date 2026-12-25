@@ -1185,7 +1185,13 @@ func (l *lowerer) keepsLeaf(leaf, elem ir.Type, made bool, node *ast.Node) bool 
 				return false
 			}
 			if missing != "" {
+				prevRelaxed := len(l.relaxedCasts)
 				l.relaxedCasts = append(l.relaxedCasts, relaxedCast{from: leaf, to: target, node: node, in: l.function, use: l.here()}) // checked against the subclasses that hold it otherwise, as objectCast's (D-066)
+				l.onQuietUndo(func() {
+					if len(l.relaxedCasts) > prevRelaxed {
+						l.relaxedCasts = l.relaxedCasts[:prevRelaxed]
+					}
+				})
 			}
 		case *ir.Class:
 			if class, ok := leaf.(*ir.Class); ok && !target.Result && !class.IsSubclassOf(target) {

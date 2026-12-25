@@ -1103,7 +1103,13 @@ func (l *lowerer) objectCast(value ir.Expr, target ir.Type, node *ast.Node) ir.E
 		if classCast, ok := cast.(*ir.ClassCast); ok && !classCast.FromResult {
 			relaxed.copy = l.fetchInitFallback(value, iface, node, classCast)
 		}
+		prevRelaxed := len(l.relaxedCasts)
 		l.relaxedCasts = append(l.relaxedCasts, relaxed)
+		l.onQuietUndo(func() {
+			if len(l.relaxedCasts) > prevRelaxed {
+				l.relaxedCasts = l.relaxedCasts[:prevRelaxed]
+			}
+		})
 		return cast
 	} else if l.isReferenceNarrowedTo(node, target) {
 		// tsc narrowed it to a type that its value's type doesn't provide: by a type

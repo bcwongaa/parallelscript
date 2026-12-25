@@ -1,0 +1,14 @@
+// H19c Review-7 F3 guard: stale-narrowed mutable object properties, tuple/array elements,
+// discriminated union properties, and array-aliasing assignments must still be rejected by D-094.
+// error: where it may be changed or kept
+
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+const kept: Sub[] = [new Sub(1, "a")];
+const o: { x: Sub[] | false } = { x: false };
+function mutate(): void { o.x = kept; }
+const flag = false;
+if (o.x === false) {
+  const r: Base[] = (flag ? [new Sub(2, "b")] : (mutate(), o.x)) || [new Base(3)];
+  console.log(r[0].a);
+}

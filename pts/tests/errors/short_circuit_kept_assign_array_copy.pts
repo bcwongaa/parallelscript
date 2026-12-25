@@ -1,0 +1,10 @@
+// H19c Review-7 F3 guard: assigning a fresh array into a variable aliases it, so it must
+// still be rejected by D-094 even though primitive assignments like `n = 0` are allowed.
+// error: where it may be changed or kept
+
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+let aliased: Sub[] | null = null;
+const flag = true;
+const r: Base[] = (flag ? (aliased = [new Sub(1, "a")]) : 0) || [new Base(2)];
+console.log(r[0].a, aliased ? aliased.length : 0);
