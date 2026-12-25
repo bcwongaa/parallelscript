@@ -42,3 +42,9 @@ here is done; each entry names the later task that owns it and must be listed ag
 - **Why deferred:** programs behave correctly (the read finds nothing and the member is absent, as in Node); it is a cost per copy at `new Request`, `new Response`, `Response.json` and `fetch`, and the lowering doesn't keep the whole program's subclasses when it lowers a copy.
 - **Owner:** H27 (code generation), with review 10's `e/e04-leaf-class.pts` (emit-c: three `pts_dynamic_get`) as the measurement.
 - **Evidence:** docs/agent/hardening-evidence/h16-review10.md (F5), `h16-review10-probes.tar.gz`.
+
+## H19c
+- **What remains (D-246's cost):** an object that goes where a wider object type goes as it is (`{ retries: number }` read as `{ retries: number | null }`) has each read of such a property converted into a new cell by the site's slow path (`read_converted`), uncached, where a copy's property was read directly. A site could cache the descriptor with the conversion to make (box a number, a boolean or an object), as it caches an offset.
+- **Why deferred:** programs behave correctly; it is run time, and only for repeated reads of a property held differently. Callgrind, `PTS_THREADS=1`, `24583a5929` against review 11's fix: 200,000 reads of one such property 8.0M → 104.1M instructions (about 480 a read); a function that reads each element of a 1,000-element array once per call 273.9M → 199.2M (no copies any more); class instances that fit 85.4M → 44.0M (`fitting` is cached); parsed JSON 88.9M in both.
+- **Owner:** H27 (numeric and array code generation), with `perf/conv_wide_reads.pts` in `h19c-probes.tar.gz` as the measurement.
+- **Evidence:** docs/agent/hardening-evidence/h19c.md, review 11.
