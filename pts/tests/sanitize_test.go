@@ -8,10 +8,6 @@ import (
 	"gotest.tools/v3/assert"
 )
 
-// sanitizerOptions are the AddressSanitizer options programs run with: the loops live as
-// long as the process, and the collector scans real stacks.
-const sanitizerOptions = "ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0"
-
 // sanitizeSample are run programs whose generated C and runtime calls the sanitize profile
 // (AddressSanitizer and UndefinedBehaviorSanitizer) once reported, or that cover what it
 // reported: accessors called through a function pointer of another type (C60, C397) and
@@ -33,7 +29,7 @@ func TestProgramsUnderSanitizers(t *testing.T) {
 			assert.NilError(t, err)
 			spec := ensureSpec(t, path)
 			exe := buildSanitized(t, path)
-			got := execute(t, filepath.Dir(path), []string{sanitizerOptions}, exe)
+			got := execute(t, filepath.Dir(path), nil, exe)
 			assert.Assert(t, !strings.Contains(got.stderr, "Sanitizer") && !strings.Contains(got.stderr, "runtime error:"), "stderr:\n%s", got.stderr)
 			want := expectedRun(t, spec, path, nil)
 			assert.Equal(t, got.stdout, want.stdout)

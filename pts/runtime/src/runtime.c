@@ -23,6 +23,21 @@ enum { INITIAL_HEAP_SIZE = 4 << 20 };
  * for one thread. The GC_MARKERS environment variable still overrides it. */
 enum { GC_MARKER_THREADS = 2 };
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+/*
+ * What AddressSanitizer starts with in the sanitize profile, which ASAN_OPTIONS overrides.
+ * The loops and bdwgc's heap live as long as the process, which LeakSanitizer takes for
+ * leaks, and bdwgc can't see the fake frames ASan keeps locals in to detect their use after
+ * return, so it would free what only they refer to.
+ */
+const char *__asan_default_options(void);
+__attribute__((used, visibility("default"), no_sanitize("address", "undefined"))) const char *__asan_default_options(void) {
+  return "detect_leaks=0:detect_stack_use_after_return=0";
+}
+#endif
+#endif
+
 /*
  * Raises the limit of open files to the most the system allows, as Node does at its start
  * (PlatformInit): macOS's default is 256, which a server or a program fetching in parallel
