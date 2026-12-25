@@ -466,7 +466,7 @@ pts_map *pts_headers_from_object(pts_map *record, pts_value object) {
     case PTS_FIELD_GETTER_SETTER: {
       const pts_method *method = header_getter(type, field->name);
       if (method != NULL) {
-        header_set_value(record, field->name, pts_call_getter(method->function, method->result, obj));
+        header_set_value(record, field->name, pts_call_getter(method, obj));
       }
       break;
     }

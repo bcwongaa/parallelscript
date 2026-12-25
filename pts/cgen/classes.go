@@ -169,6 +169,9 @@ func (e *emitter) entryFunctions() {
 			call = "return " + call
 		}
 		e.line(0, "static %s%s(%s) { %s }", e.declarator(f.Result), e.entryNames[f], strings.Join(params, ", "), call)
+		if method.Kind != ir.Plain {
+			e.accessorEntry(e.entryNames[f], method.Kind, accessorType(method.Kind, f.Params, f.Result))
+		}
 	}
 	for _, f := range e.variantOrder {
 		params := []string{"pts_object *this"}
@@ -187,6 +190,18 @@ func (e *emitter) entryFunctions() {
 	if len(e.entryOrder) > 0 || len(e.variantOrder) > 0 {
 		e.line(0, "")
 	}
+}
+
+// accessorEntry writes the dynamic entry of the getter or setter whose entry point is
+// entry, through which the runtime calls it (pts_call_getter, pts_call_setter): entry's C
+// type is the property's own, which the runtime doesn't know (C60, C397). What it passes a
+// setter is of that type already (pts_storable).
+func (e *emitter) accessorEntry(entry string, kind ir.MethodKind, t ir.Type) {
+	call := "return " + boxAs(entry+"(self)", t) + ";"
+	if kind == ir.Setter {
+		call = entry + "(self, " + e.unboxed("argv[0]", t) + "); return PTS_VALUE_UNDEFINED;"
+	}
+	e.line(0, "static pts_value %s(pts_object *self, uint32_t argc, const pts_value *argv) { (void)argc, (void)argv; %s }", dynamicEntryName(entry), call)
 }
 
 // collectVariants names the entry point of each variant (H17b), which takes `this` as any
@@ -364,7 +379,7 @@ func (e *emitter) classDescriptors(classes []*ir.Class) {
 			for _, method := range callable {
 				declared := ""
 				if method.Kind != ir.Plain {
-					declared = e.declaredType(accessorType(method.Kind, method.Func.Params, method.Func.Result))
+					declared = e.declaredType(accessorType(method.Kind, method.Func.Params, method.Func.Result)) + ", .dynamic = " + dynamicEntryName(e.entryNames[method.Func])
 				}
 				if method.Kind == ir.Plain {
 					declared = e.dynamicMethodMembers(e.entryNames[method.Func], paramTypes(method.Func.Params[1:]), method.Func.Result)
@@ -564,6 +579,9 @@ func (e *emitter) shapeMethodTable(shape *ir.Class) string {
 		e.line(1, "pts_closure *method = ((pts_class_%s *)this)->%s;", name, fieldIdentifier(field.Name))
 		e.line(1, "%s", call)
 		e.line(0, "}")
+		if field.Kind != ir.Plain {
+			e.accessorEntry(entries[i], field.Kind, shapeAccessorType(field))
+		}
 	}
 	table := "pts_methods_" + name
 	e.line(0, "static const pts_method %s[] = {", table)
@@ -574,7 +592,7 @@ func (e *emitter) shapeMethodTable(shape *ir.Class) string {
 			params[j] = &ir.Local{Type: param}
 		}
 		if field.Kind != ir.Plain {
-			e.line(1, "{%s, %s, (pts_function)%s, %s%s},", cString(field.Property), methodKinds[field.Kind], entries[i], accessorKind(field.Kind, params, ft.Result), e.declaredType(shapeAccessorType(field)))
+			e.line(1, "{%s, %s, (pts_function)%s, %s%s},", cString(field.Property), methodKinds[field.Kind], entries[i], accessorKind(field.Kind, params, ft.Result), e.declaredType(shapeAccessorType(field))+", .dynamic = "+dynamicEntryName(entries[i]))
 		} else {
 			e.line(1, "{%s, PTS_METHOD, (pts_function)%s, 0%s},", cString(field.Name), entries[i], e.dynamicMethodMembers(entries[i], ft.Params[1:], ft.Result))
 		}

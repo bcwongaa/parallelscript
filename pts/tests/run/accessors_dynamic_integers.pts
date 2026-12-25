@@ -1,0 +1,57 @@
+// Getters and setters of sized integer and f32 properties that the runtime calls: each is
+// called as the C function it is, and a write through `any` takes the property's type
+// (C60, C397).
+class Sized {
+  #a: i8 = -1;
+  #b: i16 = -2;
+  #c: i32 = -3;
+  #d: i64 = -4;
+  #e: u8 = 1;
+  #f: u16 = 2;
+  #g: u32 = 3;
+  #h: u64 = 4;
+  #i: f32 = 0.5;
+  get a() { return this.#a; }
+  set a(value) { this.#a = value; }
+  get b() { return this.#b; }
+  set b(value) { this.#b = value; }
+  get c() { return this.#c; }
+  set c(value) { this.#c = value; }
+  get d() { return this.#d; }
+  set d(value) { this.#d = value; }
+  get e() { return this.#e; }
+  set e(value) { this.#e = value; }
+  get f() { return this.#f; }
+  set f(value) { this.#f = value; }
+  get g() { return this.#g; }
+  set g(value) { this.#g = value; }
+  get h() { return this.#h; }
+  set h(value) { this.#h = value; }
+  get i() { return this.#i; }
+  set i(value) { this.#i = value; }
+}
+
+const sized = new Sized();
+const any: any = sized;
+console.log(any.a, any.b, any.c, any.d, any.e, any.f, any.g, any.h, any.i);
+any.a = -128;
+any.b = -32768;
+any.c = -2147483648;
+any.d = -9007199254740991;
+any.e = 255;
+any.f = 65535;
+any.g = 4294967295;
+any.h = 9007199254740991;
+any.i = 0.25;
+console.log(sized.a, sized.b, sized.c, sized.d, sized.e, sized.f, sized.g, sized.h, sized.i);
+try {
+  any.e = 256;
+  console.log("stored", sized.e);
+} catch (error) {
+  console.log(error instanceof TypeError || error instanceof RangeError, sized.e);
+}
+
+// expect:
+// -1 -2 -3 -4 1 2 3 4 0.5
+// -128 -32768 -2147483648 -9007199254740991 255 65535 4294967295 9007199254740991 0.25
+// true 255

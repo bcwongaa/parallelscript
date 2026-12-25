@@ -136,6 +136,9 @@ typedef struct buffer {
 } buffer;
 
 static void append(buffer *b, const char *bytes, size_t n) {
+  if (n == 0) {
+    return; /* an empty buffer has no data to offset */
+  }
   if (b->length + n > b->capacity) {
     size_t capacity = b->capacity < 64 ? 64 : b->capacity;
     while (capacity < b->length + n) {

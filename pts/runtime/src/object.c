@@ -373,12 +373,12 @@ pts_property pts_property_find_slow(const pts_object *object, pts_site *site, co
   if (index >= 0) {
     const pts_method *accessor = &type->methods[index];
     if (kind == PTS_GETTER && !reads_as_is(accessor->result, accessor->check, check)) {
-      pts_value result = pts_call_getter(accessor->function, accessor->result, (pts_object *)object);
+      pts_value result = pts_call_getter(accessor, (pts_object *)object);
       return (pts_property){NULL, read_converted(type, name, check, accessor->result, accessor->check, result)};
     }
     if (kind == PTS_SETTER && !exact(accessor->result, accessor->check, check)) {
       pts_value converted = pts_storable(accessor->result, accessor->check, pts_value_of_slot(check->slot, value), name, type);
-      pts_call_setter(accessor->function, accessor->result, (pts_object *)object, converted);
+      pts_call_setter(accessor, (pts_object *)object, converted);
       return (pts_property){NULL, NULL};
     }
     if (index < PTS_SITE_INDEX(UINT64_MAX)) {
@@ -436,12 +436,12 @@ pts_value pts_optional_get_slow(const pts_object *object, pts_site *site, const 
     }
     const pts_method *accessor = &type->methods[getter];
     if (check != NULL && !pts_check_implies(pts_check_declared(accessor->result, accessor->check), check)) {
-      return optional_converted(type, name, check, accessor->result, accessor->check, pts_call_getter(accessor->function, accessor->result, (pts_object *)object));
+      return optional_converted(type, name, check, accessor->result, accessor->check, pts_call_getter(accessor, (pts_object *)object));
     }
     if (accessor->result == PTS_FIELD_VALUE) { /* what the site's fast path takes a getter to return */
       cache_accessor(site, type, getter);
     }
-    return pts_call_getter(accessor->function, accessor->result, (pts_object *)object);
+    return pts_call_getter(accessor, (pts_object *)object);
   }
   /* An object type that leaves the property out implies it (D-072), so a field here may be of any declared type. */
   const void *slot = (const char *)object + field->offset;
@@ -468,7 +468,7 @@ void pts_optional_set_slow(pts_object *object, pts_site *site, const char *name,
       } else {
         value = pts_storable(accessor->result, accessor->check, value, name, type);
       }
-      pts_call_setter(accessor->function, accessor->result, object, value);
+      pts_call_setter(accessor, object, value);
       return;
     }
     if (method_index(type, name, PTS_GETTER) >= 0) {
@@ -525,7 +525,7 @@ pts_value pts_result_get_slow(const pts_object *object, pts_site *site, const ch
   if (type->kind == PTS_KIND_OBJECT) {
     int64_t getter = method_index(type, name, PTS_GETTER);
     if (getter >= 0) {
-      return pts_call_getter(type->methods[getter].function, type->methods[getter].result, (pts_object *)object);
+      return pts_call_getter(&type->methods[getter], (pts_object *)object);
     }
     if (method_index(type, name, PTS_METHOD) < 0) {
       return PTS_VALUE_UNDEFINED; /* an object without it: a result without done, say */

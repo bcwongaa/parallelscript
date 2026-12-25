@@ -1273,7 +1273,15 @@ func (e *emitter) fromUnion(x *ir.FromUnion) string {
 	if x.X.Type() == ir.Value && x.To != ir.Value {
 		return e.fromValue(value, x.To)
 	}
-	switch t := x.To; {
+	if isClass(x.To) {
+		return "((" + e.cDeclaredType(x.To) + ")pts_value_as_instance(" + value + ", " + e.descriptor(x.To.(*ir.Class)) + "))"
+	}
+	return e.unboxed(value, x.To)
+}
+
+// unboxed is value, a pts_value known to hold a value of type t, as t's C type.
+func (e *emitter) unboxed(value string, t ir.Type) string {
+	switch {
 	case t == ir.Number:
 		return "pts_value_as_number(" + value + ")"
 	case t == ir.I64:
@@ -1284,8 +1292,6 @@ func (e *emitter) fromUnion(x *ir.FromUnion) string {
 		return "((" + cType(t) + ")pts_value_as_number(" + value + "))" // exact as a double
 	case t == ir.Bool:
 		return "(" + value + " == PTS_VALUE_TRUE)"
-	case isClass(t):
-		return "((" + e.cDeclaredType(t) + ")pts_value_as_instance(" + value + ", " + e.descriptor(t.(*ir.Class)) + "))"
 	case t == ir.String || isObject(t):
 		return "((" + e.cDeclaredType(t) + ")pts_value_as_object(" + value + "))"
 	}

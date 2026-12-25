@@ -1,0 +1,84 @@
+// Getters and setters that the runtime calls, for reads and writes through `any` and
+// through interfaces an `any` was converted to: each is called as the C function it is,
+// whatever type its property has (C60, C397).
+class Point {
+  constructor(public x: number) {}
+}
+
+class Every {
+  log: string[] = [];
+  #number = 1.5;
+  #flag = false;
+  #text = "text";
+  #maybe: string | undefined = undefined;
+  #either: string | number = 3;
+  #point = new Point(1);
+  #list = [1, 2];
+  #pair: [string, number] = ["a", 1];
+  #call = (n: number) => n + 1;
+  get number() { return this.#number; }
+  set number(value) { this.log.push("number"); this.#number = value; }
+  get flag() { return this.#flag; }
+  set flag(value) { this.log.push("flag"); this.#flag = value; }
+  get text() { return this.#text; }
+  set text(value) { this.log.push("text"); this.#text = value; }
+  get maybe() { return this.#maybe; }
+  set maybe(value) { this.log.push("maybe"); this.#maybe = value; }
+  get either() { return this.#either; }
+  set either(value) { this.log.push("either"); this.#either = value; }
+  get point() { return this.#point; }
+  set point(value) { this.log.push("point"); this.#point = value; }
+  get list() { return this.#list; }
+  set list(value) { this.log.push("list"); this.#list = value; }
+  get pair() { return this.#pair; }
+  set pair(value) { this.log.push("pair"); this.#pair = value; }
+  get call() { return this.#call; }
+  set call(value) { this.log.push("call"); this.#call = value; }
+  get nothing(): undefined { return undefined; }
+  get none(): null { return null; }
+}
+
+const every = new Every();
+const any: any = every;
+console.log(any.number, any.flag, any.text, any.maybe, any.either, any.point.x, any.list, any.pair, any.call(1), any.nothing, any.none);
+any.number = 2.5;
+any.flag = true;
+any.text = "changed";
+any.maybe = "now";
+any.either = "either";
+any.point = new Point(2);
+any.list = [3];
+any.pair = ["b", 2];
+any.call = (n: number) => n * 10;
+console.log(every.number, every.flag, every.text, every.maybe, every.either, every.point.x, every.list, every.pair, every.call(1));
+console.log(every.log.join(" "));
+
+// Reads through an interface: of a property of another type than the getter's, and of
+// optional ones, which it also writes.
+interface Wider { number: number | string; either: string | number | boolean }
+const wider: Wider = any;
+console.log(wider.number, wider.either);
+interface Optional { text?: string; absent?: number; maybe?: string }
+const optional: Optional = any;
+console.log(optional.text, optional.absent, optional.maybe);
+optional.text = "optional";
+optional.maybe = undefined;
+console.log(every.text, every.maybe, every.log.length);
+
+// Accessors of an object literal, of a subclass and of an error.
+let stored = 0;
+const literal: any = { set value(x: string) { stored = x.length; }, get value() { return String(stored); } };
+literal.value = "hello";
+console.log(literal.value, stored);
+class Louder extends Every {
+  #loud = "";
+  get text() { return this.#loud; }
+  set text(value) { this.#loud = value.toUpperCase(); }
+}
+const louder: any = new Louder();
+louder.text = "loud";
+louder.flag = true;
+console.log(louder.text, louder.flag, louder.log);
+const error: any = new Error("failed");
+error.stack = "replaced";
+console.log(error.stack);
