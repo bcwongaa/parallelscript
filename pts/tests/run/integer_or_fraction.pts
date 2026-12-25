@@ -1,0 +1,35 @@
+// A fraction next to an integer that may be missing makes a number wherever the operator is: on a
+// record's element, and around an await or a yield in either branch (H19c review 7, D-246).
+const counts: Record<string, i32> = { a: 7 as i32, z: 0 as i32 };
+console.log(counts["b"] ?? 1.5, counts["a"] ?? 1.5, counts.b ?? 2.5, counts["b"] || 1.5, counts["z"] || 2.5);
+const missing = counts["b"] ?? 1.5;
+const typed: number = counts["b"] ?? 2.5;
+let sum = 0.25;
+sum += counts["b"] ?? 0.5;
+console.log(missing, typed, sum);
+
+const later = async (n: number): Promise<number> => { await null; return n; };
+const integer = async (n: number): Promise<i32> => { await null; return n as i32; };
+const list = [7 as i32, 0 as i32];
+const byName = new Map<string, i32>([["a", 7 as i32], ["z", 0 as i32]]);
+const no = list.length > 5;
+
+console.log(no ? await integer(3) : 1.5, no ? 1.5 : await integer(3), no ? list[0] : await later(1.5));
+const either: number | null = no ? await integer(3) : 1.5;
+const past: number | null = list[9] ?? await later(2.5);
+const orLater: number | null = byName.get("q") || await later(3.5);
+let lookedUp: number | undefined;
+lookedUp = byName.get("q") ?? await later(4.5);
+console.log(either, past, orLater, lookedUp);
+console.log(counts["q"] ?? await later(1.5), counts["a"] ?? await later(1.5), counts["z"] || await later(1.5));
+console.log(list[0] && await later(1.5), list[1] && await later(1.5), byName.get("z") || await later(0.5));
+
+function* resumed(): Generator<string, void, number> {
+  const kept: number | null = byName.get("q") ?? (yield "a");
+  console.log(kept, counts["q"] ?? (yield "b"), no ? list[0] : yield "c");
+}
+const steps = resumed();
+steps.next();
+steps.next(1.5);
+steps.next(2.5);
+steps.next(3.5);

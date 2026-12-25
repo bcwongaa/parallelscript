@@ -893,9 +893,9 @@ func (l *lowerer) bindingType(symbol *ast.Symbol, node *ast.Node) ir.Type {
 		t = l.irType(l.typeOfSymbol(symbol), node)
 	}
 	if t != nil && l.isLoose(symbol) {
-		return l.withUndefined(t) // D-090
+		return l.withUndefined(l.unionWith(t, l.keptFalsyTypes(symbol))) // D-090
 	}
-	if isArray(t) {
+	if isArray(t) || isTuple(t) {
 		if wider := l.arrayTypeOfOnlyUse(symbol); wider != nil {
 			return wider
 		}
@@ -3736,16 +3736,14 @@ func (l *lowerer) increment(node *ast.Node, operand *ast.Node, operator ast.Kind
 // member n at operand. Its value is a number, as in JS, whatever the place holds: undefined
 // that a `&&` kept is NaN (D-246), or a TypeError where n has none.
 func (l *lowerer) unionIncrement(target place, n ir.Type, operand *ast.Node, op ir.BinaryOp, postfix, discarded bool) ir.Expr {
-	read := l.narrowed(operand, target.read())
-	switch {
-	case read == nil:
+	read := target.read()
+	if n == ir.Number {
+		read = toNumber(read) // also of what a call that tsc doesn't follow put there since it was narrowed
+	} else if read = l.narrowed(operand, read); read != nil && read.Type() != n {
+		read = l.checkedConversion(read, n, operand)
+	}
+	if read == nil {
 		return nil
-	case n == ir.Number:
-		read = toNumber(read)
-	case read.Type() != n:
-		if read = l.checkedConversion(read, n, operand); read == nil {
-			return nil
-		}
 	}
 	if discarded {
 		return target.store(l.convert(&ir.Binary{Op: op, X: read, Y: one(n)}, target.valueType(), operand), false)
@@ -3858,7 +3856,9 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 		return l.unionLogicalAs(node, op, x, y, y.Type(), right)
 	}
 	narrowedDynamic := x.Type() == ir.Value && !l.isDynamicSource(left) && !l.holdsInstanceofDynamicValue(left) // converted to what tsc narrowed it to
-	if union || narrowedDynamic || isUnion(x.Type()) || isUnion(y.Type()) {
+	// a T that tsc takes never to be falsy, which may be 0 (keptFalsyTypes)
+	mayKeepFalsy := op == ir.And && l.inInstance() && x.Type() != y.Type() && !(ir.IsNumeric(x.Type()) && ir.IsNumeric(y.Type()))
+	if union || narrowedDynamic || mayKeepFalsy || isUnion(x.Type()) || isUnion(y.Type()) {
 		return l.unionLogical(node, op, x, y, right)
 	}
 	if x, y = l.sameTypeOf(node, left, right, x, y, false, false); x == nil {

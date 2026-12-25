@@ -25,12 +25,9 @@ import (
 // result is one: x is kept in a temporary, tested for truth, and the branch taken becomes
 // the result's type (`name || "anonymous"` is a string: a truthy name isn't null).
 func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.Expr, right *ast.Node) ir.Expr {
-	result := l.irType(l.typeAt(node), node)
+	result := l.operatorType(l.typeAt(node), node)
 	if result == nil {
 		return nil
-	}
-	if n := l.numericType(node); n != nil && ir.IsNumeric(result) {
-		result = n // an integer type stays one: `box.v || (0 as i32)`; `count || 1.5` is a number
 	}
 	if op == ir.And && y.Type() == ir.Void {
 		y = &ir.Sequence{X: y, Y: &ir.UndefinedConst{}}
@@ -41,13 +38,34 @@ func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.
 	return l.unionLogicalAs(node, op, x, y, result, right)
 }
 
+// operatorType is the IR type of t, a type of the value of node, an operator or a conditional
+// (nil if it has none, reported). A number has the type the semantic pass gave node: an
+// integer type stays one (`box.v || (0 as i32)`), and `count ?? 1.5` is a number for an i32
+// count.
+func (l *lowerer) operatorType(t *checker.Type, node *ast.Node) ir.Type {
+	result := l.irType(t, node)
+	if n := l.numericType(node); n != nil && ir.IsNumeric(result) {
+		return n
+	}
+	return result
+}
+
+// requiredOperatorType is the IR type of required, the type tsc gives node, a `??` or `||` of
+// values of types x and y, with the falsy values that node's place takes (nil if it has none,
+// reported): what a value that may also be an undefined that tsc doesn't know of is checked
+// to be.
+func (l *lowerer) requiredOperatorType(required *checker.Type, x ir.Type, y ir.Type, node *ast.Node) ir.Type {
+	t := l.operatorType(required, node)
+	if t == nil {
+		return nil
+	}
+	return l.withFalsyOperands(t, x, y, node)
+}
+
 // unionLogicalAs is unionLogical with a result of the type tsc gives node, widened by the
 // falsy values an operand may hold and node's place takes.
 func (l *lowerer) unionLogicalAs(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.Expr, result ir.Type, right *ast.Node) ir.Expr {
-	if op == ir.And {
-		result = l.withFalsyOf(result, x.Type(), node)
-	}
-	result = l.withFalsyOf(result, y.Type(), node)
+	result = l.withFalsyOperands(result, x.Type(), y.Type(), node)
 	if y = l.convert(y, result, right); y == nil {
 		return nil
 	}
@@ -70,6 +88,22 @@ func (l *lowerer) unionLogicalAs(node *ast.Node, op ir.LogicalOp, x ir.Expr, y i
 	return &ir.Bind{Local: tmp, Value: x, In: &ir.Conditional{Cond: truthOf(ref), Then: then, Else: otherwise}}
 }
 
+// withFalsyOperands is t, a type of the value of node, a short-circuit operator on values of
+// types x and y, with the falsy values that either may give, t leaves out and node's place
+// takes. The value may be any falsy one that x holds for `&&`, and a 0, "" or false that a
+// `&&` in x kept for `??`.
+func (l *lowerer) withFalsyOperands(t ir.Type, x ir.Type, y ir.Type, node *ast.Node) ir.Type {
+	switch node.AsBinaryExpression().OperatorToken.Kind {
+	case ast.KindAmpersandAmpersandToken:
+		t = l.withFalsyOf(t, x, node)
+	case ast.KindQuestionQuestionToken:
+		if u, ok := x.(*ir.Union); ok {
+			t = l.withTaken(t, slices.DeleteFunc(slices.Clone(u.Members), func(m ir.Type) bool { return isNullish(m) || neverFalsy(m) }), node)
+		}
+	}
+	return l.withFalsyOf(t, y, node)
+}
+
 // withFalsyOf is result, the type of node's value, with the falsy values that operand, the
 // type of a part of node whose value may be node's, holds and result leaves out, where
 // node's place takes them.
@@ -84,6 +118,8 @@ func (l *lowerer) withFalsyOf(result ir.Type, operand ir.Type, node *ast.Node) i
 		return ir.Value
 	case operand == ir.Value: // a keyed element that tsc narrowed: what a typed place takes
 		falsy = []ir.Type{ir.Undefined, ir.Null, ir.Bool, ir.Number, ir.String}
+	case l.inInstance() && !neverFalsy(operand):
+		falsy = []ir.Type{operand} // a T that tsc takes to be never falsy
 	}
 	return l.withTaken(result, falsy, node)
 }
@@ -291,6 +327,8 @@ func (l *lowerer) keptOperand(falsy bool, x ir.Expr, target ir.Type, node *ast.N
 		return box(x)
 	case x.Type() == target:
 		return x
+	case falsy && l.inInstance() && !isDynamic(x.Type()) && !neverFalsy(x.Type()) && !holdsMember(target, x.Type()) && !(ir.IsNumeric(x.Type()) && ir.IsNumeric(target)):
+		return l.keptFalsy(box(x), target, node) // a T's 0 where target takes none
 	case !isDynamic(x.Type()) || l.copiesInstanceofDynamicValue(x, target, node):
 		return l.convert(x, target, node)
 	case falsy:
@@ -536,6 +574,11 @@ func (l *lowerer) writesShortCircuit(value *ast.Node) (bool, []*ast.Symbol) {
 	return false, nil
 }
 
+// inInstance reports whether the code being lowered is an instance of generic code.
+func (l *lowerer) inInstance() bool {
+	return l.subst != nil && len(l.subst.parameters) > 0
+}
+
 // instanceSymbol is a variable of an instance of generic code.
 type instanceSymbol struct {
 	instance *substitution
@@ -547,7 +590,7 @@ type instanceSymbol struct {
 // in `const s = v && show(v)` for a `v: T | undefined`, though a T that is a number may be 0.
 // The variable's type holds them too (bindingType), and its reads check them (narrowed).
 func (l *lowerer) keptFalsyTypes(symbol *ast.Symbol) []ir.Type {
-	if l.subst == nil || len(l.subst.parameters) == 0 || symbol == nil || symbol.ValueDeclaration == nil || symbol.ValueDeclaration.Kind != ast.KindVariableDeclaration {
+	if !l.inInstance() || symbol == nil || symbol.ValueDeclaration == nil || symbol.ValueDeclaration.Kind != ast.KindVariableDeclaration {
 		return nil
 	}
 	key := instanceSymbol{l.subst, symbol}
@@ -569,9 +612,12 @@ func (l *lowerer) keptFalsyTypes(symbol *ast.Symbol) []ir.Type {
 		case ast.KindBinaryExpression:
 			switch binary := value.AsBinaryExpression(); binary.OperatorToken.Kind {
 			case ast.KindAmpersandAmpersandToken:
-				if left, ok := l.irTypeOrNone(l.typeAt(binary.Left), binary.Left).(*ir.Union); ok {
-					kept = append(kept, slices.DeleteFunc(slices.Clone(left.Members), func(m ir.Type) bool { return neverFalsy(m) || isNullish(m) })...)
+				left := l.irTypeOrNone(l.typeAt(binary.Left), binary.Left)
+				members := []ir.Type{left}
+				if u, ok := left.(*ir.Union); ok {
+					members = slices.Clone(u.Members)
 				}
+				kept = append(kept, slices.DeleteFunc(members, func(m ir.Type) bool { return m == nil || m == ir.Value || neverFalsy(m) || isNullish(m) })...)
 				collect(binary.Left)
 				collect(binary.Right)
 			case ast.KindQuestionQuestionToken: // `(v && show(v)) ?? "none"` is v's 0
@@ -590,6 +636,25 @@ func (l *lowerer) keptFalsyTypes(symbol *ast.Symbol) []ir.Type {
 	kept = slices.DeleteFunc(kept, func(m ir.Type) bool { return holdsMember(declared, m) })
 	l.keptBySymbol[key] = kept
 	return kept
+}
+
+// keptRead is x, what a variable that may hold a falsy value of the types kept holds
+// (keptFalsyTypes), as the read node of it, which tsc types narrow, uses it: with the falsy
+// values node's place takes, as the `&&` it was written from would give, and else checked.
+func (l *lowerer) keptRead(x ir.Expr, kept []ir.Type, narrow ir.Type, node *ast.Node) ir.Expr {
+	isLoose := l.isLoose(l.readSymbol(node))
+	if isLoose {
+		kept = append(slices.Clone(kept), ir.Undefined)
+	}
+	t := l.withTaken(narrow, slices.Clone(kept), node)
+	if t == x.Type() {
+		return x
+	}
+	read := &ir.FromUnion{X: box(x), To: t}
+	if isLoose && holdsMember(t, ir.Bool) && !holdsMember(t, ir.Undefined) {
+		return &ir.Conditional{Cond: &ir.IsNullish{X: x, Only: ir.Undefined}, Then: falseAs(t), Else: read}
+	}
+	return read
 }
 
 // keepsFalsy reports whether name names a variable that holds m, a falsy value its type

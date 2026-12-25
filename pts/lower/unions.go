@@ -152,7 +152,7 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 		// it is used (C220).
 		return box(x)
 	}
-	if l.subst != nil && len(l.subst.parameters) > 0 && l.isDeadRead(node) && !l.takesAnyValueAsIs(node) {
+	if l.inInstance() && l.isDeadRead(node) && !l.takesAnyValueAsIs(node) {
 		return box(x) // code that can't run for the instance, where it isn't evaluated first in a trap (a loop's update, a case label, past `?.`)
 	}
 	t := l.typeAt(node)
@@ -172,10 +172,7 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 	}
 	if node.Kind == ast.KindIdentifier && narrow != nil {
 		if kept := l.keptFalsyTypes(l.readSymbol(node)); len(kept) > 0 {
-			if !slices.ContainsFunc(kept, func(m ir.Type) bool { return !l.takesFalsy(node, m) }) {
-				return x // what it holds, as the `&&` it was written from would give
-			}
-			return &ir.FromUnion{X: box(x), To: narrow} // checked
+			return l.keptRead(x, kept, narrow, node)
 		}
 	}
 	if narrow != nil && isNarrowing(union, narrow) && l.mayHaveChanged(node) && l.testsAnyValue(node) {
@@ -200,7 +197,7 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 		// converted with a check where it is used. Elsewhere (a type predicate's class of an
 		// interface): its own type once undefined is tested for, which its use converts as
 		// it would the local's (D-067's check).
-		if l.subst != nil && len(l.subst.parameters) > 0 {
+		if l.inInstance() {
 			return box(x)
 		}
 		return &ir.FromUnion{X: x, To: l.withoutUndefined(union), Defined: true}
@@ -681,10 +678,7 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		// element that isn't there (`sorted[1]?.amount ?? "none"`): y's type is added.
 		t = l.checker.GetUnionType([]*checker.Type{t, l.typeAt(expr.Right)})
 	}
-	result := l.irType(t, node)
-	if n := l.numericType(node); n != nil && result != nil && ir.IsNumeric(result) {
-		result = n // `count ?? 1.5` is a number for an i32 count
-	}
+	result := l.operatorType(t, node)
 	if x.Type() == ir.Value && result != nil && l.isInstanceOwnFunction(node) { // also `fn | undefined` (R11-F1)
 		result = ir.Value // `c.maybe ?? c.list[1]`: the instance's own functions, as they are (R10-F2)
 	}
@@ -696,10 +690,8 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 	if keepsOtherArray {
 		result = ir.Value
 	}
-	result = l.withFalsyOf(result, y.Type(), node)
-	if u, ok := x.Type().(*ir.Union); ok { // a 0 that a `&&` in x kept
-		result = l.withTaken(result, slices.DeleteFunc(slices.Clone(u.Members), func(m ir.Type) bool { return isNullish(m) || neverFalsy(m) }), node)
-	}
+	rightType := y.Type()
+	result = l.withFalsyOperands(result, x.Type(), rightType, node)
 	if y = l.convert(y, result, expr.Right); y == nil {
 		return nil
 	}
@@ -711,7 +703,7 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 	}
 	coalesced := &ir.Bind{Local: tmp, Value: x, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: y, Else: value}}
 	if t != required && !keepsOtherArray && !l.takesUndefined(node) {
-		if requiredType := l.irType(required, node); requiredType != nil && requiredType != result {
+		if requiredType := l.requiredOperatorType(required, x.Type(), rightType, node); requiredType != nil && requiredType != result {
 			if isUnion(coalesced.Type()) || !l.isDynamicSource(expr.Left) {
 				return l.checkedProgramConversion(coalesced, requiredType, node)
 			}

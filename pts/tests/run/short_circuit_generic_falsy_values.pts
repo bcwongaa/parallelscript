@@ -59,3 +59,39 @@ function listed<T>(values: (T | null)[], f: (value: T) => string): string[] {
   return out;
 }
 console.log(listed([0, 1, null, 2], (n) => "n" + n), listed<string>(["", "a", null], (s) => s + s));
+
+// an element that may not be there too, a `??` whose default is an array or an object, and a T
+// that nothing says may be missing (H19c review 7)
+function first<T>(values: T[], f: (value: T) => string): void {
+  const value = values[0];
+  const text = value && f(value);
+  console.log(text, text ? "t" : "f", text ?? "none", text || "empty", typeof text, text === undefined);
+  let later = text;
+  later = value && f(value);
+  console.log(later);
+}
+first([0, 1], (n) => "n" + n);
+first([1, 0], (n) => "n" + n);
+first<number>([], (n) => "n" + n);
+first([false], () => "b");
+first(["", "a"], (s) => s + s);
+
+function orDefault<T>(value: T | null, names: (value: T) => string[], user: (value: T) => User): void {
+  const kept = (value && names(value)) ?? ["none"];
+  const found = (value && user(value)) ?? ann;
+  console.log(kept, found);
+}
+orDefault(0, () => ["v"], () => ({ name: "bob", age: 0 }));
+orDefault("", () => ["v"], () => ({ name: "bob", age: 0 }));
+orDefault<number>(null, () => ["v"], () => ({ name: "bob", age: 0 }));
+orDefault(7, () => ["v"], () => ({ name: "bob", age: 0 }));
+
+function bare<T>(value: T, f: (value: T) => string): void {
+  const text = value && f(value);
+  console.log(text, value && f(value), !(value && f(value)), `${value && f(value)}`);
+}
+bare(0, (n) => "n" + n);
+bare(1, (n) => "n" + n);
+bare("", (s) => s + s);
+bare(false, () => "b");
+bare(ann, (u) => u.name);

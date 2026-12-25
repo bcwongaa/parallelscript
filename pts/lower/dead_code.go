@@ -239,7 +239,7 @@ func (l *lowerer) noValueOfItsIRTypePasses(node *ast.Node, declared, narrowed *c
 		return true
 	}
 	at := node
-	if l.subst != nil && len(l.subst.parameters) > 0 {
+	if l.inInstance() {
 		instance := l.subst
 		l.subst = l.deadTest()
 		defer func() { l.subst = instance }()

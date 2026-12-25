@@ -65,3 +65,24 @@ for (const x of [undefined, 0 as i32, 3 as i32] as (i32 | undefined)[]) {
   const kept = x ?? 2.5;
   console.log(x && 2.5, x || 2.5, kept, kept + 1);
 }
+
+// a number that a call made missing after it was narrowed (H19c review 7)
+let total: number | undefined = 1;
+let left: number | null = 1;
+class Tally {
+  hits?: number = 1;
+  clear(): void { this.hits = undefined; }
+}
+const clear = (): void => { total = undefined; left = null; };
+if (total !== undefined && left !== null) {
+  clear();
+  total++;
+  const before = left--;
+  console.log(total, before, left);
+}
+const tally = new Tally();
+if (tally.hits !== undefined) {
+  tally.clear();
+  const before = tally.hits++;
+  console.log(before, tally.hits);
+}

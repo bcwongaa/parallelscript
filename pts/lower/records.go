@@ -286,7 +286,7 @@ func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallb
 		// be missing (`names[n] ?? n`): d's type is added, as nullishCoalescing does.
 		t = l.checker.GetUnionType([]*checker.Type{t, l.typeAt(fallback)})
 	}
-	result := l.irType(t, node)
+	result := l.operatorType(t, node)
 	if record == nil || result == nil {
 		return nil
 	}
@@ -294,12 +294,13 @@ func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallb
 	if value == nil {
 		return nil
 	}
-	result = l.withFalsyOf(result, value.Type(), node)
+	valueType := record.Type().(*ir.MapType).Value
+	result = l.withFalsyOperands(result, valueType, value.Type(), node)
 	x := l.recordFallback(record, key, nullish, result, element, node, func(t ir.Type) ir.Expr {
 		return l.convert(value, t, fallback)
 	})
 	if x != nil && t != required && !l.takesUndefined(node) {
-		if requiredType := l.irType(required, node); requiredType != nil && requiredType != result {
+		if requiredType := l.requiredOperatorType(required, valueType, value.Type(), node); requiredType != nil && requiredType != result {
 			if isUnion(x.Type()) || !l.isDynamicSource(element) {
 				return l.checkedProgramConversion(x, requiredType, node)
 			}

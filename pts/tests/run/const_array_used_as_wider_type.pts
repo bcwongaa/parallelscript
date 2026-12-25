@@ -54,3 +54,21 @@ function generic<T>(items: T[]): number {
 }
 const three = [1, 2, 3];
 console.log(generic<number | string>(three));
+
+// of objects with more properties, of tuples, and of arrays (H19c review 7)
+const points = [{ x: 1, y: 2 }];
+function abscissas(): { x: number }[] { return points; }
+abscissas()[0].x++;
+abscissas().push({ x: 5 });
+console.log(abscissas(), abscissas()[0].x, abscissas() === abscissas());
+const couple: [number, number] = [1, 2];
+function loose(): (number | string)[] { return couple; }
+loose().push("a");
+console.log(loose(), loose() === loose());
+const fixed = [1, "a"] as const;
+const readings = (): readonly (number | string)[] => fixed;
+console.log(readings(), readings() === readings());
+const rows = [[1, 2], [3]];
+const add = (i: number, cell: string): number => (rows as (number | string)[][])[i].push(cell);
+add(0, "x");
+console.log(add(0, "y"), add(1, "z"));

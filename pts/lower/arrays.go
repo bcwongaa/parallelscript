@@ -1721,10 +1721,24 @@ func (l *lowerer) arrayTypeOfOnlyUse(symbol *ast.Symbol) ir.Type {
 		return nil
 	}
 	contextual = l.checker.GetNonNullableType(contextual)
-	if !l.checker.IsArrayType(contextual) || l.checker.PtsCouldContainTypeVariables(contextual) || !l.checker.IsTypeAssignableTo(l.typeOfSymbol(symbol), contextual) {
+	if !l.checker.IsArrayType(contextual) || !l.checker.IsTypeAssignableTo(l.typeOfSymbol(symbol), contextual) {
+		return nil
+	}
+	if l.checker.PtsCouldContainTypeVariables(contextual) && isInOwnGenericCode(use, symbol.ValueDeclaration) { // `T[]`, which each instance has another type for
 		return nil
 	}
 	return l.irTypeOrNone(contextual, use)
+}
+
+// isInOwnGenericCode reports whether a function, method or class around node that isn't
+// around outer has type parameters.
+func isInOwnGenericCode(node *ast.Node, outer *ast.Node) bool {
+	for ; node != nil && (node.Pos() > outer.Pos() || node.End() < outer.End()); node = node.Parent {
+		if (ast.IsFunctionLike(node) || ast.IsClassLike(node)) && len(node.TypeParameters()) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // valueSymbolAt is the symbol of the value an identifier names: in a shorthand property

@@ -214,7 +214,7 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 		l.keepAs(node, chosen)
 		return append(stmts, &ir.LocalDecl{At: at, Local: chosen}, &ir.If{At: at, Cond: cond, Then: then, Else: otherwise}), true
 	}
-	t := l.irType(l.typeAt(node), node)
+	t := l.operatorType(l.typeAt(node), node)
 	if t == nil {
 		return nil, false
 	}
@@ -314,14 +314,9 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	if op == ast.KindQuestionQuestionToken && isDynamic(left.Type()) && !mayHoldUndefined(l.typeAt(expr.Left)) {
 		wide = l.checker.GetUnionType([]*checker.Type{wide, l.typeAt(expr.Right)})
 	}
-	t := l.irType(wide, node)
+	t := l.operatorType(wide, node)
 	if t == nil {
 		return nil, false
-	}
-	if wide == required && t == ir.Number {
-		if n := l.numericType(node); n != nil {
-			t = n
-		}
 	}
 	if l.keepsOtherArray(node) {
 		wide, t = required, ir.Value
@@ -331,15 +326,12 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	if alwaysRight {
 		return l.hoistRightOnly(node, stmts, keptLeft, t)
 	}
-	if op == ast.KindAmpersandAmpersandToken {
-		t = l.withFalsyOf(t, left.Type(), node)
-	}
 	test := l.shortCircuitTest(op, expr.Left, left, unset)
 	right := l.hoistedOperand(expr.Right)
 	if test == nil || right == nil {
 		return nil, false
 	}
-	t = l.withFalsyOf(t, right.value.Type(), node)
+	t = l.withFalsyOperands(t, left.Type(), right.value.Type(), node)
 	chosen := l.newLocal("chosen", t)
 	then, result := l.hoistedBranch(right, chosen), l.keptOperand(op == ast.KindAmpersandAmpersandToken, left, t, expr.Left)
 	if then == nil || result == nil {
@@ -350,7 +342,7 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	var narrowed *ir.Local
 	var conv ir.Expr
 	if wide != required && !l.takesUndefined(node) {
-		if requiredType := l.irType(required, node); requiredType != nil && requiredType != t {
+		if requiredType := l.requiredOperatorType(required, left.Type(), right.value.Type(), node); requiredType != nil && requiredType != t {
 			narrowed = l.newLocal("chosen", requiredType)
 			if isUnion(chosen.Type) || !l.isDynamicSource(expr.Left) {
 				conv = l.checkedProgramConversion(&ir.LocalRef{Local: chosen}, requiredType, node)
