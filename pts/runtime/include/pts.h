@@ -27,6 +27,13 @@
 extern "C" {
 #endif
 
+/*
+ * A function that only throws or ends the program. clang doesn't merge two calls of it in a
+ * function into one, as it does with calls that are alike, whose line would then be that of
+ * neither: an error's stack has the line of the check that threw it.
+ */
+#define PTS_NORETURN _Noreturn __attribute__((nomerge))
+
 /* ---------------------------------------------------------------- publication */
 
 /*
@@ -222,11 +229,11 @@ static inline const pts_type *pts_unfrozen(const pts_type *type) { return __buil
  * ("Cannot assign to read only property"), one it lacks or an index past an array's end
  * ("Cannot add property"), or a delete of one it has; property is the name or index.
  */
-_Noreturn void pts_throw_read_only(const pts_object *object, const char *property);
-_Noreturn void pts_throw_not_extensible(const char *property);
-_Noreturn void pts_throw_undeletable(const pts_object *object, const char *property);
+PTS_NORETURN void pts_throw_read_only(const pts_object *object, const char *property);
+PTS_NORETURN void pts_throw_not_extensible(const char *property);
+PTS_NORETURN void pts_throw_undeletable(const pts_object *object, const char *property);
 /* The error for a write to the field name of a frozen object: not extensible if the field is an absent optional property, else read only. */
-_Noreturn void pts_throw_frozen_field(const pts_object *object, const char *name);
+PTS_NORETURN void pts_throw_frozen_field(const pts_object *object, const char *name);
 
 /* object (a pointer to an instance), after checking that it isn't frozen, for a store to its field name in generated code (D-157). */
 #define PTS_WRITABLE(object, name)                                       \
@@ -749,8 +756,8 @@ static inline double pts_number_ushr(double x, double y) {
  * zero throws RangeError, and MIN / -1 wraps to MIN.
  */
 
-_Noreturn void pts_throw_division_by_zero(void);
-_Noreturn void pts_throw_negative_exponent(void);
+PTS_NORETURN void pts_throw_division_by_zero(void);
+PTS_NORETURN void pts_throw_negative_exponent(void);
 
 #define PTS_INTEGER_ARITHMETIC(name, T)                                                           \
   static inline T pts_##name##_add(T a, T b) { return (T)((uint64_t)a + (uint64_t)b); }          \
@@ -1006,7 +1013,7 @@ uint64_t pts_value_as_u64(pts_value value);
 static inline bool pts_value_is_nullish(pts_value v) { return v == PTS_VALUE_NULL || v == PTS_VALUE_UNDEFINED; }
 /* A read of an optional property's field: its value, or undefined if the object left it out. */
 static inline pts_value pts_value_present(pts_value v) { return v == PTS_VALUE_ABSENT ? PTS_VALUE_UNDEFINED : v; }
-_Noreturn void pts_throw_non_null(pts_value value);
+PTS_NORETURN void pts_throw_non_null(pts_value value);
 /* `x!`: value, or TypeError if it is null or undefined. */
 static inline pts_value pts_value_non_null(pts_value value) {
   if (__builtin_expect(pts_value_is_nullish(value), 0)) {
@@ -1014,7 +1021,7 @@ static inline pts_value pts_value_non_null(pts_value value) {
   }
   return value;
 }
-_Noreturn void pts_throw_not_instance(const pts_type *type);
+PTS_NORETURN void pts_throw_not_instance(const pts_type *type);
 /*
  * A union narrowed to a class: value, which must be an instance of type or of a subclass.
  * Narrowing by `in`, by a discriminant or by a type guard may be wrong at run time, so
@@ -1027,7 +1034,7 @@ static inline pts_object *pts_value_as_instance(pts_value value, const pts_type 
   }
   return object;
 }
-_Noreturn void pts_throw_not_primitive(pts_value value, const char *type_name);
+PTS_NORETURN void pts_throw_not_primitive(pts_value value, const char *type_name);
 /*
  * An `unknown` narrowed to a primitive type (D-068): checked, as narrowing to a class is,
  * since a type guard may be wrong at run time. A number may be a boxed 64-bit integer.
@@ -1248,7 +1255,7 @@ static inline void pts_call_setter(const pts_method *setter, pts_object *object,
 static inline pts_value pts_call_getter(const pts_method *getter, pts_object *object) { return getter->dynamic(object, 0, NULL); }
 
 /* A value from `any` that isn't of the type expected where it goes. */
-_Noreturn void pts_throw_type_mismatch(pts_value value, const char *expected);
+PTS_NORETURN void pts_throw_type_mismatch(pts_value value, const char *expected);
 /* A loose local's value (D-090), of a union of a type and undefined: TypeError for undefined, as a conversion to expected says it; anything else as it is. */
 static inline pts_value pts_value_defined(pts_value value, const char *expected) {
   if (__builtin_expect(value == PTS_VALUE_UNDEFINED, 0)) {
@@ -1367,7 +1374,7 @@ extern const pts_type pts_array_types[];
 /* A new array of descriptor type, holding count elements copied from elements (which may be NULL if count is 0). */
 pts_array *pts_array_of(const pts_type *type, const void *elements, size_t count);
 
-_Noreturn void pts_array_index_error(const pts_array *array, double index);
+PTS_NORETURN void pts_array_index_error(const pts_array *array, double index);
 
 static inline size_t pts_array_length_of(const pts_array *array) { return __atomic_load_n(&array->length, __ATOMIC_ACQUIRE); }
 
@@ -1400,7 +1407,7 @@ bool pts_array_load(const pts_array *array, double index, void *out);
 pts_value pts_array_element(const pts_array *array, double index);
 
 /* The TypeError of a write to element index of a frozen array (D-157): read only below its length, else not extensible. */
-_Noreturn void pts_throw_frozen_element(const pts_array *array, double index);
+PTS_NORETURN void pts_throw_frozen_element(const pts_array *array, double index);
 
 /* Stores *value in array[index], or appends it if index is the length; RangeError for other indices. */
 void pts_array_set(pts_array *array, double index, const void *value);
@@ -1610,9 +1617,9 @@ bool pts_map_has(const pts_map *map, const void *key);
 bool pts_map_get(const pts_map *map, const void *key, void *value);
 /* map.get(key) as a dynamic value: undefined if map has no such key. */
 pts_value pts_map_get_value(const pts_map *map, const void *key);
-_Noreturn void pts_map_key_error(void);
+PTS_NORETURN void pts_map_key_error(void);
 /* The TypeError of a write to key of a frozen hash-map object (D-157): read only if it has the key, else not extensible. */
-_Noreturn void pts_throw_frozen_key(const pts_map *record, const pts_string *key);
+PTS_NORETURN void pts_throw_frozen_key(const pts_map *record, const pts_string *key);
 /* map.set(key, value), set.add(key) (value NULL): returns map. */
 pts_map *pts_map_set(pts_map *map, const void *key, const void *value);
 bool pts_map_delete(pts_map *map, const void *key);
@@ -1661,7 +1668,7 @@ bool pts_map_next(pts_map_iterator *iterator);
  * array-index keys it is pts_map_iterate; with them, it iterates over a snapshot.
  */
 pts_map_iterator pts_record_iterate(pts_map *record);
-_Noreturn void pts_record_key_error(const pts_string *key);
+PTS_NORETURN void pts_record_key_error(const pts_string *key);
 /* o[k] for generated code: the value, of C type T, or RangeError if o has no key k. */
 #define PTS_RECORD_GET(T, record, key)                 \
   ({                                                   \
@@ -1844,7 +1851,7 @@ static inline uint8_t pts_number_to_uint8_clamped(double d) {
   return d >= 255 ? 255 : (uint8_t)__builtin_rint(d);
 }
 
-_Noreturn void pts_typed_array_index_error(const pts_typed_array *array, double index);
+PTS_NORETURN void pts_typed_array_index_error(const pts_typed_array *array, double index);
 
 /* Element i of data, an array of ctype, read or written by one relaxed atomic access (D-143). */
 #define PTS_ELEMENT_LOAD(ctype, data, i)                                      \
@@ -2290,7 +2297,7 @@ static inline pts_value pts_caught(pts_handler *handler) { return *(volatile pts
  * "Uncaught " and the error's stack, or the value as console.log shows it nested, go to
  * stderr and the process exits with code 1 (D-O07).
  */
-_Noreturn void pts_throw(pts_value exception);
+PTS_NORETURN void pts_throw(pts_value exception);
 
 /*
  * Error and its native subclasses (D-068) are classes the runtime defines and the compiler
@@ -2352,7 +2359,7 @@ pts_value pts_system_error_new(int error, pts_string *message, const char *sysca
 pts_value pts_coded_error_new(pts_string *message, const char *code);
 /* Node's uvException: the system error "CODE: description, syscall 'path' -> 'dest'". */
 pts_value pts_uv_error_new(int error, const char *syscall, pts_string *path, pts_string *dest);
-_Noreturn void pts_throw_uv_error(int error, const char *syscall, pts_string *path, pts_string *dest);
+PTS_NORETURN void pts_throw_uv_error(int error, const char *syscall, pts_string *path, pts_string *dest);
 
 extern const pts_type pts_type_builtin_Error;
 extern const pts_type pts_type_builtin_TypeError;
@@ -2416,10 +2423,10 @@ pts_value pts_error_get_stack(pts_error *error);
 void pts_error_set_stack(pts_error *error, pts_value stack);
 
 /* Throws a new error of type (a native error class) whose message is format's output. */
-_Noreturn void pts_throw_new(const pts_type *type, const char *format, ...) __attribute__((format(printf, 2, 3)));
+PTS_NORETURN void pts_throw_new(const pts_type *type, const char *format, ...) __attribute__((format(printf, 2, 3)));
 
 /* Throws a new error of the native error class name ("RangeError", say) with message. */
-_Noreturn void pts_throw_error(pts_string *name, pts_string *message);
+PTS_NORETURN void pts_throw_error(pts_string *name, pts_string *message);
 
 /* ---------------------------------------------------------------- fatal errors */
 
@@ -2427,21 +2434,21 @@ _Noreturn void pts_throw_error(pts_string *name, pts_string *message);
  * Prints "Uncaught <error_name>: <message>" to stderr and exits with code 1 (D-O07):
  * for what a program can't catch, running out of memory and internal errors.
  */
-_Noreturn void pts_panic(const char *error_name, const char *format, ...)
+PTS_NORETURN void pts_panic(const char *error_name, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
 
 /* Ends a function that must return a value, after its last statement: reaching it is a compiler bug. */
-_Noreturn void pts_unreachable(void);
+PTS_NORETURN void pts_unreachable(void);
 
 /* A function's use of a module-scope binding before its declaration has run: JS's ReferenceError. */
-_Noreturn void pts_throw_uninitialized(const char *name);
+PTS_NORETURN void pts_throw_uninitialized(const char *name);
 
 /*
  * A class's field of an object type that the constructor hasn't set yet is NULL (D-141),
  * which JS sees as undefined: using it as an object throws TypeError, Node's
  * "Cannot read properties of undefined (reading 'member')" if member isn't NULL.
  */
-_Noreturn void pts_throw_unset_field(const char *field, const char *member);
+PTS_NORETURN void pts_throw_unset_field(const char *field, const char *member);
 
 static inline void *pts_check_field_set(void *object, const char *field, const char *member) {
   if (__builtin_expect(object == NULL, 0)) {
@@ -2494,7 +2501,7 @@ static inline void pts_check_ready(bool ready, const char *name) {
 extern _Thread_local uintptr_t pts_stack_limit;
 /* Sets this thread's pts_stack_limit from its stack's bounds. */
 void pts_stack_limit_init(void);
-_Noreturn void pts_throw_stack_overflow(void);
+PTS_NORETURN void pts_throw_stack_overflow(void);
 /* The prologue of a generated function that may recurse: deep recursion throws RangeError rather than overflow the stack. */
 #if defined(__x86_64__)
 /*
@@ -2849,7 +2856,7 @@ double pts_parallel_gather_sortable(pts_value array);
 void pts_parallel_write_sorted(pts_value array, pts_value sorted);
 
 /* Reports an uncaught exception on stderr and exits with code 1 (D-O07). */
-_Noreturn void pts_report_uncaught(pts_value exception);
+PTS_NORETURN void pts_report_uncaught(pts_value exception);
 /* Called by a thread about to end the process (D-121): the first thread to call it goes on to end it; any other waits until it has. */
 void pts_begin_exit(void);
 
@@ -2873,7 +2880,7 @@ pts_string *pts_process_cwd(void);
 /* process.memoryUsage()'s bytes: RSS, heap total and heap used, the heap counters from one locked snapshot. */
 struct pts_array *pts_process_memory_usage(void);
 /* process.exit(code): flushes output and exits at once. */
-_Noreturn void pts_process_exit(double code);
+PTS_NORETURN void pts_process_exit(double code);
 /* process.exitCode = code: the code pts_runtime_exit returns for a program that ends normally. */
 void pts_process_set_exit_code(double code);
 /* process.stdout.write (fd 1) and process.stderr.write (fd 2), in order with console's output. */

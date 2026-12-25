@@ -10,12 +10,13 @@ import (
 
 // sanitizeSample are run programs whose generated C and runtime calls the sanitize profile
 // (AddressSanitizer and UndefinedBehaviorSanitizer) once reported, or that cover what it
-// reported: accessors called through a function pointer of another type (C60, C397) and
-// offsets of null pointers. PTS_BUILD_PROFILE=sanitize runs every program of the suite
+// reported: accessors called through a function pointer of another type (C60, C397), offsets
+// and copies of null pointers. PTS_BUILD_PROFILE=sanitize runs every program of the suite
 // under it instead, as the nightly workflow does.
 var sanitizeSample = []string{
-	"accessors_dynamic", "accessors_dynamic_integers", "fetch_init_undeclared_members", "generic_instanceof_nongeneric_source",
-	"iterator_close_order", "json_parse", "request_init_element_headers", "thenables",
+	"accessors_dynamic", "accessors_dynamic_integers", "any_views", "fetch_init_undeclared_members",
+	"generic_any_instance_object_operations", "generic_instanceof_nongeneric_source", "iterator_close_order", "json_parse",
+	"request_init_element_headers", "stack_frames", "stack_frames_of_failed_checks", "thenables",
 }
 
 // TestProgramsUnderSanitizers runs sanitizeSample under the sanitizers: none may report

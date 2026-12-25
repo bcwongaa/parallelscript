@@ -1,0 +1,72 @@
+// The stack of an error that a check throws has the line of that check, also where a
+// function makes the same check on several lines: clang doesn't merge the calls that throw.
+const values: number[] = [1, 2, 3];
+const few: number[] = [1];
+const names: (string | undefined)[] = ["a", undefined];
+const bytes = new Uint8Array(2);
+function show(run: () => unknown): void {
+  try {
+    console.log(run());
+  } catch (e: any) {
+    const [message, ...frames] = e.stack.split("\n");
+    console.log(message.split(";")[0], frames.slice(0, 1).join().trim().replace(/[^ (]*\//, ""));
+  }
+}
+function three(i: number, j: number): number {
+  const p: number = values[i];
+  const q: number = values[j];
+  const r: number = few[j];
+  return p + q + r;
+}
+show(() => three(-1, 0));
+show(() => three(0, 9));
+show(() => three(0, 1));
+show(() => three(0, 0));
+function longest(i: number, j: number): number {
+  const p = names[i]!.length;
+  const q = names[j]!.length;
+  return Math.max(p, q);
+}
+show(() => longest(1, 0));
+show(() => longest(0, 1));
+function numbers(a: any, b: any): number {
+  const p: number = a;
+  const q: number = b;
+  return p + q;
+}
+show(() => numbers("1", 2));
+show(() => numbers(1, "2"));
+function store(i: number, j: number): number {
+  values[i] = 5;
+  values[j] = 6;
+  return values.length;
+}
+show(() => store(-1, 0));
+show(() => store(0, -1));
+try {
+  const first: number = values[Date.now() > 0 ? 7 : 1];
+  console.log(first);
+} catch (e: any) {
+  console.log(e.stack.split("\n").length);
+}
+try {
+  const second: number = values[Date.now() > 0 ? 8 : 1];
+  console.log(second);
+} catch (e: any) {
+  console.log(e.stack.split("\n").length);
+}
+
+// no-diff: Node's frames have columns and file URLs, and reading past an array gives undefined
+// expect:
+// RangeError: Array index -1 is out of range (length 3) at three (stack_frames_of_failed_checks.pts:16)
+// RangeError: Array index 9 is out of range (length 3) at three (stack_frames_of_failed_checks.pts:17)
+// RangeError: Array index 1 is out of range (length 1) at three (stack_frames_of_failed_checks.pts:18)
+// 3
+// TypeError: Non-null assertion on undefined at longest (stack_frames_of_failed_checks.pts:26)
+// TypeError: Non-null assertion on undefined at longest (stack_frames_of_failed_checks.pts:27)
+// TypeError: Expected number, got string at numbers (stack_frames_of_failed_checks.pts:33)
+// TypeError: Expected number, got string at numbers (stack_frames_of_failed_checks.pts:34)
+// RangeError: Array index -1 is out of range (length 3) at store (stack_frames_of_failed_checks.pts:40)
+// RangeError: Array index -1 is out of range (length 3) at store (stack_frames_of_failed_checks.pts:41)
+// 2
+// 2

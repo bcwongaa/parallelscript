@@ -17,7 +17,7 @@ pts_string *pts_string_alloc(size_t byte_len);
 /* Sets flags and utf16_len from the bytes. */
 void pts_string_measure(pts_string *string);
 
-_Noreturn void pts_throw_invalid_string_length(void);
+PTS_NORETURN void pts_throw_invalid_string_length(void);
 
 /* Reads the UTF-16 code unit at *pos, advancing *pos; *pending holds the low half of a pair between calls (start it at 0). */
 unsigned pts_string_next_unit(const pts_string *string, uint32_t *pos, unsigned *pending);

@@ -80,7 +80,11 @@ func TestRun(t *testing.T) {
 
 func assertRunAsExpected(t *testing.T, spec testSpec, got runResult) {
 	t.Helper()
-	assert.Equal(t, got.stdout, *spec.stdout)
+	want := *spec.stdout
+	if os.Getenv(toolchain.BuildProfileVar) == toolchain.Sanitize.String() {
+		got.stdout, want = sanitizerNoise.ReplaceAllString(got.stdout, ""), sanitizerNoise.ReplaceAllString(want, "")
+	}
+	assert.Equal(t, got.stdout, want, "stderr:\n%s", got.stderr)
 	assert.Equal(t, got.exitCode, spec.exitCode, "stderr:\n%s", got.stderr)
 	for _, want := range spec.stderr {
 		assert.Assert(t, strings.Contains(got.stderr, want), "stderr lacks %q:\n%s", want, got.stderr)
@@ -130,7 +134,7 @@ func assertSameAsNode(t *testing.T, node string, path string, modules map[string
 	want := runNode(t, node, modules, filepath.Base(path))
 	assert.Assert(t, want.exitCode >= 0, "Node was killed by a signal or the timeout, so there is nothing to compare; stderr:\n%s", want.stderr)
 	got := runPts(t, path)
-	assert.Equal(t, got.stdout, want.stdout, "pts and Node print different output")
+	assert.Equal(t, got.stdout, want.stdout, "pts and Node print different output; pts stderr:\n%s", got.stderr)
 	assert.Equal(t, got.exitCode, want.exitCode, "pts and Node exit differently; pts stderr:\n%s\nNode stderr:\n%s", got.stderr, want.stderr)
 }
 

@@ -881,8 +881,12 @@ static pts_value bound_function_call(pts_closure *closure, uint32_t argc, const 
   if (all == NULL) {
     pts_panic("RangeError", "Out of memory calling a bound function");
   }
-  memcpy(all, bound->args, bound->count * sizeof(pts_value));
-  memcpy(all + bound->count, argv, argc * sizeof(pts_value));
+  if (bound->count > 0) {
+    memcpy(all, bound->args, bound->count * sizeof(pts_value));
+  }
+  if (argc > 0) {
+    memcpy(all + bound->count, argv, argc * sizeof(pts_value)); /* argv is NULL for no arguments */
+  }
   return pts_dynamic_call_closure(bound->function, bound->count + argc, all);
 }
 
@@ -903,7 +907,9 @@ static pts_value function_bind(pts_value self, uint32_t argc, const pts_value *a
   if (bound->args == NULL) {
     pts_panic("RangeError", "Out of memory binding a function");
   }
-  memcpy(bound->args, argv + (argc > 0), bound->count * sizeof(pts_value));
+  if (bound->count > 0) { /* argv is NULL for no arguments */
+    memcpy(bound->args, argv + 1, bound->count * sizeof(pts_value));
+  }
   pts_publish();
   return pts_value_from_object(bound); /* no code and no signature: typed code gets it through an adapter (D-075) */
 }

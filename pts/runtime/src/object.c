@@ -376,6 +376,12 @@ pts_property pts_property_find_slow(const pts_object *object, pts_site *site, co
       pts_value result = pts_call_getter(accessor, (pts_object *)object);
       return (pts_property){NULL, read_converted(type, name, check, accessor->result, accessor->check, result)};
     }
+    if (kind == PTS_GETTER && accessor->result == PTS_FIELD_OBJECT && !exact(accessor->result, accessor->check, check)) {
+      /* Its C function returns a pointer to another struct than the site's (a subclass's), so it isn't called as the site's type (C60). */
+      void *cell = pts_cell_new(sizeof(pts_value), true);
+      pts_store_value_in_slot(check->slot, cell, pts_call_getter(accessor, (pts_object *)object));
+      return (pts_property){NULL, cell};
+    }
     if (kind == PTS_SETTER && !exact(accessor->result, accessor->check, check)) {
       pts_value converted = pts_storable(accessor->result, accessor->check, pts_value_of_slot(check->slot, value), name, type);
       pts_call_setter(accessor, (pts_object *)object, converted);
