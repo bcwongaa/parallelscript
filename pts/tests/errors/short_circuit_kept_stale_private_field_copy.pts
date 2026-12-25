@@ -1,0 +1,19 @@
+// H19c Review-8 F3 guard: stale-narrowed private field `#x: Sub[] | false` must still be
+// rejected by D-094.
+// error: where it may be changed or kept
+
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+const kept: Sub[] = [new Sub(1, "a")];
+class Cfg {
+  #x: Sub[] | false = false;
+  mut(): void { this.#x = kept; }
+  run(flag: boolean): Base[] {
+    if (this.#x === false) {
+      return (flag ? [new Sub(2, "b")] : (this.mut(), this.#x)) || [new Base(3)];
+    }
+    return [new Base(4)];
+  }
+}
+const r = new Cfg().run(false);
+console.log(r[0].a);

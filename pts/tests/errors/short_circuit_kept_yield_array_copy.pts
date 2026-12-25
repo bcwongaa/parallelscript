@@ -1,0 +1,16 @@
+// H19c Review-8 D-094 guard: a yield expression that may resume with a kept Sub[] must
+// not be silently copied into Base[] by || or ??.
+// error: where it may be changed or kept
+
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+const kept: Sub[] = [new Sub(1, "a")];
+function* gen(): Generator<number, Base[], Sub[] | false> {
+  const flag = false;
+  const r: Base[] = (flag ? [new Sub(2, "b")] : (yield 1)) || [new Base(3)];
+  return r;
+}
+const it = gen();
+it.next();
+const r = it.next(kept).value as Base[];
+console.log(r[0].a);

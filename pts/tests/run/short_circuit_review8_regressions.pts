@@ -1,0 +1,84 @@
+// Regression tests for H19c Review-8 Finding 3 — must match Node verbatim.
+// expect:
+// f3-typed-arrays:15|16|17
+// f3-private-fields:18|19|20
+// f3-async-yield:21|22|23|1|27
+// f3-assign-and-rec:24|25|26|28|29|30|31|32
+
+class R8Base { constructor(public a: number) {} }
+class R8Sub extends R8Base { constructor(a: number, public b: string) { super(a); } }
+
+class R8Priv {
+  #off: false = false;
+  static #soff: false = false;
+  get #goff(): false { return false; }
+  run(flag: boolean): string {
+    const r1: R8Base[] = (flag ? [new R8Sub(18, "a")] : this.#off) || [new R8Base(1)];
+    const r2: R8Base[] = (flag ? [new R8Sub(19, "b")] : R8Priv.#soff) || [new R8Base(1)];
+    const r3: R8Base[] = (flag ? [new R8Sub(20, "c")] : this.#goff) || [new R8Base(1)];
+    return [r1[0].a, r2[0].a, r3[0].a].join("|");
+  }
+}
+
+async function getFalse(): Promise<false> { return false; }
+async function getZero(): Promise<0> { return 0; }
+
+async function runAsyncYield(): Promise<string> {
+  const flag = true;
+  const r1: R8Base[] = (flag ? [new R8Sub(21, "a")] : await getFalse()) || [new R8Base(1)];
+  const c2 = flag ? [new R8Sub(22, "b")] : await getZero();
+  const r2: R8Base[] = c2 || [new R8Base(1)];
+  function* g(pick: boolean): Generator<number, number, 0> {
+    const r3: R8Base[] = (pick ? [new R8Sub(23, "c")] : yield 1) || [new R8Base(1)];
+    return r3[0].a;
+  }
+  function* g2(pick: boolean): Generator<number, number, number> {
+    const c = pick ? [new R8Sub(27, "d")] : (yield 1);
+    const r: R8Base[] | number = c || [new R8Base(2)];
+    return typeof r === "number" ? r : r[0].a;
+  }
+  const it1 = g(true);
+  const s1 = it1.next();
+  const yv1 = s1.done ? s1.value : it1.next(0).value;
+  const it2 = g(false);
+  it2.next();
+  const yv2 = it2.next(0).value;
+  const yv3 = g2(true).next().value;
+  return [r1[0].a, r2[0].a, yv1, yv2, yv3].join("|");
+}
+
+async function main(): Promise<void> {
+  const flag = true;
+  const u8 = new Uint8Array([0]);
+  const i32 = new Int32Array([0]);
+  const f64 = new Float64Array([0]);
+  const t1: R8Base[] | number = (flag ? [new R8Sub(15, "a")] : u8[0]) || [new R8Base(1)];
+  const t2: R8Base[] | number = (flag ? [new R8Sub(16, "b")] : i32[0]) || [new R8Base(1)];
+  const t3: R8Base[] | number = (flag ? [new R8Sub(17, "c")] : f64[0]) || [new R8Base(1)];
+  const val = (v: R8Base[] | number): number => (typeof v === "number" ? v : v[0].a);
+  console.log("f3-typed-arrays:" + [val(t1), val(t2), val(t3)].join("|"));
+
+  console.log("f3-private-fields:" + new R8Priv().run(true));
+  console.log("f3-async-yield:" + await runAsyncYield());
+
+  let cur: { off: false } = { off: false };
+  const obj: { off: false } = { off: false };
+  const a1: R8Base[] = (flag ? [new R8Sub(24, "a")] : (cur = obj).off) || [new R8Base(1)];
+  const a2: R8Base[] = (flag ? [new R8Sub(25, "b")] : (cur = { off: false }).off) || [new R8Base(1)];
+  const rec: Record<string, false> & { arr?: R8Sub[] } = { other: false } as any;
+  const a3: R8Base[] = (flag ? [new R8Sub(26, "c")] : rec["other"]) || [new R8Base(1)];
+  const kept: R8Sub[] = [new R8Sub(99, "k")];
+  const trailingRest: [false, ...R8Sub[][]] = [false, kept];
+  const a4: R8Base[] = (flag ? [new R8Sub(28, "d")] : trailingRest[0]) || [new R8Base(1)];
+  const optFlags: false[] | null = [false];
+  const optRec: Record<string, false> | null = { k: false };
+  const optObj: { getFalse(): false } | null = { getFalse() { return false; } };
+  const optFn: (() => false) | null = () => false;
+  const a5: R8Base[] = (flag ? [new R8Sub(29, "e")] : optFlags?.[0]) || [new R8Base(1)];
+  const a6: R8Base[] = (flag ? [new R8Sub(30, "f")] : optRec?.["k"]) || [new R8Base(1)];
+  const a7: R8Base[] = (flag ? [new R8Sub(31, "g")] : optObj?.getFalse()) || [new R8Base(1)];
+  const a8: R8Base[] = (flag ? [new R8Sub(32, "h")] : optFn?.()) || [new R8Base(1)];
+  console.log("f3-assign-and-rec:" + [a1[0].a, a2[0].a, a3[0].a, a4[0].a, a5[0].a, a6[0].a, a7[0].a, a8[0].a].join("|"));
+}
+
+await main();

@@ -1,0 +1,16 @@
+// H19c Review-8 F2: casting a supertype to `unknown as Record<string, Sub[] | false>` can
+// expose a hidden kept `Sub[]` field via element access, so it must be rejected by D-094.
+// error: where it may be changed or kept
+
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+const kept: Sub[] = [new Sub(1, "a")];
+interface Small { a: false; }
+interface Big extends Small { b: Sub[]; }
+const big: Big = { a: false, b: kept };
+const small: Small = big;
+const k: string = "b";
+const flag = false;
+const r: Base[] = (flag ? [new Sub(2, "b")] : (small as unknown as Record<string, Sub[] | false>)[k]) || [new Base(3)];
+r.push(new Base(99));
+console.log(kept.length + ":" + r.length);

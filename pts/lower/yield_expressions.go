@@ -218,14 +218,17 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 	if t == nil {
 		return nil, false
 	}
-	thenStmts, thenExpr, thenOK := l.hoistedBranchValue(expr.WhenTrue)
-	elseStmts, elseExpr, otherwiseOK := l.hoistedBranchValue(expr.WhenFalse)
+	thenStmts, thenExpr, thenOK := l.hoistedBranchValue(expr.WhenTrue, t)
+	elseStmts, elseExpr, otherwiseOK := l.hoistedBranchValue(expr.WhenFalse, t)
 	if !thenOK || !otherwiseOK {
 		return nil, false
 	}
 	t = l.shortCircuitAndResult(node, thenExpr.Type(), t)
 	t = l.shortCircuitAndResult(node, elseExpr.Type(), t)
 	chosen := l.newLocal("chosen", t)
+	if l.isNewNullableArrayIR(thenExpr, nil, nil) && l.isNewNullableArrayIR(elseExpr, nil, nil) {
+		l.hoistedFresh[chosen] = true
+	}
 	then, thenOK := l.assignHoistedBranch(thenStmts, thenExpr, expr.WhenTrue, chosen)
 	otherwise, otherwiseOK := l.assignHoistedBranch(elseStmts, elseExpr, expr.WhenFalse, chosen)
 	if !thenOK || !otherwiseOK {
@@ -332,7 +335,7 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 		return l.hoistRightOnly(node, stmts, keptLeft, t)
 	}
 	test := l.shortCircuitTest(op, expr.Left, left, unset)
-	thenStmts, thenExpr, ok := l.hoistedBranchValue(expr.Right)
+	thenStmts, thenExpr, ok := l.hoistedBranchValue(expr.Right, t)
 	if test == nil || !ok {
 		return nil, false
 	}
@@ -341,11 +344,18 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	}
 	t = l.shortCircuitAndResult(node, thenExpr.Type(), t)
 	chosen := l.newLocal("chosen", t)
+	if op == ast.KindAmpersandAmpersandToken {
+		if l.isNewNullableArrayIR(thenExpr, nil, nil) {
+			l.hoistedFresh[chosen] = true
+		}
+	} else if l.isNewNullableArrayIR(left, nil, nil) && l.isNewNullableArrayIR(thenExpr, nil, nil) {
+		l.hoistedFresh[chosen] = true
+	}
 	then, ok := l.assignHoistedBranch(thenStmts, thenExpr, expr.Right, chosen)
 	if !ok {
 		return nil, false
 	}
-	result := l.keepShortCircuitValue(left, t, op == ast.KindAmpersandAmpersandToken, node, expr.Left)
+	result := l.keepShortCircuitValue(left, left, t, op == ast.KindAmpersandAmpersandToken, node, expr.Left)
 	if result == nil {
 		return nil, false
 	}
@@ -356,6 +366,9 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	if wide != required && !l.takesUndefined(node) {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != t {
 			narrowed = l.newLocal("chosen", requiredType)
+			if l.hoistedFresh[chosen] {
+				l.hoistedFresh[narrowed] = true
+			}
 			if isUnion(chosen.Type) || !l.isDynamicSource(expr.Left) {
 				conv = l.checkedProgramConversion(&ir.LocalRef{Local: chosen}, requiredType, node)
 			} else {
@@ -486,6 +499,9 @@ func (l *lowerer) keepEvaluated(node *ast.Node, read func() ir.Expr) ([]ir.Stmt,
 		return append(stmts, &ir.ExprStmt{At: at, X: x}), true
 	}
 	local := l.newLocal("kept", x.Type())
+	if l.isNewNullableArrayIR(x, nil, nil) {
+		l.hoistedFresh[local] = true
+	}
 	l.keepAs(node, local)
 	return append(stmts, &ir.LocalDecl{At: at, Local: local, Init: x}), true
 }
@@ -495,12 +511,15 @@ func (l *lowerer) keepEvaluated(node *ast.Node, read func() ir.Expr) ([]ir.Stmt,
 // is never falsy. b is the value; a is only evaluated.
 func (l *lowerer) hoistRightOnly(node *ast.Node, stmts []ir.Stmt, keptLeft []ir.Stmt, t ir.Type) ([]ir.Stmt, bool) {
 	right := node.AsBinaryExpression().Right
-	branchStmts, branchExpr, ok := l.hoistedBranchValue(right)
+	branchStmts, branchExpr, ok := l.hoistedBranchValue(right, t)
 	if !ok {
 		return nil, false
 	}
 	t = l.shortCircuitAndResult(node, branchExpr.Type(), t)
 	chosen := l.newLocal("chosen", t)
+	if l.isNewNullableArrayIR(branchExpr, nil, nil) {
+		l.hoistedFresh[chosen] = true
+	}
 	branch, ok := l.assignHoistedBranch(branchStmts, branchExpr, right, chosen)
 	if !ok {
 		return nil, false
@@ -591,7 +610,7 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 		}
 		return &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: x}}
 	}(stored)
-	keptVal := l.keepShortCircuitValue(value, t, expr.OperatorToken.Kind == ast.KindAmpersandAmpersandEqualsToken, node, expr.Left)
+	keptVal := l.keepShortCircuitValue(value, nil, t, expr.OperatorToken.Kind == ast.KindAmpersandAmpersandEqualsToken, node, expr.Left)
 	var assignKept ir.Stmt
 	if keptVal != nil {
 		assignKept = &ir.ExprStmt{At: at, X: &ir.Assign{Local: chosen, Value: keptVal}}
@@ -644,9 +663,21 @@ func storesNullish(x ir.Expr) ir.Expr {
 	return &ir.BoolConst{Value: false}
 }
 
+func targetHoldsType(target, t ir.Type) bool {
+	if u, ok := t.(*ir.Union); ok {
+		for _, m := range u.Members {
+			if !holdsMember(target, m) {
+				return false
+			}
+		}
+		return len(u.Members) > 0
+	}
+	return holdsMember(target, t)
+}
+
 // hoistedBranchValue evaluates node, its yields included, returning the hoisted
 // statements and the expression before conversion to the chosen local's type.
-func (l *lowerer) hoistedBranchValue(node *ast.Node) ([]ir.Stmt, ir.Expr, bool) {
+func (l *lowerer) hoistedBranchValue(node *ast.Node, target ir.Type) ([]ir.Stmt, ir.Expr, bool) {
 	stmts, ok := l.hoistYields(node)
 	if !ok {
 		return nil, nil, false
@@ -654,6 +685,16 @@ func (l *lowerer) hoistedBranchValue(node *ast.Node) ([]ir.Stmt, ir.Expr, bool) 
 	x := l.expression(node)
 	if x == nil {
 		return nil, nil, false
+	}
+	if x.Type() == ir.Value && rightValue(node).Kind == ast.KindYieldExpression && !l.isDynamicSource(node) {
+		if pt := l.irTypeOrNone(l.typeAt(node), node); pt != nil && pt != ir.Void && isPrimitiveOrNullishIR(pt) && targetHoldsType(target, pt) {
+			if conv := l.checkedConversion(x, pt, node); conv != nil {
+				if fu, ok := conv.(*ir.FromUnion); ok {
+					l.checkedPrimitives[fu] = true
+				}
+				x = conv
+			}
+		}
 	}
 	return stmts, x, true
 }
@@ -741,6 +782,9 @@ func (l *lowerer) keepOperand(node *ast.Node) (ir.Stmt, bool) {
 		return &ir.ExprStmt{At: at, X: x}, true
 	}
 	local := l.newLocal("kept", x.Type())
+	if l.isNewNullableArrayIR(x, nil, nil) {
+		l.hoistedFresh[local] = true
+	}
 	l.keepAs(node, local)
 	return &ir.LocalDecl{At: at, Local: local, Init: x}, true
 }

@@ -2,6 +2,7 @@ package lower
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -218,9 +219,51 @@ func (l *lowerer) narrowedUnionRead(x ir.Expr, narrow ir.Type, node *ast.Node) i
 	if !isCheckedClass(narrow) && l.mayHaveChanged(node) {
 		// Its value is checked as a dynamic value is (D-089, D-140): a tuple's or an object
 		// type's too, whose narrowed read isn't (H11b review round 1).
-		return &ir.FromUnion{X: box(x), To: narrow}
+		read := &ir.FromUnion{X: box(x), To: narrow}
+		if narrow != ir.Void && isPrimitiveOrNullishIR(narrow) && l.isFixedTuplePrimitiveSlot(node) {
+			l.checkedPrimitives[read] = true
+		}
+		return read
 	}
 	return &ir.FromUnion{X: x, To: narrow}
+}
+
+// isFixedTuplePrimitiveSlot reports whether node is an element access at a constant index
+// strictly before any rest/variadic element of a tuple whose declared slot type is
+// primitive or nullish (never a stale control-flow narrowing of a container union).
+func (l *lowerer) isFixedTuplePrimitiveSlot(node *ast.Node) bool {
+	if node == nil || node.Kind != ast.KindElementAccessExpression {
+		return false
+	}
+	access := node.AsElementAccessExpression()
+	index := ast.SkipParentheses(access.ArgumentExpression)
+	if index.Kind != ast.KindNumericLiteral {
+		return false
+	}
+	idx, err := strconv.Atoi(index.Text())
+	if err != nil || idx < 0 {
+		return false
+	}
+	objType := l.checker.GetNonNullableType(l.typeAt(access.Expression))
+	if !checker.IsTupleType(objType) {
+		return false
+	}
+	flags := objType.TargetTupleType().ElementFlags()
+	args := l.checker.GetTypeArguments(objType)
+	if idx >= len(flags) || idx >= len(args) {
+		return false
+	}
+	for i := 0; i <= idx; i++ {
+		if flags[i]&checker.ElementFlagsVariable != 0 {
+			return false
+		}
+	}
+	slotType := args[idx]
+	if l.subst != nil {
+		slotType = l.instantiate(slotType)
+	}
+	slotIR := l.irTypeOrNone(slotType, node)
+	return slotIR != nil && slotIR != ir.Void && isPrimitiveOrNullishIR(slotIR)
 }
 
 // isCheckedClass reports whether t is a class, not a shape or a tuple: a union's value
@@ -689,362 +732,425 @@ func throwTypeMismatch(target ir.Type) ir.Expr {
 	return &ir.Sequence{X: throw, Y: &ir.LeftOut{T: target}}
 }
 
-// singleUseConstFreshHere is the initializer of the local const node names if node is its
-// only use and no enclosing function, class or loop can run node more than once with that
-// same const (closing the D-094 hole where an outer const is reused across calls/iterations).
-func (l *lowerer) singleUseConstFreshHere(node *ast.Node) *ast.Node {
-	initializer := l.singleUseConstInitializer(node)
-	if initializer == nil {
-		return nil
-	}
-	declaration := initializer.Parent
-	for scope, child := node.Parent, node; scope != nil; scope, child = scope.Parent, scope {
-		if repeats(scope, child) {
-			return nil
-		}
-		if scope.Pos() <= declaration.Pos() && declaration.End() <= scope.End() {
-			return initializer
-		}
-		if ast.IsFunctionLike(scope) || ast.IsClassLike(scope) {
-			return nil
-		}
-	}
-	return nil
-}
-
-// isPrimitiveOrNullishType reports whether t can only hold primitive, null, or undefined
-// values (never an array, tuple, object, or dynamic any/unknown).
-func isPrimitiveOrNullishType(t *checker.Type) bool {
+// isPrimitiveOrNullishIR reports whether t can only hold primitive, null, undefined, or
+// void values at run time (never an array, tuple, object, or dynamic ir.Value).
+func isPrimitiveOrNullishIR(t ir.Type) bool {
 	if t == nil {
 		return false
 	}
-	const safe = checker.TypeFlagsStringLike | checker.TypeFlagsNumberLike |
-		checker.TypeFlagsBooleanLike | checker.TypeFlagsVoid |
-		checker.TypeFlagsUndefined | checker.TypeFlagsNull |
-		checker.TypeFlagsNever | checker.TypeFlagsBigIntLike |
-		checker.TypeFlagsESSymbolLike
-	if t.Flags()&checker.TypeFlagsUnion != 0 {
-		members := t.Types()
-		for _, m := range members {
-			if !isPrimitiveOrNullishType(m) {
+	if u, ok := t.(*ir.Union); ok {
+		for _, m := range u.Members {
+			if !isPrimitiveOrNullishIR(m) {
 				return false
 			}
 		}
-		return len(members) > 0
+		return len(u.Members) > 0
 	}
-	return t.Flags()&safe != 0
+	return ir.IsNumeric(t) || t == ir.Bool || t == ir.String || t == ir.Null || t == ir.Undefined || t == ir.Void
 }
 
-// declaredExprType returns an un-narrowed checker type for node suitable for soundness
-// checks (never trusting control-flow narrowings on variables, properties, or elements),
-// or nil when no un-narrowed type is known.
-func (l *lowerer) declaredExprType(node *ast.Node) *checker.Type {
-	if node == nil {
-		return nil
-	}
-	for {
-		node = rightValue(node)
-		switch node.Kind {
-		case ast.KindAsExpression, ast.KindNonNullExpression:
-			node = node.Expression()
-			continue
-		}
-		break
-	}
-	switch node.Kind {
-	case ast.KindIdentifier:
-		if isUndefined(node) {
-			return l.checker.GetUndefinedType()
-		}
-		if sym := l.valueSymbolAt(node); sym != nil {
-			return l.typeOfSymbol(sym)
-		}
-		return nil
-	case ast.KindThisKeyword, ast.KindSuperKeyword:
-		return l.typeAt(node)
-	case ast.KindConditionalExpression:
-		cond := node.AsConditionalExpression()
-		t1, t2 := l.declaredExprType(cond.WhenTrue), l.declaredExprType(cond.WhenFalse)
-		if t1 == nil || t2 == nil {
-			return nil
-		}
-		return l.checker.GetUnionType([]*checker.Type{t1, t2})
-	case ast.KindBinaryExpression:
-		b := node.AsBinaryExpression()
-		if b.OperatorToken.Kind == ast.KindQuestionQuestionToken || b.OperatorToken.Kind == ast.KindBarBarToken {
-			t1, t2 := l.declaredExprType(b.Left), l.declaredExprType(b.Right)
-			if t1 == nil || t2 == nil {
-				return nil
-			}
-			return l.checker.GetUnionType([]*checker.Type{t1, t2})
-		}
-		return nil
-	case ast.KindPropertyAccessExpression:
-		if l.checker.GetConstantValue(node) != nil {
-			return l.typeAt(node) // enum constant
-		}
-		objType := l.declaredExprType(node.Expression())
-		return l.declaredPropertyType(objType, node.Name().Text())
-	case ast.KindElementAccessExpression:
-		access := node.AsElementAccessExpression()
-		objType := l.declaredExprType(access.Expression)
-		return l.declaredElementType(objType, access.ArgumentExpression)
-	case ast.KindCallExpression, ast.KindNewExpression,
-		ast.KindObjectLiteralExpression, ast.KindArrayLiteralExpression,
-		ast.KindNullKeyword, ast.KindFalseKeyword, ast.KindTrueKeyword,
-		ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateExpression, ast.KindBigIntLiteral:
-		return l.typeAt(node)
-	}
-	return nil
-}
-
-// declaredPropertyType returns the un-narrowed type of property name on objType, checking
-// every non-nullish constituent of a union; nil if any constituent is dynamic or lacks it.
-func (l *lowerer) declaredPropertyType(objType *checker.Type, name string) *checker.Type {
-	if objType == nil {
-		return nil
-	}
-	objType = l.instantiate(objType)
-	if objType.Flags()&checker.TypeFlagsUnion != 0 {
-		var types []*checker.Type
-		for _, m := range objType.Types() {
-			if m.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoid|checker.TypeFlagsNever) != 0 {
-				types = append(types, l.checker.GetUndefinedType())
-				continue
-			}
-			pt := l.declaredPropertyType(m, name)
-			if pt == nil {
-				return nil
-			}
-			types = append(types, pt)
-		}
-		if len(types) == 0 {
-			return nil
-		}
-		return l.checker.GetUnionType(types)
-	}
-	if objType.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsTypeParameter) != 0 {
-		return nil
-	}
-	if prop := l.checker.GetPropertyOfType(objType, name); prop != nil {
-		return l.typeOfSymbol(prop)
-	}
-	if infos := l.checker.GetIndexInfosOfType(objType); len(infos) > 0 {
-		var types []*checker.Type
-		for _, info := range infos {
-			types = append(types, l.instantiate(info.ValueType()))
-		}
-		return l.checker.GetUnionType(types)
-	}
-	return nil
-}
-
-// declaredElementType returns the un-narrowed type of indexing objType by key, checking
-// every non-nullish constituent of a union; nil if any constituent is dynamic or may hold
-// a non-matching element type.
-func (l *lowerer) declaredElementType(objType *checker.Type, key *ast.Node) *checker.Type {
-	if objType == nil {
-		return nil
-	}
-	objType = l.instantiate(objType)
-	if objType.Flags()&checker.TypeFlagsUnion != 0 {
-		var types []*checker.Type
-		for _, m := range objType.Types() {
-			if m.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoid|checker.TypeFlagsNever) != 0 {
-				types = append(types, l.checker.GetUndefinedType())
-				continue
-			}
-			et := l.declaredElementType(m, key)
-			if et == nil {
-				return nil
-			}
-			types = append(types, et)
-		}
-		if len(types) == 0 {
-			return nil
-		}
-		return l.checker.GetUnionType(types)
-	}
-	if objType.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsTypeParameter) != 0 {
-		return nil
-	}
-	if objType.Flags()&checker.TypeFlagsStringLike != 0 {
-		return l.checker.GetStringType()
-	}
-	if checker.IsTupleType(objType) {
-		flags := objType.TargetTupleType().ElementFlags()
-		elems := l.checker.GetTypeArguments(objType)[:len(flags)]
-		k := ast.SkipParentheses(key)
-		if k.Kind == ast.KindNumericLiteral {
-			if idx, err := strconv.Atoi(k.Text()); err == nil && idx >= 0 && idx < len(elems) && flags[idx]&checker.ElementFlagsVariable == 0 {
-				return l.instantiate(elems[idx])
-			}
-		}
-		if len(elems) == 0 {
-			return nil
-		}
-		var types []*checker.Type
-		for _, e := range elems {
-			types = append(types, l.instantiate(e))
-		}
-		return l.checker.GetUnionType(types)
-	}
-	if l.checker.IsArrayType(objType) {
-		return l.instantiate(l.checker.GetElementTypeOfArrayType(objType))
-	}
-	if infos := l.checker.GetIndexInfosOfType(objType); len(infos) > 0 {
-		var types []*checker.Type
-		for _, info := range infos {
-			types = append(types, l.instantiate(info.ValueType()))
-		}
-		for _, prop := range l.checker.GetPropertiesOfType(objType) {
-			types = append(types, l.typeOfSymbol(prop))
-		}
-		return l.checker.GetUnionType(types)
-	}
-	k := ast.SkipParentheses(key)
-	switch k.Kind {
-	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral, ast.KindNumericLiteral:
-		if prop := l.checker.GetPropertyOfType(objType, k.Text()); prop != nil {
-			return l.typeOfSymbol(prop)
-		}
-		return nil
-	}
-	if props := l.checker.GetPropertiesOfType(objType); len(props) > 0 {
-		var types []*checker.Type
-		for _, prop := range props {
-			types = append(types, l.typeOfSymbol(prop))
-		}
-		return l.checker.GetUnionType(types)
-	}
-	return nil
-}
-
-// isAlwaysPrimitiveOrNullish reports whether node can only ever evaluate to a primitive,
-// null, or undefined value at run time (never an array, tuple, object, or stale-narrowed
-// reference that may hold one).
-func (l *lowerer) isAlwaysPrimitiveOrNullish(node *ast.Node) bool {
-	if node == nil {
+// exprMentionsLocal reports whether expr references local anywhere inside it.
+func exprMentionsLocal(local *ir.Local, expr ir.Expr) bool {
+	if expr == nil {
 		return false
 	}
-	for {
-		node = rightValue(node)
-		switch node.Kind {
-		case ast.KindAsExpression, ast.KindNonNullExpression:
-			node = node.Expression()
-			continue
+	switch e := expr.(type) {
+	case *ir.LocalRef:
+		return e.Local == local
+	case *ir.Assign:
+		return e.Local == local || exprMentionsLocal(local, e.Value)
+	case *ir.Unary:
+		return exprMentionsLocal(local, e.X)
+	case *ir.Binary:
+		return exprMentionsLocal(local, e.X) || exprMentionsLocal(local, e.Y)
+	case *ir.Logical:
+		return exprMentionsLocal(local, e.X) || exprMentionsLocal(local, e.Y)
+	case *ir.Conditional:
+		return exprMentionsLocal(local, e.Cond) || exprMentionsLocal(local, e.Then) || exprMentionsLocal(local, e.Else)
+	case *ir.Sequence:
+		return exprMentionsLocal(local, e.X) || exprMentionsLocal(local, e.Y)
+	case *ir.Bind:
+		return exprMentionsLocal(local, e.Value) || (e.Local != local && exprMentionsLocal(local, e.In))
+	case *ir.ToUnion:
+		return exprMentionsLocal(local, e.X)
+	case *ir.FromUnion:
+		return exprMentionsLocal(local, e.X)
+	case *ir.Published:
+		return exprMentionsLocal(local, e.X)
+	case *ir.Truthy:
+		return exprMentionsLocal(local, e.X)
+	case *ir.IsNullish:
+		return exprMentionsLocal(local, e.X)
+	case *ir.Convert:
+		return exprMentionsLocal(local, e.X)
+	case *ir.ClassCast:
+		return exprMentionsLocal(local, e.X)
+	case *ir.InstanceOf:
+		return exprMentionsLocal(local, e.X)
+	case *ir.HasField:
+		return exprMentionsLocal(local, e.X)
+	case *ir.IsAbsent:
+		return exprMentionsLocal(local, e.X)
+	case *ir.HasKey:
+		return exprMentionsLocal(local, e.X)
+	case *ir.ToString:
+		return exprMentionsLocal(local, e.X)
+	case *ir.Box:
+		return exprMentionsLocal(local, e.X)
+	case *ir.RestArgs:
+		return exprMentionsLocal(local, e.X)
+	case *ir.SpreadArg:
+		return exprMentionsLocal(local, e.X)
+	case *ir.FieldRef:
+		return exprMentionsLocal(local, e.X)
+	case *ir.SetField:
+		return exprMentionsLocal(local, e.X) || exprMentionsLocal(local, e.Value)
+	case *ir.FamilyField:
+		return exprMentionsLocal(local, e.X)
+	case *ir.FamilySetField:
+		return exprMentionsLocal(local, e.X) || exprMentionsLocal(local, e.Value)
+	case *ir.FamilyCall:
+		if exprMentionsLocal(local, e.X) {
+			return true
 		}
-		break
+		for _, a := range e.Args {
+			if exprMentionsLocal(local, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.New:
+		if e.Ready == local {
+			return true
+		}
+		for _, a := range e.Args {
+			if exprMentionsLocal(local, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.NewObject:
+		if exprMentionsLocal(local, e.OrderOf) {
+			return true
+		}
+		for _, v := range e.Values {
+			if exprMentionsLocal(local, v) {
+				return true
+			}
+		}
+		return false
+	case *ir.NewArray:
+		if exprMentionsLocal(local, e.Length) {
+			return true
+		}
+		for _, elem := range e.Elems {
+			if exprMentionsLocal(local, elem) {
+				return true
+			}
+		}
+		return false
+	case *ir.NewMap:
+		return exprMentionsLocal(local, e.From)
+	case *ir.ArrayCall:
+		for _, a := range e.Args {
+			if exprMentionsLocal(local, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.MapCall:
+		for _, a := range e.Args {
+			if exprMentionsLocal(local, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.Call:
+		if exprMentionsLocal(local, e.Closure) {
+			return true
+		}
+		for _, a := range e.Args {
+			if exprMentionsLocal(local, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.CallBuiltin:
+		for _, a := range e.Args {
+			if exprMentionsLocal(local, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.CallValue:
+		if exprMentionsLocal(local, e.Callee) {
+			return true
+		}
+		for _, a := range e.Args {
+			if exprMentionsLocal(local, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.VirtualCall:
+		for _, a := range e.Args {
+			if exprMentionsLocal(local, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.InterfaceCall:
+		for _, a := range e.Args {
+			if exprMentionsLocal(local, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.InstanceCall:
+		if exprMentionsLocal(local, e.X) || exprMentionsLocal(local, e.ByKey) || exprMentionsLocal(local, e.This) || exprMentionsLocal(local, e.Otherwise) {
+			return true
+		}
+		for _, a := range e.Args {
+			if exprMentionsLocal(local, a) {
+				return true
+			}
+		}
+		return false
+	case *ir.MakeClosure:
+		return e.Func != nil && slices.Contains(e.Func.Captures, local)
 	}
-	switch node.Kind {
-	case ast.KindNullKeyword, ast.KindVoidExpression, ast.KindFalseKeyword, ast.KindTrueKeyword,
-		ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateExpression, ast.KindBigIntLiteral, ast.KindTypeOfExpression,
-		ast.KindDeleteExpression, ast.KindPostfixUnaryExpression:
+	return false
+}
+
+// localDoesNotEscape reports whether local (a compiler-introduced ir.Bind temp) never
+// escapes into a variable, field, container, or function call inside expr.
+func localDoesNotEscape(local *ir.Local, expr ir.Expr) bool {
+	if expr == nil {
 		return true
-	case ast.KindPrefixUnaryExpression:
-		switch node.AsPrefixUnaryExpression().Operator {
-		case ast.KindExclamationToken, ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken,
-			ast.KindPlusPlusToken, ast.KindMinusMinusToken:
+	}
+	switch e := expr.(type) {
+	case *ir.LocalRef:
+		return true
+	case *ir.ToUnion:
+		return localDoesNotEscape(local, e.X)
+	case *ir.FromUnion:
+		return localDoesNotEscape(local, e.X)
+	case *ir.Box:
+		return localDoesNotEscape(local, e.X)
+	case *ir.Published:
+		return localDoesNotEscape(local, e.X)
+	case *ir.Truthy:
+		return localDoesNotEscape(local, e.X)
+	case *ir.IsNullish:
+		return localDoesNotEscape(local, e.X)
+	case *ir.Unary:
+		return localDoesNotEscape(local, e.X)
+	case *ir.Convert:
+		return localDoesNotEscape(local, e.X)
+	case *ir.ClassCast:
+		return localDoesNotEscape(local, e.X)
+	case *ir.InstanceOf:
+		return localDoesNotEscape(local, e.X)
+	case *ir.HasField:
+		return localDoesNotEscape(local, e.X)
+	case *ir.IsAbsent:
+		return localDoesNotEscape(local, e.X)
+	case *ir.HasKey:
+		return localDoesNotEscape(local, e.X)
+	case *ir.ToString:
+		return localDoesNotEscape(local, e.X)
+	case *ir.Binary:
+		return localDoesNotEscape(local, e.X) && localDoesNotEscape(local, e.Y)
+	case *ir.Conditional:
+		return localDoesNotEscape(local, e.Cond) && localDoesNotEscape(local, e.Then) && localDoesNotEscape(local, e.Else)
+	case *ir.Logical:
+		return localDoesNotEscape(local, e.X) && localDoesNotEscape(local, e.Y)
+	case *ir.Sequence:
+		return localDoesNotEscape(local, e.X) && localDoesNotEscape(local, e.Y)
+	case *ir.Bind:
+		if exprMentionsLocal(local, e.Value) {
+			if !localDoesNotEscape(local, e.Value) || !localDoesNotEscape(e.Local, e.In) {
+				return false
+			}
+		}
+		if e.Local == local {
 			return true
 		}
+		return localDoesNotEscape(local, e.In)
+	case *ir.ArrayCall:
+		switch e.Op {
+		case ir.ArrayLength, ir.ArrayReverse, ir.ArraySort, ir.ArraySortWith, ir.ArrayFill,
+			ir.ArraySplice, ir.ArrayCopy, ir.ArraySlice, ir.ArrayHas, ir.ArrayIndexOf,
+			ir.ArrayLastIndexOf, ir.ArrayIncludes, ir.ArrayJoin, ir.ArrayKeys, ir.ArrayWith:
+			if len(e.Args) > 0 && !localDoesNotEscape(local, e.Args[0]) {
+				return false
+			}
+			for _, a := range e.Args[1:] {
+				if exprMentionsLocal(local, a) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return !exprMentionsLocal(local, expr)
+}
+
+// constFreshAt reports whether decl, a non-exported const VariableDeclaration, is used
+// exactly once in its source file and no loop, function, or class boundary can execute
+// that use more than once for the same declaration (enforcing D-094).
+func (l *lowerer) constFreshAt(decl *ast.Node) bool {
+	if decl == nil || decl.Kind != ast.KindVariableDeclaration || decl.Initializer() == nil {
 		return false
-	case ast.KindIdentifier:
-		if isUndefined(node) {
-			return true
-		}
-		if sym := l.valueSymbolAt(node); sym != nil && isPrimitiveOrNullishType(l.typeOfSymbol(sym)) {
-			return true
-		}
+	}
+	if decl.Parent.Flags&ast.NodeFlagsConst == 0 || ast.HasSyntacticModifier(decl.Parent.Parent, ast.ModifierFlagsExport) {
 		return false
-	case ast.KindPropertyAccessExpression:
-		if l.checker.GetConstantValue(node) != nil {
+	}
+	symbol := l.checker.GetSymbolAtLocation(decl.Name())
+	if symbol == nil {
+		return false
+	}
+	uses := 0
+	var useIdent *ast.Node
+	name := decl.Name().Text()
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if n.Kind == ast.KindIdentifier && n != decl.Name() && n.Text() == name && l.valueSymbolAt(n) == symbol {
+			uses++
+			useIdent = n
+		}
+		return uses > 1 || n.ForEachChild(visit)
+	}
+	ast.GetSourceFileOfNode(decl).AsNode().ForEachChild(visit)
+	if uses != 1 || useIdent == nil {
+		return false
+	}
+	for scope, child := useIdent.Parent, useIdent; scope != nil; scope, child = scope.Parent, scope {
+		if repeats(scope, child) {
+			return false
+		}
+		if scope.Pos() <= decl.Pos() && decl.End() <= scope.End() {
 			return true
 		}
-		return isPrimitiveOrNullishType(l.declaredExprType(node))
-	case ast.KindElementAccessExpression:
-		return isPrimitiveOrNullishType(l.declaredExprType(node))
-	case ast.KindCallExpression:
-		return isPrimitiveOrNullishType(l.typeAt(node))
-	case ast.KindConditionalExpression:
-		cond := node.AsConditionalExpression()
-		return l.isAlwaysPrimitiveOrNullish(cond.WhenTrue) && l.isAlwaysPrimitiveOrNullish(cond.WhenFalse)
-	case ast.KindBinaryExpression:
-		b := node.AsBinaryExpression()
-		switch b.OperatorToken.Kind {
-		case ast.KindPlusToken, ast.KindMinusToken, ast.KindAsteriskToken, ast.KindSlashToken,
-			ast.KindPercentToken, ast.KindAsteriskAsteriskToken, ast.KindLessThanToken,
-			ast.KindLessThanEqualsToken, ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
-			ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken, ast.KindEqualsEqualsEqualsToken,
-			ast.KindExclamationEqualsEqualsToken, ast.KindLessThanLessThanToken,
-			ast.KindGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanGreaterThanToken,
-			ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken, ast.KindInKeyword,
-			ast.KindInstanceOfKeyword,
-			ast.KindPlusEqualsToken, ast.KindMinusEqualsToken, ast.KindAsteriskEqualsToken,
-			ast.KindSlashEqualsToken, ast.KindPercentEqualsToken, ast.KindAsteriskAsteriskEqualsToken,
-			ast.KindLessThanLessThanEqualsToken, ast.KindGreaterThanGreaterThanEqualsToken,
-			ast.KindGreaterThanGreaterThanGreaterThanEqualsToken, ast.KindAmpersandEqualsToken,
-			ast.KindBarEqualsToken, ast.KindCaretEqualsToken:
-			return true
-		case ast.KindEqualsToken:
-			return l.isAlwaysPrimitiveOrNullish(b.Right)
-		case ast.KindQuestionQuestionToken, ast.KindBarBarToken, ast.KindAmpersandAmpersandToken,
-			ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
-			return l.isAlwaysPrimitiveOrNullish(b.Left) && l.isAlwaysPrimitiveOrNullish(b.Right)
+		if ast.IsFunctionLike(scope) || ast.IsClassLike(scope) {
+			return false
 		}
 	}
 	return false
 }
 
-// isNewNullableArray reports whether node evaluates only to freshly created arrays (never
-// an aliased/kept array) or non-array primitive/nullish values, e.g. `(flag ? [new Sub()] : null)`
-// or `(flag ? [new Sub()] : false)`.
-func (l *lowerer) isNewNullableArray(node *ast.Node) bool {
-	if node == nil {
+// isNewNullableArrayIR reports whether the lowered IR expression x can only evaluate to
+// freshly created arrays/tuples (never an aliased/kept container) or primitive/nullish
+// values at run time. Because it inspects the lowered IR directly, it never trusts stale
+// TypeScript narrowings, unsafe casts, or variadic-tuple element types.
+func (l *lowerer) isNewNullableArrayIR(x ir.Expr, bindVals map[*ir.Local]ir.Expr, seen map[*ir.Local]bool) bool {
+	if x == nil {
 		return false
 	}
-	for {
-		node = rightValue(node)
-		switch node.Kind {
-		case ast.KindAsExpression, ast.KindNonNullExpression:
-			node = node.Expression()
-			continue
-		}
-		break
-	}
-	if l.isAlwaysPrimitiveOrNullish(node) {
-		return true
-	}
-	switch node.Kind {
-	case ast.KindIdentifier:
-		if init := l.singleUseConstFreshHere(node); init != nil {
-			return l.isNewNullableArray(init)
-		}
-		return false
-	case ast.KindConditionalExpression:
-		cond := node.AsConditionalExpression()
-		return l.isNewNullableArray(cond.WhenTrue) && l.isNewNullableArray(cond.WhenFalse)
-	case ast.KindBinaryExpression:
-		b := node.AsBinaryExpression()
-		switch b.OperatorToken.Kind {
-		case ast.KindQuestionQuestionToken, ast.KindBarBarToken:
-			return l.isNewNullableArray(b.Left) && l.isNewNullableArray(b.Right)
-		case ast.KindAmpersandAmpersandToken:
-			return l.isNewNullableArray(b.Right)
-		}
-		return false
-	case ast.KindCallExpression:
-		callee := ast.SkipParentheses(node.AsCallExpression().Expression)
-		if callee.Kind == ast.KindPropertyAccessExpression {
-			member := l.libMemberName(callee)
-			owner, method, _ := strings.Cut(member, ".")
-			if (owner == "Array" || owner == "ReadonlyArray") && sameArrayMethods[method] {
-				return l.isNewNullableArray(callee.Expression())
+	switch e := x.(type) {
+	case *ir.FromUnion:
+		// Checked unboxing of a fixed pre-rest primitive tuple slot (`[false, ...Sub[][]][0]`)
+		// or a dynamic-get primitive read (`rec["other"]` on an intersection record) checks
+		// the primitive tag at run time and can never produce an array. Otherwise (including
+		// stale-narrowed `FromUnion{Box(x), ir.Bool}` and `kept as any`), require the
+		// underlying source expression to be primitive/nullish or fresh.
+		if e.To != ir.Void && isPrimitiveOrNullishIR(e.To) {
+			if l.checkedPrimitives[e] {
+				return true
+			}
+			if cb, ok := e.X.(*ir.CallBuiltin); ok && cb.Builtin == ir.DynamicGet {
+				return true
 			}
 		}
+		return l.isNewNullableArrayIR(e.X, bindVals, seen)
+	case *ir.ToUnion:
+		return l.isNewNullableArrayIR(e.X, bindVals, seen)
+	case *ir.Box:
+		return l.isNewNullableArrayIR(e.X, bindVals, seen)
+	case *ir.Published:
+		return l.isNewNullableArrayIR(e.X, bindVals, seen)
+	case *ir.Sequence:
+		return l.isNewNullableArrayIR(e.Y, bindVals, seen)
+	case *ir.Bind:
+		if isPrimitiveOrNullishIR(e.Type()) {
+			return true
+		}
+		next := make(map[*ir.Local]ir.Expr, len(bindVals)+1)
+		maps.Copy(next, bindVals)
+		if localDoesNotEscape(e.Local, e.In) {
+			next[e.Local] = e.Value
+		}
+		return l.isNewNullableArrayIR(e.In, next, seen)
+	case *ir.Conditional:
+		return l.isNewNullableArrayIR(e.Then, bindVals, seen) &&
+			l.isNewNullableArrayIR(e.Else, bindVals, seen)
+	case *ir.Logical:
+		if e.Op == ir.And {
+			return l.isNewNullableArrayIR(e.Y, bindVals, seen)
+		}
+		return l.isNewNullableArrayIR(e.X, bindVals, seen) &&
+			l.isNewNullableArrayIR(e.Y, bindVals, seen)
+	case *ir.NewArray:
+		return true
+	case *ir.NewObject:
+		return e.Shape != nil && e.Shape.Tuple
+	case *ir.ArrayCall:
+		switch e.Op {
+		case ir.ArraySlice, ir.ArraySplice, ir.ArrayConcat, ir.ArrayFlat,
+			ir.ArrayCopy, ir.ArrayWith, ir.ArrayKeys, ir.ArraySpread:
+			return true
+		case ir.ArraySort, ir.ArraySortWith, ir.ArrayReverse, ir.ArrayFill:
+			if len(e.Args) > 0 {
+				return l.isNewNullableArrayIR(e.Args[0], bindVals, seen)
+			}
+			return false
+		case ir.ArrayElement, ir.ArrayPop, ir.ArrayShift, ir.ArrayAt:
+			if len(e.Args) > 0 {
+				if arr, ok := e.Args[0].Type().(*ir.Array); ok && isPrimitiveOrNullishIR(arr.Elem) {
+					return true
+				}
+			}
+			return false
+		}
+	case *ir.MapCall:
+		if e.Op == ir.MapGet && e.Map != nil && isPrimitiveOrNullishIR(e.Map.Value) {
+			return true
+		}
+	case *ir.CallBuiltin:
+		switch e.Builtin {
+		case ir.StringSplit, ir.ArrayFromString, ir.ValueKeyArray, ir.ValueToArray,
+			ir.ValueValues, ir.ValueEntries, ir.IterationRest:
+			return true
+		}
+	case *ir.Call:
+		if e.Func != nil && e.Func.Builds && isArray(e.Func.Result) {
+			return true
+		}
+	case *ir.LocalRef:
+		if isPrimitiveOrNullishIR(e.Local.Type) {
+			return true
+		}
+		if seen[e.Local] {
+			return false
+		}
+		if val, ok := bindVals[e.Local]; ok {
+			nextSeen := make(map[*ir.Local]bool, len(seen)+1)
+			maps.Copy(nextSeen, seen)
+			nextSeen[e.Local] = true
+			return l.isNewNullableArrayIR(val, bindVals, nextSeen)
+		}
+		if l.hoistedFresh[e.Local] {
+			return true
+		}
+		if decl := l.constDecls[e.Local]; decl != nil && l.constFreshAt(decl) {
+			nextSeen := make(map[*ir.Local]bool, len(seen)+1)
+			maps.Copy(nextSeen, seen)
+			nextSeen[e.Local] = true
+			return l.isNewNullableArrayIR(l.constInits[e.Local], nil, nextSeen)
+		}
+		return false
 	}
-	return l.isNewArray(node)
+	return isPrimitiveOrNullishIR(x.Type())
 }
 
 // narrowedIncludes reports whether tsc's narrowed non-nullish IR type includes member m.
@@ -1063,7 +1169,7 @@ func narrowedIncludes(narrowed, m ir.Type) bool {
 // a kept array, map, set or tuple would lose subsequent mutations, while raw aliasing is
 // unsound (e.g. pushing Base into Sub[]). Fresh arrays and read-only call arguments are
 // allowed to copy as in convert().
-func (l *lowerer) rejectsKeptContainerCopy(m, target ir.Type, wholeNode, leftNode *ast.Node) bool {
+func (l *lowerer) rejectsKeptContainerCopy(m, target ir.Type, wholeNode *ast.Node, leftIR ir.Expr) bool {
 	var targets []ir.Type
 	if tu, ok := target.(*ir.Union); ok {
 		targets = tu.Members
@@ -1077,7 +1183,7 @@ func (l *lowerer) rejectsKeptContainerCopy(m, target ir.Type, wholeNode, leftNod
 		}
 		switch {
 		case isArray(m) && !isDynamicArray(m) && isArray(tm):
-			if (l.isNewNullableArray(leftNode) || l.isReadOnlyArgument(consumer)) && !l.copiesInstanceElements(tm, wholeNode) {
+			if (l.isNewNullableArrayIR(leftIR, nil, nil) || l.isReadOnlyArgument(consumer)) && !l.copiesInstanceElements(tm, wholeNode) {
 				continue
 			}
 			l.reportKeptCopy(m, tm, wholeNode)
@@ -1089,7 +1195,7 @@ func (l *lowerer) rejectsKeptContainerCopy(m, target ir.Type, wholeNode, leftNod
 				return true
 			}
 		case isTuple(m) && (isTuple(tm) || isArray(tm)):
-			if isArray(tm) && (l.isNewNullableArray(leftNode) || l.isReadOnlyArgument(consumer)) && !l.copiesInstanceElements(tm, wholeNode) {
+			if isArray(tm) && (l.isNewNullableArrayIR(leftIR, nil, nil) || l.isReadOnlyArgument(consumer)) && !l.copiesInstanceElements(tm, wholeNode) {
 				continue
 			}
 			l.notSupportedYet(wholeNode, fmt.Sprintf("using a `%s` as a `%s` is", m, tm))
@@ -1100,10 +1206,12 @@ func (l *lowerer) rejectsKeptContainerCopy(m, target ir.Type, wholeNode, leftNod
 }
 
 // keepShortCircuitValue converts x, the kept operand of a short-circuit operator (`&&`,
-// `||`, `??`, `&&=`, `||=`, `??=`), to target. When falsy is true (`&&`/`&&=`), x is
-// known to be falsy; otherwise (`||`/`??`), x is known to be non-nullish. Every member
-// x can still hold must be checked against target rather than cast unchecked.
-func (l *lowerer) keepShortCircuitValue(x ir.Expr, target ir.Type, falsy bool, wholeNode, leftNode *ast.Node) ir.Expr {
+// `||`, `??`, `&&=`, `||=`, `??=`), to target. leftIR is the lowered IR expression of
+// leftNode before binding into a temp (used for D-094 freshness proofs). When falsy is
+// true (`&&`/`&&=`), x is known to be falsy; otherwise (`||`/`??`), x is known to be
+// non-nullish. Every member x can still hold must be checked against target rather than
+// cast unchecked.
+func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy bool, wholeNode, leftNode *ast.Node) ir.Expr {
 	if target == ir.Value {
 		return box(x)
 	}
@@ -1165,7 +1273,7 @@ func (l *lowerer) keepShortCircuitValue(x ir.Expr, target ir.Type, falsy bool, w
 		for _, m := range u.Members {
 			if m != ir.Null && m != ir.Undefined && !holdsMember(target, m) {
 				allHeld = false
-				if narrowedIncludes(narrowed, m) && l.rejectsKeptContainerCopy(m, target, wholeNode, leftNode) {
+				if narrowedIncludes(narrowed, m) && l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR) {
 					return nil
 				}
 			}
@@ -1177,6 +1285,21 @@ func (l *lowerer) keepShortCircuitValue(x ir.Expr, target ir.Type, falsy bool, w
 	}
 	if x.Type() == ir.Value {
 		if !l.isDynamicSource(leftNode) {
+			if narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(leftNode)), leftNode); narrowed != nil {
+				var members []ir.Type
+				if nu, ok := narrowed.(*ir.Union); ok {
+					members = nu.Members
+				} else {
+					members = []ir.Type{narrowed}
+				}
+				for _, m := range members {
+					if m != ir.Null && m != ir.Undefined && !holdsMember(target, m) {
+						if l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR) {
+							return nil
+						}
+					}
+				}
+			}
 			return l.checkedProgramConversion(x, target, wholeNode)
 		}
 		return l.checkedConversion(x, target, wholeNode)
@@ -1642,7 +1765,7 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		if value = l.asIsConversion(ref, result, expr.Left); value == nil {
 			return nil
 		}
-	} else if value = l.keepShortCircuitValue(ref, result, false, node, expr.Left); value == nil {
+	} else if value = l.keepShortCircuitValue(ref, x, result, false, node, expr.Left); value == nil {
 		return nil
 	}
 	coalesced := &ir.Bind{Local: tmp, Value: x, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: y, Else: value}}
@@ -1695,7 +1818,7 @@ func (l *lowerer) unionLogicalResult(node *ast.Node, op ir.LogicalOp, x ir.Expr,
 	}
 	tmp := l.newLocal("value", x.Type())
 	ref := &ir.LocalRef{Local: tmp}
-	kept := l.keepShortCircuitValue(ref, result, op == ir.And, node, node.AsBinaryExpression().Left)
+	kept := l.keepShortCircuitValue(ref, x, result, op == ir.And, node, node.AsBinaryExpression().Left)
 	if kept == nil {
 		return nil
 	}

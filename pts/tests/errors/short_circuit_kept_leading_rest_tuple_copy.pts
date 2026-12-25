@@ -1,0 +1,13 @@
+// H19c Review-8 F1: tuples with leading/middle rest elements (`[...Sub[][], false]`) lower
+// to an array of the union of all elements, so `t[1]` may hold a kept `Sub[]` and must be
+// rejected by D-094 rather than silently copied.
+// error: where it may be changed or kept
+
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+const kept: Sub[] = [new Sub(1, "a")];
+const t: [...Sub[][], false] = [kept, kept, false];
+const flag = false;
+const r: Base[] = (flag ? [new Sub(2, "b")] : t[1]) || [new Base(3)];
+r.push(new Base(99));
+console.log(kept.length + ":" + r.length);
