@@ -686,7 +686,7 @@ func (l *lowerer) hoistedBranchValue(node *ast.Node, target ir.Type) ([]ir.Stmt,
 	if x == nil {
 		return nil, nil, false
 	}
-	if x.Type() == ir.Value && !cannotHoldArrayOrTuple(target) && !l.isDynamicSource(node) {
+	if x.Type() == ir.Value && target != ir.Value && !cannotHoldArrayOrTuple(target) && !l.isDynamicSource(node) {
 		rv := rightValue(node)
 		if rv.Kind == ast.KindYieldExpression || rv.Kind == ast.KindAwaitExpression {
 			pt := l.irTypeOrNone(l.typeAt(node), node)
@@ -702,6 +702,9 @@ func (l *lowerer) hoistedBranchValue(node *ast.Node, target ir.Type) ([]ir.Stmt,
 				}
 			}
 		}
+	}
+	if x = l.checkFixedTupleBranch(x, node, target, false); x == nil {
+		return nil, nil, false
 	}
 	return stmts, x, true
 }

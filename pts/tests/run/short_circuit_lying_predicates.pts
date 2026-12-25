@@ -1,0 +1,189 @@
+// no-diff: SPEC §3.4 lying type predicates and mutated variadic tuple slots throw TypeError
+// rather than silently copying kept containers past D-094 (H19c Review-10 F1/F2 guards).
+// expect:
+// lying-null:TypeError|kept=1
+// lying-undef:TypeError|kept=1
+// lying-falsy:TypeError|kept=1
+// lying-str:TypeError|kept=1
+// lying-assert:TypeError|kept=1
+// lying-tuple:TypeError|kept=2
+// lying-indirect:TypeError|kept=1
+// lying-iface:TypeError|kept=1
+// lying-filter:TypeError|kept=1
+// tuple-shift-d094:TypeError|kept=1
+// tuple-optchain-shift-d094:TypeError|kept=1
+// lying-prop-nullish:TypeError|kept=1
+// lying-keyed-nullish:TypeError|kept=1
+// stale-nullish:TypeError|kept=1
+// lying-tests-any-value:object|false|true
+
+class LPBase { constructor(public a: number) {} }
+class LPSub extends LPBase { constructor(a: number, public b: string) { super(a); } }
+interface LPFoo { x: number; }
+
+function lieNull(x: LPSub[] | null): x is null { return true; }
+function lieUndef(x: LPSub[] | undefined): x is undefined { return true; }
+function lieFalsy(x: LPSub[] | false | null): x is false | null { return true; }
+function lieStr(x: LPSub[] | ""): x is "" { return true; }
+function lieAssertNull(x: LPSub[] | null): asserts x is null {}
+function lieTupleNull(x: [LPSub, LPSub] | null): x is null { return true; }
+function lieFoo(x: LPSub[] | LPFoo | null): x is LPFoo | null { return true; }
+
+function expectTypeError(label: string, fn: () => void, keptLen: () => number): void {
+  try {
+    fn();
+    console.log(label + ":NO_THROW|kept=" + keptLen());
+  } catch (e: any) {
+    console.log(label + ":" + e.name + "|kept=" + keptLen());
+  }
+}
+
+function runNull(u: LPSub[] | null, flag: boolean): void {
+  if (lieNull(u)) {
+    const r: LPBase[] = (flag ? [new LPSub(2, "b")] : u) || [new LPBase(3)];
+    r.push(new LPBase(99));
+  }
+}
+function runUndef(u: LPSub[] | undefined, flag: boolean): void {
+  if (lieUndef(u)) {
+    const r: LPBase[] = (flag ? [new LPSub(2, "b")] : u) || [new LPBase(3)];
+    r.push(new LPBase(99));
+  }
+}
+function runFalsy(u: LPSub[] | false | null, flag: boolean): void {
+  if (lieFalsy(u)) {
+    const r: LPBase[] = (flag ? [new LPSub(2, "b")] : u) || [new LPBase(3)];
+    r.push(new LPBase(99));
+  }
+}
+function runStr(u: LPSub[] | "", flag: boolean): void {
+  if (lieStr(u)) {
+    const r: LPBase[] = (flag ? [new LPSub(2, "b")] : u) || [new LPBase(3)];
+    r.push(new LPBase(99));
+  }
+}
+function runAssert(u: LPSub[] | null, flag: boolean): void {
+  lieAssertNull(u);
+  const r: LPBase[] = (flag ? [new LPSub(2, "b")] : u) || [new LPBase(3)];
+  r.push(new LPBase(99));
+}
+function runTuple(u: [LPSub, LPSub] | null, flag: boolean): void {
+  if (lieTupleNull(u)) {
+    const r: LPBase[] = (flag ? [new LPSub(2, "b")] : u) || [new LPBase(3)];
+    r.push(new LPBase(99));
+  }
+}
+function runIndirect(u: LPSub[] | null, flag: boolean): void {
+  if (lieNull(u)) {
+    const v = u;
+    const r: LPBase[] = (flag ? [new LPSub(2, "b")] : v) || [new LPBase(3)];
+    r.push(new LPBase(99));
+  }
+}
+function runIface(u: LPSub[] | LPFoo | null, flag: boolean): void {
+  if (lieFoo(u)) {
+    const v = u;
+    const r: LPBase[] | LPFoo = (flag ? [new LPSub(2, "b")] : v) || [new LPBase(3)];
+    if (Array.isArray(r)) r.push(new LPBase(99));
+  }
+}
+
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  expectTypeError("lying-null", () => runNull(kept, false), () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  expectTypeError("lying-undef", () => runUndef(kept, false), () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  expectTypeError("lying-falsy", () => runFalsy(kept, false), () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  expectTypeError("lying-str", () => runStr(kept, false), () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  expectTypeError("lying-assert", () => runAssert(kept, false), () => kept.length);
+}
+{
+  const kept: [LPSub, LPSub] = [new LPSub(1, "a"), new LPSub(2, "b")];
+  expectTypeError("lying-tuple", () => runTuple(kept, false), () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  expectTypeError("lying-indirect", () => runIndirect(kept, false), () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  expectTypeError("lying-iface", () => runIface(kept, false), () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  const arr: (LPSub[] | null)[] = [kept];
+  expectTypeError("lying-filter", () => {
+    const nulls: null[] = arr.filter((x): x is null => true);
+    const r: LPBase[] = (false ? [new LPSub(2, "b")] : nulls[0]) || [new LPBase(3)];
+    r.push(new LPBase(99));
+  }, () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  const t: [false?, ...LPSub[][]] = [false, kept];
+  t.shift();
+  expectTypeError("tuple-shift-d094", () => {
+    const r: LPBase[] = (false ? [new LPSub(2, "b")] : t[0]) || [new LPBase(3)];
+    r.push(new LPBase(99));
+  }, () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  const t: [false, ...LPSub[][]] | null = [false, kept];
+  t.shift();
+  expectTypeError("tuple-optchain-shift-d094", () => {
+    const r: LPBase[] = (false ? [new LPSub(2, "b")] : t?.[0]) || [new LPBase(3)];
+    r.push(new LPBase(99));
+  }, () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  const box: { u: LPSub[] | null } = { u: kept };
+  expectTypeError("lying-prop-nullish", () => {
+    if (lieNull(box.u)) {
+      const r: LPBase[] | null = box.u ?? [new LPBase(9)];
+      if (r !== null) r.push(new LPBase(99));
+    }
+  }, () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  const box: { u: LPSub[] | null } = { u: kept };
+  const k: "u" = "u";
+  expectTypeError("lying-keyed-nullish", () => {
+    if (lieNull(box[k])) {
+      const r: LPBase[] | null = box[k] ?? [new LPBase(9)];
+      if (r !== null) r.push(new LPBase(99));
+    }
+  }, () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  let u: LPSub[] | null = null;
+  function setSubs(): void { u = kept; }
+  expectTypeError("stale-nullish", () => {
+    if (u === null) {
+      setSubs();
+      const r: LPBase[] | null = u ?? [new LPBase(9)];
+      if (r !== null) r.push(new LPBase(99));
+    }
+  }, () => kept.length);
+}
+{
+  const kept: LPSub[] = [new LPSub(1, "a")];
+  const u: LPSub[] | null = kept;
+  if (lieNull(u)) {
+    console.log("lying-tests-any-value:" + [typeof u, String(u === null), String(Array.isArray(u))].join("|"));
+  }
+}

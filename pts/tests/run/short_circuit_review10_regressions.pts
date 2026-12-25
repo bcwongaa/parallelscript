@@ -1,0 +1,278 @@
+// Regression tests for H19c Review-10 Findings 1 (honest predicates), 2 (mutated variadic
+// tuples in valueExpression), 3 (yield/await targeting any/unknown), 4a (interface containers),
+// and 4b (Map.get into any[] unions) — must match Node verbatim.
+// expect:
+// f1-honest:2|3|4|5|6|7|8
+// f2-tuple-mut:t0=[object Object]|a=42,b=42|b=42|ty=number|isArr=true|s=hi|t0=42|0=a,1=42|t0=42|t0=42|t0=42|truthy|b=true|n=false
+// f3-any-unknown:str|str|str|str|str|str|42|42|42
+// f4a-interfaces:2|3|4|5|6|7|8
+// f4b-any-unions:1,2,3|1,2|1,2
+// f2-optchain-extra:3|3|true
+
+class R10Base { constructor(public a: number) {} }
+class R10Sub extends R10Base { constructor(a: number, public b: string) { super(a); } }
+interface R10Foo { x: number; }
+interface R10Greeter { greet(): string; }
+
+function honestIsNull(x: R10Sub[] | null): x is null { return x === null; }
+function honestIsUndef(x: R10Sub[] | undefined): x is undefined { return x === undefined; }
+function honestIsFalsy(x: R10Sub[] | false | null): x is false | null { return x === false || x === null; }
+function honestIsEmpty(x: R10Sub[] | ""): x is "" { return x === ""; }
+function honestIsFoo(x: R10Sub[] | R10Foo | null): x is R10Foo | null { return !Array.isArray(x); }
+function honestAssertNull(x: R10Sub[] | null): asserts x is null { if (x !== null) throw new Error("not null"); }
+
+function testHonestPredicates(): string {
+  const f1 = (u: R10Sub[] | null, flag: boolean): number => {
+    if (honestIsNull(u)) {
+      const r: R10Base[] = (flag ? [new R10Sub(2, "a")] : u) || [new R10Base(1)];
+      return r[0].a;
+    }
+    return 0;
+  };
+  const f2 = (u: R10Sub[] | undefined, flag: boolean): number => {
+    if (honestIsUndef(u)) {
+      const r: R10Base[] = (flag ? [new R10Sub(3, "a")] : u) || [new R10Base(1)];
+      return r[0].a;
+    }
+    return 0;
+  };
+  const f3 = (u: R10Sub[] | false | null, flag: boolean): number => {
+    if (honestIsFalsy(u)) {
+      const r: R10Base[] = (flag ? [new R10Sub(4, "a")] : u) || [new R10Base(1)];
+      return r[0].a;
+    }
+    return 0;
+  };
+  const f4 = (u: R10Sub[] | "", flag: boolean): number => {
+    if (honestIsEmpty(u)) {
+      const r: R10Base[] = (flag ? [new R10Sub(5, "a")] : u) || [new R10Base(1)];
+      return r[0].a;
+    }
+    return 0;
+  };
+  const f5 = (u: R10Sub[] | R10Foo | null, flag: boolean): number => {
+    if (honestIsFoo(u)) {
+      const r: R10Base[] | R10Foo = (flag ? [new R10Sub(6, "a")] : u) || [new R10Base(1)];
+      return Array.isArray(r) ? r[0].a : r.x;
+    }
+    return 0;
+  };
+  const f6 = (u: R10Sub[] | null, flag: boolean): number => {
+    honestAssertNull(u);
+    const r: R10Base[] = (flag ? [new R10Sub(7, "a")] : u) || [new R10Base(1)];
+    return r[0].a;
+  };
+  const arr: (R10Sub[] | null)[] = [new Array<R10Sub>(), null];
+  const nulls: null[] = arr.filter((x): x is null => x === null);
+  const r7: R10Base[] = (true ? [new R10Sub(8, "a")] : nulls[0]) || [new R10Base(1)];
+  return [f1(null, true), f2(undefined, true), f3(false, true), f4("", true), f5({ x: 9 }, true), f6(null, true), r7[0].a].join("|");
+}
+
+function testMutatedVariadicTuples(): string {
+  const parts: string[] = [];
+  {
+    const t: [false, ...R10Sub[][]] = [false, [new R10Sub(1, "a")]];
+    t.shift();
+    parts.push("t0=" + t[0]);
+  }
+  {
+    const t: [boolean, ...number[]] = [false, 42];
+    t.splice(0, 1);
+    parts.push("a=" + (t[0] ?? 99) + ",b=" + t[0]);
+  }
+  {
+    const t: [false, ...number[]] = [false, 42];
+    t.reverse();
+    parts.push("b=" + (t[0] ?? 99));
+  }
+  {
+    const t: [false, ...number[]] = [false, 42];
+    t.shift();
+    parts.push("ty=" + typeof t[0]);
+  }
+  {
+    const t: [false, ...R10Sub[][]] = [false, [new R10Sub(1, "a")]];
+    t.shift();
+    parts.push("isArr=" + Array.isArray(t[0]));
+  }
+  {
+    const t: [number, ...string[]] = [0, "hi"];
+    t.shift();
+    parts.push("s=" + String(t[0]));
+  }
+  {
+    const t: [boolean, ...number[]] = [true, 42];
+    t.sort();
+    parts.push("t0=" + t[0]);
+  }
+  {
+    const t: [boolean, string, ...number[]] = [false, "a", 42];
+    t.shift();
+    parts.push("0=" + t[0] + ",1=" + t[1]);
+  }
+  {
+    const t: [boolean?, ...number[]] = [false, 42];
+    t.shift();
+    parts.push("t0=" + t[0]);
+  }
+  {
+    const t: [null, ...number[]] = [null, 42];
+    t.shift();
+    parts.push("t0=" + t[0]);
+  }
+  {
+    const t: [boolean, ...number[]] | null = [false, 42];
+    t.shift();
+    parts.push("t0=" + t?.[0]);
+  }
+  {
+    const t: [false, ...number[]] = [false, 42];
+    t.shift();
+    parts.push(t[0] ? "truthy" : "falsy");
+  }
+  {
+    const t: [false, ...number[]] = [false, 42];
+    t.shift();
+    parts.push("b=" + Boolean(t[0]));
+  }
+  {
+    const t: [false, ...number[]] = [false, 42];
+    t.shift();
+    parts.push("n=" + !t[0]);
+  }
+  return parts.join("|");
+}
+
+async function testYieldAwaitAnyUnknown(): Promise<string> {
+  const parts: string[] = [];
+  {
+    function* g(flag: boolean): Generator<number, unknown, number> {
+      const u: unknown = "u";
+      const x: unknown = flag ? u : (yield 1);
+      return x;
+    }
+    const it: Generator<number, unknown, any> = g(false);
+    it.next();
+    parts.push(String(it.next("str").value));
+  }
+  {
+    function* g(flag: boolean): Generator<number, any, number> {
+      const a: any = "a";
+      const x: any = flag ? a : (yield 1);
+      return x;
+    }
+    const it: Generator<number, any, any> = g(false);
+    it.next();
+    parts.push(String(it.next("str").value));
+  }
+  {
+    function* g(): Generator<number, unknown, number> {
+      const a: unknown = null;
+      const x: unknown = a ?? (yield 1);
+      return x;
+    }
+    const it: Generator<number, unknown, any> = g();
+    it.next();
+    parts.push(String(it.next("str").value));
+  }
+  {
+    function* g(): Generator<number, unknown, number> {
+      const a: unknown = false;
+      const x: unknown = a || (yield 1);
+      return x;
+    }
+    const it: Generator<number, unknown, any> = g();
+    it.next();
+    parts.push(String(it.next("str").value));
+  }
+  {
+    function* g(f1: boolean, f2: boolean): Generator<number, unknown, number> {
+      const u: unknown = "u";
+      const x: unknown = f1 ? u : (f2 ? 1 : (yield 1));
+      return x;
+    }
+    const it: Generator<number, unknown, any> = g(false, false);
+    it.next();
+    parts.push(String(it.next("str").value));
+  }
+  {
+    async function* ag(): AsyncGenerator<number, unknown, number> {
+      const u: unknown = "u";
+      const x: unknown = false ? u : (yield 1);
+      return x;
+    }
+    const it: AsyncGenerator<number, unknown, any> = ag();
+    await it.next();
+    parts.push(String((await it.next("str")).value));
+  }
+  {
+    const p: Promise<void> = Promise.resolve(42 as any);
+    const a: any = "a";
+    const r: any = false ? a : await p;
+    parts.push(String(r));
+  }
+  {
+    const p: Promise<void> = Promise.resolve(42 as any);
+    const u: unknown = "u";
+    const r: unknown = false ? u : await p;
+    parts.push(String(r));
+  }
+  {
+    const p: Promise<void> = Promise.resolve(42 as any);
+    const u: unknown = null;
+    const r: unknown = u ?? await p;
+    parts.push(String(r));
+  }
+  return parts.join("|");
+}
+
+function testInterfaceContainers(): string {
+  const flag = true;
+  const shapes: { x: number }[] = [{ x: 1 }];
+  const r1: R10Base[] | { x: number } = (flag ? [new R10Sub(2, "a")] : shapes.pop()) || [new R10Base(1)];
+  const foos: R10Foo[] = [{ x: 1 }];
+  const r2: R10Base[] | R10Foo = (flag ? [new R10Sub(3, "a")] : foos.find(() => true)) || [new R10Base(1)];
+  const fmap = new Map<string, R10Foo>([["k", { x: 1 }]]);
+  const r3: R10Base[] | R10Foo = (flag ? [new R10Sub(4, "a")] : fmap.get("k")) || [new R10Base(1)];
+  const r4: R10Base[] | R10Foo = (flag ? [new R10Sub(5, "a")] : foos.shift()) || [new R10Base(1)];
+  const foos2: R10Foo[] = [{ x: 1 }];
+  const r5: R10Base[] | R10Foo = (flag ? [new R10Sub(6, "a")] : foos2.at(0)) || [new R10Base(1)];
+  const r6: R10Base[] | R10Foo = (flag ? [new R10Sub(7, "a")] : foos2.findLast(() => true)) || [new R10Base(1)];
+  const greeters: R10Greeter[] = [{ greet() { return "hi"; } }];
+  const r7: R10Base[] | R10Greeter = (flag ? [new R10Sub(8, "a")] : greeters.pop()) || [new R10Base(1)];
+  const getA = (v: R10Base[] | R10Foo | R10Greeter): number => Array.isArray(v) ? v[0].a : -1;
+  return [getA(r1), getA(r2), getA(r3), getA(r4), getA(r5), getA(r6), getA(r7)].join("|");
+}
+
+function testMapGetIntoAnyArrayUnions(): string {
+  const m = new Map<string, number[]>([["k", [1, 2, 3]]]);
+  const cond = true;
+  const r1: any[] | string = m.get("k") ?? (cond ? new Array(2).fill(0) : "none");
+  const m2 = new Map<string, number[]>([["k", [1, 2]]]);
+  const r2: any[] | null = m2.get("k") ?? (cond ? new Array(2).fill(0) : null);
+  const r3: any[] | undefined = m2.get("k") ?? (cond ? new Array(2).fill(0) : undefined);
+  const fmt = (v: any[] | string | null | undefined): string => Array.isArray(v) ? v.join(",") : String(v);
+  return [fmt(r1), fmt(r2), fmt(r3)].join("|");
+}
+
+function testTupleOptchainExtra(): string {
+  const flag = false;
+  const tEmpty: [false, ...R10Sub[][]] | null = [false];
+  tEmpty.shift();
+  const r1: R10Base[] = (flag ? [new R10Sub(2, "b")] : tEmpty?.[0]) || [new R10Base(3)];
+  const getNull = (): [false, ...R10Sub[][]] | null => null;
+  const tNull = getNull();
+  const r2: R10Base[] = (flag ? [new R10Sub(2, "b")] : tNull?.[0]) || [new R10Base(3)];
+  const kept: R10Sub[] = [new R10Sub(1, "a")];
+  const tShifted: [false?, ...R10Sub[][]] = [false, kept];
+  tShifted.shift();
+  const u: unknown = flag ? [new R10Sub(2, "b")] : tShifted[0];
+  return [r1[0].a, r2[0].a, String(Array.isArray(u))].join("|");
+}
+
+console.log("f1-honest:" + testHonestPredicates());
+console.log("f2-tuple-mut:" + testMutatedVariadicTuples());
+console.log("f3-any-unknown:" + await testYieldAwaitAnyUnknown());
+console.log("f4a-interfaces:" + testInterfaceContainers());
+console.log("f4b-any-unions:" + testMapGetIntoAnyArrayUnions());
+console.log("f2-optchain-extra:" + testTupleOptchainExtra());

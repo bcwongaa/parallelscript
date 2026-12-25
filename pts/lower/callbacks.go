@@ -296,7 +296,11 @@ func (h *helperBuilder) body() []ir.Stmt {
 			if h.key.narrowed != nil && isSubclassElement(h.key.array.Elem, resultType.Elem) {
 				kept = downcast(element, resultType.Elem.(*ir.Class)) // the guard held for it, unless it lies (checked)
 			} else if h.key.narrowed != nil {
-				kept = &ir.FromUnion{X: element, To: resultType.Elem} // the guard held for it
+				if !cannotHoldArrayOrTuple(h.key.array.Elem) && cannotHoldArrayOrTuple(resultType.Elem) && !isCheckedClass(resultType.Elem) {
+					kept = &ir.FromUnion{X: box(element), To: resultType.Elem, AsIs: true}
+				} else {
+					kept = &ir.FromUnion{X: element, To: resultType.Elem} // the guard held for it
+				}
 			} else if h.widened() { // a string[]'s
 				keep := &ir.ArrayCall{Op: ir.ArrayPushFlat, Args: []ir.Expr{&ir.LocalRef{Local: result}, box(element)}} // a match's undefined group stays one (D-133)
 				return []ir.Stmt{h.when(h.truthy(h.call(element, index)), h.stmt(keep))}

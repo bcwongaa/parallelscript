@@ -439,6 +439,7 @@ type lowerer struct {
 	globalBindings       map[*ast.Symbol]*ast.Symbol // the globals that are a pts: module's default export, with the module's binding
 	assignedOutside      map[*ast.Symbol]bool        // variables a function other than their own assigns, whose narrowed reads are checked (D-140)
 	assignedAnywhere     map[*ast.Symbol]bool        // variables assigned after their declarations, anywhere (D-145)
+	predicateNarrowed    map[*ast.Symbol]bool        // variables passed to a user type predicate or assertion function (SPEC §3.4)
 	classReady           map[*ir.Class]*ir.Local     // the binding each class's declaration sets, which `new` checks (D-141)
 }
 
@@ -1694,14 +1695,7 @@ func (l *lowerer) valueExpression(node *ast.Node) ir.Expr {
 	case l.isStringElement(inner):
 		return l.stringElement(inner, ir.StringElement)
 	case l.isArrayElement(inner):
-		x := l.arrayElement(inner, ir.ArrayElement)
-		if x == nil {
-			return nil
-		}
-		if slot := l.fixedTuplePrimitiveSlotType(inner); slot != nil {
-			return l.checkedConversion(x, l.withUndefined(slot), inner)
-		}
-		return x
+		return l.arrayElement(inner, ir.ArrayElement)
 	case l.isTypedArrayElement(inner):
 		return l.typedArrayElement(inner, true)
 	case l.isRecordElement(inner):
@@ -3941,15 +3935,24 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 	if x == nil || y == nil {
 		return nil, nil
 	}
-	if !deadX && !deadY && x.Type() != y.Type() && node.Kind == ast.KindConditionalExpression {
+	if !deadX && !deadY && node.Kind == ast.KindConditionalExpression {
 		if base := l.irTypeOrNone(l.typeAt(node), node); base != nil {
-			wide := l.shortCircuitAndResult(node, x.Type(), base)
-			wide = l.shortCircuitAndResult(node, y.Type(), wide)
-			if wide != base {
-				if x, y = l.convert(x, wide, a), l.convert(y, wide, b); x == nil || y == nil {
+			if l.directContextualType(valueConsumer(node)) != ir.Value && !(l.takesOperandsUndefined(node, a, b) && l.placeType(node) == ir.Value) {
+				allowUndef := l.acceptsAllFalsy(node)
+				x, y = l.checkFixedTupleBranch(x, a, base, allowUndef), l.checkFixedTupleBranch(y, b, base, allowUndef)
+				if x == nil || y == nil {
 					return nil, nil
 				}
-				return x, y
+			}
+			if x.Type() != y.Type() {
+				wide := l.shortCircuitAndResult(node, x.Type(), base)
+				wide = l.shortCircuitAndResult(node, y.Type(), wide)
+				if wide != base {
+					if x, y = l.convert(x, wide, a), l.convert(y, wide, b); x == nil || y == nil {
+						return nil, nil
+					}
+					return x, y
+				}
 			}
 		}
 	}
@@ -3958,6 +3961,10 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 		// unknown[]), or an element that isn't there where any value goes (`const u: unknown
 		// = c ? s[5] : 1`): both as the place's type (H11).
 		if t := l.placeType(node); t != nil {
+			x, y = l.checkFixedTupleBranch(x, a, t, false), l.checkFixedTupleBranch(y, b, t, false)
+			if x == nil || y == nil {
+				return nil, nil
+			}
 			if x, y = l.convert(x, t, a), l.convert(y, t, b); x == nil || y == nil {
 				return nil, nil
 			}
@@ -3996,6 +4003,10 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 			if x == nil || y == nil {
 				return nil, nil
 			}
+			x, y = l.checkFixedTupleBranch(x, a, u, false), l.checkFixedTupleBranch(y, b, u, false)
+			if x == nil || y == nil {
+				return nil, nil
+			}
 			x, y = l.convert(x, u, a), l.convert(y, u, b)
 			if x == nil || y == nil {
 				return nil, nil
@@ -4011,6 +4022,10 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 		return nil, nil
 	}
 	if u, ok := l.irType(l.typeAt(node), node).(*ir.Union); ok && x.Type() != y.Type() { // `c ? 1 : null`
+		x, y = l.checkFixedTupleBranch(x, a, u, false), l.checkFixedTupleBranch(y, b, u, false)
+		if x == nil || y == nil {
+			return nil, nil
+		}
 		x, y = l.convert(x, u, a), l.convert(y, u, b)
 		if x == nil || y == nil {
 			return nil, nil

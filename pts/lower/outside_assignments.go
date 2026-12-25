@@ -14,10 +14,14 @@ import (
 func (l *lowerer) collectOutsideAssignments(files []*ast.SourceFile) {
 	l.assignedOutside = map[*ast.Symbol]bool{}
 	l.assignedAnywhere = map[*ast.Symbol]bool{}
+	l.predicateNarrowed = map[*ast.Symbol]bool{}
 	var visit ast.Visitor
 	visit = func(node *ast.Node) bool {
 		for _, target := range assignmentTargets(node) {
 			l.markAssignedOutside(target, functionOf(node))
+		}
+		if node.Kind == ast.KindCallExpression {
+			l.markPredicateCall(node.AsCallExpression())
 		}
 		node.ForEachChild(visit)
 		return false
@@ -25,6 +29,44 @@ func (l *lowerer) collectOutsideAssignments(files []*ast.SourceFile) {
 	for _, file := range files {
 		file.AsNode().ForEachChild(visit)
 	}
+}
+
+// markPredicateCall records any variable passed as the narrowed parameter of a user-defined
+// type predicate (`x is T`) or assertion function (`asserts x is T`), excluding Array.isArray,
+// so narrowedUnionRead checks that a lying predicate cannot smuggle a kept container past D-094.
+func (l *lowerer) markPredicateCall(call *ast.CallExpression) {
+	sig := l.checker.GetResolvedSignature(call.AsNode())
+	if sig == nil {
+		return
+	}
+	idx := l.checker.PtsTypePredicateParameterIndex(sig)
+	if idx < 0 {
+		idx = l.checker.PtsTypePredicateParameterIndex(l.checker.PtsWithoutCallChain(sig))
+	}
+	if idx < 0 || idx >= len(call.Arguments.Nodes) {
+		return
+	}
+	if l.isGlobalMember(ast.SkipParentheses(call.Expression), "Array", "isArray") {
+		return
+	}
+	arg := rightValue(call.Arguments.Nodes[idx])
+	for arg != nil {
+		switch arg.Kind {
+		case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression:
+			arg = rightValue(arg.Expression())
+			continue
+		}
+		break
+	}
+	if arg != nil && arg.Kind == ast.KindIdentifier {
+		if sym := l.readSymbol(arg); sym != nil {
+			l.predicateNarrowed[sym] = true
+		}
+	}
+}
+
+func (l *lowerer) isPredicateNarrowed(node *ast.Node) bool {
+	return node != nil && node.Kind == ast.KindIdentifier && l.predicateNarrowed[l.readSymbol(node)]
 }
 
 // assignmentTargets are the targets node assigns: an assignment's left side, an

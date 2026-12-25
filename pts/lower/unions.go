@@ -177,11 +177,12 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 	if narrow == ir.Value {
 		return box(x) // narrowed to a type only dynamic values hold (`E & Error` after `e instanceof Error`, D-095)
 	}
-	if narrow != nil && isNarrowing(union, narrow) && l.mayHaveChanged(node) && l.testsAnyValue(node) {
+	if narrow != nil && isNarrowing(union, narrow) && (l.mayHaveChanged(node) || l.isPredicateNarrowed(node)) && l.testsAnyValue(node) {
 		// A test of what it holds (`typeof o.v`, `o.v instanceof P2`, `o.v === 5`), which a
-		// narrowing kept across a call that changed it mustn't decide: what it holds, as a
-		// dynamic value (C230). On the left of `??`, `||` or `&&`, keep the union itself so
-		// short-circuit lowering knows its members without dynamic-data conversion.
+		// narrowing kept across a call that changed it or a lying type predicate mustn't
+		// decide: what it holds, as a dynamic value (C230). On the left of `??`, `||` or
+		// `&&`, keep the union itself so short-circuit lowering knows its members without
+		// dynamic-data conversion.
 		if isShortCircuitLeft(node) {
 			return x
 		}
@@ -216,16 +217,42 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 // narrowedUnionRead is x, a value of a union read at node, as narrow, the member or smaller
 // union tsc narrowed it to there.
 func (l *lowerer) narrowedUnionRead(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr {
-	if !isCheckedClass(narrow) && l.mayHaveChanged(node) {
+	if !isCheckedClass(narrow) && (l.mayHaveChanged(node) || l.isPredicateNarrowed(node) && narrow != ir.Void && !cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(narrow)) {
 		// Its value is checked as a dynamic value is (D-089, D-140): a tuple's or an object
-		// type's too, whose narrowed read isn't (H11b review round 1).
-		read := &ir.FromUnion{X: box(x), To: narrow}
-		if !cannotHoldArrayOrTuple(x.Type()) && l.fixedTuplePrimitiveSlotType(node) == nil {
+		// type's too, whose narrowed read isn't (H11b review round 1). A union narrowed to a
+		// non-container type by a user type predicate or assertion function is checked as-is
+		// so a lying guard throws TypeError rather than smuggling a kept container (SPEC §3.4).
+		read := &ir.FromUnion{X: box(x), To: narrow, AsIs: !l.mayHaveChanged(node)}
+		if l.mayHaveChanged(node) && !cannotHoldArrayOrTuple(x.Type()) && l.fixedTuplePrimitiveSlotType(node) == nil {
 			l.staleNarrowings[read] = true
 		}
 		return read
 	}
 	return &ir.FromUnion{X: x, To: narrow}
+}
+
+// checkFixedTupleBranch verifies a fixed pre-rest primitive tuple slot (`t[0]`, `t?.[0]`)
+// before it enters a typed union/type that can hold arrays or tuples, so runtime mutations
+// like `t.shift()` throw TypeError rather than smuggling a kept array past D-094, without
+// affecting raw valueExpression consumers (`console.log`, `typeof`, `Boolean`, etc.).
+func (l *lowerer) checkFixedTupleBranch(expr ir.Expr, branch *ast.Node, target ir.Type, acceptsUndefined bool) ir.Expr {
+	if expr == nil || target == nil || target == ir.Value || cannotHoldArrayOrTuple(expr.Type()) || cannotHoldArrayOrTuple(target) {
+		return expr
+	}
+	slot := l.fixedTuplePrimitiveSlotType(rightValue(branch))
+	if slot == nil {
+		return expr
+	}
+	want := l.withUndefined(slot)
+	if !targetHoldsType(target, want) {
+		if !targetHoldsType(target, slot) {
+			return expr
+		}
+		if !acceptsUndefined {
+			want = slot
+		}
+	}
+	return l.checkedConversion(box(expr), want, branch)
 }
 
 // fixedTuplePrimitiveSlotType reports the primitive/nullish IR type of node when node is
@@ -753,8 +780,9 @@ func isPrimitiveOrNullishIR(t ir.Type) bool {
 }
 
 // cannotHoldArrayOrTuple reports whether a value of IR type t can never be an array or
-// tuple at run time (primitives, null/undefined/void, non-tuple classes/shapes, functions,
-// maps/sets/records, and unions solely of those; interfaces and ir.Value stay false).
+// tuple at run time (primitives, null/undefined/void, non-tuple classes/shapes, non-empty
+// interfaces, functions, maps/sets/records, and unions solely of those; empty interfaces
+// and ir.Value stay false).
 func cannotHoldArrayOrTuple(t ir.Type) bool {
 	if t == nil {
 		return false
@@ -769,6 +797,8 @@ func cannotHoldArrayOrTuple(t ir.Type) bool {
 		return len(t.Members) > 0
 	case *ir.Class:
 		return !t.Tuple
+	case *ir.Interface:
+		return len(t.Fields) > 0 || len(t.Methods) > 0
 	case *ir.FuncType, *ir.MapType:
 		return true
 	}
@@ -1111,6 +1141,12 @@ func (l *lowerer) isNewNullableArrayIR(x ir.Expr, bindVals map[*ir.Local]ir.Expr
 		}
 		return l.isNewNullableArrayIR(e.In, next, seen)
 	case *ir.Conditional:
+		if b, ok := e.Cond.(*ir.BoolConst); ok {
+			if b.Value {
+				return l.isNewNullableArrayIR(e.Then, bindVals, seen)
+			}
+			return l.isNewNullableArrayIR(e.Else, bindVals, seen)
+		}
 		thenVals, elseVals := bindVals, bindVals
 		if truthy, ok := e.Cond.(*ir.Truthy); ok {
 			if ref, ok := truthy.X.(*ir.LocalRef); ok {
@@ -1227,7 +1263,7 @@ func narrowedIncludes(narrowed, m ir.Type) bool {
 // a kept array, map, set or tuple would lose subsequent mutations, while raw aliasing is
 // unsound (e.g. pushing Base into Sub[]). Fresh arrays and read-only call arguments are
 // allowed to copy as in convert().
-func (l *lowerer) rejectsKeptContainerCopy(m, target ir.Type, wholeNode *ast.Node, leftIR ir.Expr) bool {
+func (l *lowerer) rejectsKeptContainerCopy(m, target ir.Type, wholeNode *ast.Node, leftIR ir.Expr, allowDynamicArray bool) bool {
 	var targets []ir.Type
 	if tu, ok := target.(*ir.Union); ok {
 		targets = tu.Members
@@ -1241,6 +1277,9 @@ func (l *lowerer) rejectsKeptContainerCopy(m, target ir.Type, wholeNode *ast.Nod
 		}
 		switch {
 		case isArray(m) && !isDynamicArray(m) && isArray(tm):
+			if allowDynamicArray && isDynamicArray(tm) {
+				continue
+			}
 			if (l.isNewNullableArrayIR(leftIR, nil, nil) || l.isReadOnlyArgument(consumer)) && !l.copiesInstanceElements(tm, wholeNode) {
 				continue
 			}
@@ -1328,43 +1367,73 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 	if u, ok := x.Type().(*ir.Union); ok {
 		narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(leftNode)), leftNode)
 		allHeld := true
+		unnarrowedCopy := false
 		for _, m := range u.Members {
 			if m != ir.Null && m != ir.Undefined && !holdsMember(target, m) {
 				allHeld = false
-				if narrowedIncludes(narrowed, m) && l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR) {
-					return nil
+				if narrowedIncludes(narrowed, m) {
+					if l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR, false) {
+						return nil
+					}
+				} else if _, isMap := m.(*ir.MapType); isMap || !cannotHoldArrayOrTuple(m) {
+					unnarrowedCopy = true
 				}
 			}
 		}
 		if allHeld {
 			return fromUnion(x, target)
 		}
-		return l.checkedProgramConversion(x, target, wholeNode)
+		checked := l.checkedProgramConversion(x, target, wholeNode)
+		if fu, ok := checked.(*ir.FromUnion); ok && unnarrowedCopy &&
+			!l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode)) {
+			fu.AsIs = true
+		}
+		return checked
 	}
 	if x.Type() == ir.Value {
 		if !l.isDynamicSource(leftNode) {
-			if !isDynamicArray(target) {
-				if narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(leftNode)), leftNode); narrowed != nil {
-					var members []ir.Type
-					if nu, ok := narrowed.(*ir.Union); ok {
-						members = nu.Members
-					} else {
-						members = []ir.Type{narrowed}
-					}
-					for _, m := range members {
-						if m != ir.Null && m != ir.Undefined && !holdsMember(target, m) {
-							if l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR) {
-								return nil
-							}
+			narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(leftNode)), leftNode)
+			if narrowed != nil {
+				var members []ir.Type
+				if nu, ok := narrowed.(*ir.Union); ok {
+					members = nu.Members
+				} else {
+					members = []ir.Type{narrowed}
+				}
+				for _, m := range members {
+					if m != ir.Null && m != ir.Undefined && !holdsMember(target, m) {
+						if l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR, true) {
+							return nil
 						}
 					}
 				}
 			}
-			return l.checkedProgramConversion(x, target, wholeNode)
+			checked := l.checkedProgramConversion(x, target, wholeNode)
+			if fu, ok := checked.(*ir.FromUnion); ok &&
+				(narrowed == nil || narrowed == ir.Void || cannotHoldArrayOrTuple(narrowed)) &&
+				!cannotHoldArrayOrTuple(target) && !hasDynamicArray(target) &&
+				!l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode)) {
+				fu.AsIs = true
+			}
+			return checked
 		}
 		return l.checkedConversion(x, target, wholeNode)
 	}
 	return l.convert(x, target, leftNode)
+}
+
+func hasDynamicArray(t ir.Type) bool {
+	if isDynamicArray(t) {
+		return true
+	}
+	if u, ok := t.(*ir.Union); ok {
+		for _, m := range u.Members {
+			if isDynamicArray(m) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isPredicateArgument reports whether argument is the argument of call that the called
