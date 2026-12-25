@@ -1,0 +1,213 @@
+// Regression tests for H19c Review-13 Finding 1: honest type predicates and asserts with
+// `u || rhs` inside union contextual types (left of `??`/`||`, chained `u || v || rhs`,
+// `??=`/`||=`/`&&=`, object/array destructuring defaults, discriminated unions, async/generator
+// returns, and hoisted `??=`), plus honest `unknown[]`/`any[]` coalescing. Must match Node.
+// expect:
+// f1-nullish-or:ada|none|ada|none|ada|none|5|0|5|0|ada|nil|ada|ada|none|7|null
+// f1-assign-destr:ada|none|ada|none|ada|init|ada|none|ada|none|5|0|5|0|ada|ada|none|ada|none
+// f2-honest-dynarr:1,2|hi|1,2
+
+interface R13Named { name: string; }
+class R13Person { constructor(public name: string, public age: number) {} }
+class R13Dog { constructor(public name: string, public bark: boolean) {} }
+interface R13BaseI { a: number; }
+interface R13SubA extends R13BaseI { x: string; }
+interface R13SubB extends R13BaseI { y: boolean; }
+interface R13Ok { ok: true; value: number; }
+interface R13Err { ok: false; err: string; }
+type R13Res = R13Ok | R13Err;
+
+function isPerson(x: R13Person | null): x is R13Person { return x instanceof R13Person; }
+function assertPerson(x: R13Person | null): asserts x is R13Person { if (!(x instanceof R13Person)) throw new Error("nope"); }
+function isDog(x: R13Dog | null): x is R13Dog { return x instanceof R13Dog; }
+function isSubA(x: R13SubA | null): x is R13SubA { return x !== null; }
+function isOk(x: R13Res | null): x is R13Ok { return x !== null && x.ok; }
+
+async function testF1NullishAndOr(): Promise<string> {
+  const f1 = (u: R13Person | null): string => {
+    if (isPerson(u)) {
+      const n: R13Named | null = (u || { name: "anon" }) ?? null;
+      return n ? n.name : "nil";
+    }
+    return "none";
+  };
+  const f2 = (u: R13Person | null): string => {
+    if (isPerson(u)) {
+      const n: R13Named | undefined = (u || { name: "anon" }) || undefined;
+      return n ? n.name : "undef";
+    }
+    return "none";
+  };
+  const f3 = (u: R13Person | null, v: R13Dog | null): string => {
+    if (isPerson(u) && isDog(v)) {
+      const n: R13Named | null = u || v || { name: "anon" };
+      return n ? n.name : "nil";
+    }
+    return "none";
+  };
+  const f4 = (u: R13SubA | null): number => {
+    const fb: R13SubB = { a: 99, y: true };
+    if (isSubA(u)) {
+      const r: R13BaseI | null = (u || fb) ?? null;
+      return r ? r.a : -1;
+    }
+    return 0;
+  };
+  const f5 = (u: R13SubA | null): number => {
+    const fb: R13SubB = { a: 99, y: true };
+    if (isSubA(u)) {
+      const r: R13BaseI | undefined = (u || fb) || undefined;
+      return r ? r.a : -1;
+    }
+    return 0;
+  };
+  const f6 = async (u: R13Person | null): Promise<R13Named | null> => {
+    if (isPerson(u)) {
+      return (u || { name: "anon" }) ?? null;
+    }
+    return null;
+  };
+  const f7 = (u: R13Person | null): string => {
+    assertPerson(u);
+    const n: R13Named | null = (u || { name: "anon" }) ?? null;
+    return n ? n.name : "nil";
+  };
+  const f8 = (u: R13Person | null): R13Named | null => {
+    if (isPerson(u)) {
+      const fn = (): R13Named | null => (u || { name: "anon" }) ?? null;
+      return fn();
+    }
+    return null;
+  };
+  const fmtRes = (r: R13Res | null): string => r ? (r.ok ? String(r.value) : r.err) : "null";
+  const f9 = (u: R13Res | null): string => {
+    if (isOk(u)) {
+      const r: R13Res | null = (u || { ok: false, err: "bad" }) ?? null;
+      return fmtRes(r);
+    }
+    return "null";
+  };
+  const r6a = await f6(new R13Person("ada", 30));
+  const r6b = await f6(null);
+  const r8a = f8(new R13Person("ada", 30));
+  const r8b = f8(null);
+  return [
+    f1(new R13Person("ada", 30)), f1(null),
+    f2(new R13Person("ada", 30)), f2(null),
+    f3(new R13Person("ada", 30), new R13Dog("rex", true)), f3(null, null),
+    String(f4({ a: 5, x: "hi" })), String(f4(null)),
+    String(f5({ a: 5, x: "hi" })), String(f5(null)),
+    r6a ? r6a.name : "nil", r6b ? r6b.name : "nil",
+    f7(new R13Person("ada", 30)),
+    r8a ? r8a.name : "none", r8b ? r8b.name : "none",
+    f9({ ok: true, value: 7 }), f9(null),
+  ].join("|");
+}
+
+async function testF1AssignDestrAndYield(): Promise<string> {
+  const fNullishAssign = (u: R13Person | null): string => {
+    let n: R13Named | null = null;
+    if (isPerson(u)) {
+      n ??= u || { name: "anon" };
+    }
+    return n ? n.name : "none";
+  };
+  const fOrAssign = (u: R13Person | null): string => {
+    let n: R13Named | null = null;
+    if (isPerson(u)) {
+      n ||= u || { name: "anon" };
+    }
+    return n ? n.name : "none";
+  };
+  const fAndAssign = (u: R13Person | null): string => {
+    let n: R13Named = { name: "init" };
+    if (isPerson(u)) {
+      n &&= u || { name: "anon" };
+    }
+    return n.name;
+  };
+  const fObjDestr = (u: R13Person | null): string => {
+    if (isPerson(u)) {
+      const obj: { x?: R13Named } = {};
+      const { x = u || { name: "anon" } } = obj;
+      return x.name;
+    }
+    return "none";
+  };
+  const fArrDestr = (u: R13Person | null): string => {
+    if (isPerson(u)) {
+      const arr: (R13Named | undefined)[] = [];
+      const [x = u || { name: "anon" }] = arr;
+      return x.name;
+    }
+    return "none";
+  };
+  const fIfaceAssign = (u: R13SubA | null): number => {
+    let r: R13BaseI | null = null;
+    const fb: R13SubB = { a: 99, y: true };
+    if (isSubA(u)) {
+      r ??= u || fb;
+    }
+    return r ? r.a : 0;
+  };
+  const fIfaceDestr = (u: R13SubA | null): number => {
+    const fb: R13SubB = { a: 99, y: true };
+    if (isSubA(u)) {
+      const o: { r?: R13BaseI } = {};
+      const { r = u || fb } = o;
+      return r.a;
+    }
+    return 0;
+  };
+  function* genYield(u: R13Person | null): Generator<R13Named | null, void, void> {
+    if (isPerson(u)) {
+      yield (u || { name: "anon" }) ?? null;
+    }
+  }
+  const getAnonAsync = async (): Promise<R13Named> => ({ name: "anon" });
+  const fHoistedNullishAssign = async (u: R13Person | null): Promise<string> => {
+    let n: R13Named | null = null;
+    if (isPerson(u)) {
+      n ??= u || await getAnonAsync();
+    }
+    return n ? n.name : "none";
+  };
+  const fMixedUnion = (u: R13Person | null): string => {
+    if (isPerson(u)) {
+      const n: R13Named | string = (u || { name: "anon" }) ?? "none";
+      return typeof n === "string" ? n : n.name;
+    }
+    return "none";
+  };
+  const gv = genYield(new R13Person("ada", 30)).next().value;
+  return [
+    fNullishAssign(new R13Person("ada", 30)), fNullishAssign(null),
+    fOrAssign(new R13Person("ada", 30)), fOrAssign(null),
+    fAndAssign(new R13Person("ada", 30)), fAndAssign(null),
+    fObjDestr(new R13Person("ada", 30)), fObjDestr(null),
+    fArrDestr(new R13Person("ada", 30)), fArrDestr(null),
+    String(fIfaceAssign({ a: 5, x: "hi" })), String(fIfaceAssign(null)),
+    String(fIfaceDestr({ a: 5, x: "hi" })), String(fIfaceDestr(null)),
+    gv ? gv.name : "none",
+    await fHoistedNullishAssign(new R13Person("ada", 30)), await fHoistedNullishAssign(null),
+    fMixedUnion(new R13Person("ada", 30)), fMixedUnion(null),
+  ].join("|");
+}
+
+async function testF2HonestDynamicArrays(): Promise<string> {
+  const arr: (unknown[] | string | null)[] = [[1, 2], "hi"];
+  const getFb = async (): Promise<unknown[]> => [9];
+  const r1: unknown[] | string = arr[0] ?? await getFb();
+  const r2: unknown[] | string = arr[1] ?? await getFb();
+  const m = new Map<string, number[]>([["k", [1, 2]]]);
+  const r3: unknown[] | string = m.get("k") ?? await getFb();
+  return [
+    Array.isArray(r1) ? r1.join(",") : r1,
+    Array.isArray(r2) ? r2.join(",") : r2,
+    Array.isArray(r3) ? r3.join(",") : r3,
+  ].join("|");
+}
+
+console.log("f1-nullish-or:" + await testF1NullishAndOr());
+console.log("f1-assign-destr:" + await testF1AssignDestrAndYield());
+console.log("f2-honest-dynarr:" + await testF2HonestDynamicArrays());

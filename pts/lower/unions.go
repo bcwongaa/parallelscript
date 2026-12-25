@@ -575,6 +575,13 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 		if parent.Initializer() != consumer {
 			return nil
 		}
+	case ast.KindBindingElement:
+		if parent.Initializer() != consumer {
+			return nil
+		}
+		if sym := parent.Symbol(); sym != nil {
+			return l.irTypeOrNone(l.typeOfSymbol(sym), consumer)
+		}
 	case ast.KindReturnStatement, ast.KindArrowFunction:
 		if l.function != nil && (l.function.Generator || l.function.Async || l.function.AsyncGenerator) {
 			if parent.Kind == ast.KindArrowFunction && parent.Body() != consumer {
@@ -629,10 +636,20 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 	case ast.KindBinaryExpression:
 		b := parent.AsBinaryExpression()
 		switch b.OperatorToken.Kind {
-		case ast.KindEqualsToken:
+		case ast.KindEqualsToken, ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
 			if b.Right != consumer {
 				return nil
 			}
+			if contextual := l.contextualType(consumer); contextual != nil {
+				return l.irTypeOrNone(contextual, consumer)
+			}
+			if declared, _ := l.readTypes(b.Left); declared != nil {
+				if l.subst != nil {
+					declared = l.instantiate(declared)
+				}
+				return l.irTypeOrNone(declared, b.Left)
+			}
+			return nil
 		case ast.KindAmpersandAmpersandToken:
 			return l.directContextualType(valueConsumer(parent))
 		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
@@ -1455,11 +1472,8 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 			}
 			checked := l.checkedProgramConversion(x, target, wholeNode)
 			if fu, ok := checked.(*ir.FromUnion); ok {
-				if mayHoldMap(target) && !needsCopy {
-					fu.AsIs = true
-				} else if !needsCopy && (narrowed == nil || narrowed == ir.Void || cannotHoldArrayOrTuple(narrowed)) &&
-					!cannotHoldArrayOrTuple(target) && !hasDynamicArray(target) &&
-					!l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode)) {
+				if !needsCopy && (mayHoldMap(target) ||
+					!cannotHoldArrayOrTuple(target) && !l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode))) {
 					fu.AsIs = true
 				}
 			}
@@ -2071,7 +2085,8 @@ func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.
 
 // widenOrResult widens result in `left || right` when tsc simplified the whole expression
 // to a never-falsy narrowed left type that differs from rightType, mirroring sameType's
-// commonClass / asContextualInterface and honoring direct union or any/unknown contexts.
+// commonClass / asContextualInterface / objectUnion and honoring enclosing union or
+// any/unknown contexts.
 func (l *lowerer) widenOrResult(node *ast.Node, result, rightType ir.Type) ir.Type {
 	if result == rightType {
 		return result
@@ -2081,7 +2096,7 @@ func (l *lowerer) widenOrResult(node *ast.Node, result, rightType ir.Type) ir.Ty
 			return widened
 		}
 	}
-	ctx := l.directContextualType(valueConsumer(node))
+	ctx := l.orContextualType(node)
 	if ctx == ir.Value {
 		return ir.Value
 	}
@@ -2091,9 +2106,83 @@ func (l *lowerer) widenOrResult(node *ast.Node, result, rightType ir.Type) ir.Ty
 	return result
 }
 
+// orContextualType returns the IR type expected by node's enclosing place for `||`
+// widening, climbing through enclosing `||`, `??`, `&&` (right), and conditional branches.
+func (l *lowerer) orContextualType(node *ast.Node) ir.Type {
+	consumer := valueConsumer(node)
+	for consumer.Parent != nil {
+		switch parent := consumer.Parent; parent.Kind {
+		case ast.KindBinaryExpression:
+			b := parent.AsBinaryExpression()
+			switch b.OperatorToken.Kind {
+			case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+				consumer = valueConsumer(parent)
+				continue
+			case ast.KindAmpersandAmpersandToken, ast.KindCommaToken:
+				if b.Right == consumer {
+					consumer = valueConsumer(parent)
+					continue
+				}
+			}
+		case ast.KindConditionalExpression:
+			cond := parent.AsConditionalExpression()
+			if cond.WhenTrue == consumer || cond.WhenFalse == consumer {
+				consumer = valueConsumer(parent)
+				continue
+			}
+		}
+		break
+	}
+	if t := l.directContextualType(consumer); t != nil {
+		return t
+	}
+	if contextual := l.contextualType(consumer); contextual != nil {
+		return l.irTypeOrNone(contextual, consumer)
+	}
+	return nil
+}
+
+// commonObjectFromChecker extracts an interface or union of object types from contextual
+// (stripping nullish and PromiseLike members) that holds both object types a and b.
+func (l *lowerer) commonObjectFromChecker(node *ast.Node, contextual *checker.Type, a, b ir.Type) ir.Type {
+	if contextual == nil {
+		return nil
+	}
+	if l.isObjectType(contextual) {
+		if iface := l.interfaceOf(contextual, node); iface != nil && unprovided(a, iface) == "" && unprovided(b, iface) == "" {
+			return iface
+		}
+		return nil
+	}
+	if contextual.Flags()&checker.TypeFlagsUnion == 0 {
+		return nil
+	}
+	var objMembers []*checker.Type
+	for _, member := range contextual.Types() {
+		if l.isPromiseType(member) || member.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined) != 0 {
+			continue
+		}
+		if l.isObjectType(member) {
+			if iface := l.interfaceOf(member, node); iface != nil && unprovided(a, iface) == "" && unprovided(b, iface) == "" {
+				return iface
+			}
+			objMembers = append(objMembers, member)
+		} else if _, isIterRes := l.iteratorResultValue(member); isIterRes {
+			objMembers = append(objMembers, member)
+		}
+	}
+	if len(objMembers) > 1 {
+		if u, ok := l.irTypeOrNone(l.checker.GetUnionType(objMembers), node).(*ir.Union); ok && targetHoldsType(u, a) && targetHoldsType(u, b) {
+			return u
+		}
+	}
+	return nil
+}
+
 // commonOrContextualObject widens two distinct object types a and b in `u || rhs` to a
-// common base class or contextual interface, mirroring sameType's commonClass and
-// asContextualInterface when tsc simplifies `u || rhs` to a never-falsy narrowed left type.
+// common base class or contextual interface/object union, mirroring sameType's commonClass,
+// asContextualInterface, and objectUnion when tsc simplifies `u || rhs` to a never-falsy
+// narrowed left type.
 func (l *lowerer) commonOrContextualObject(node *ast.Node, a, b ir.Type) ir.Type {
 	if iface, ok := a.(*ir.Interface); ok && unprovided(b, iface) == "" {
 		return iface
@@ -2110,16 +2199,31 @@ func (l *lowerer) commonOrContextualObject(node *ast.Node, a, b ir.Type) ir.Type
 			}
 		}
 	}
-	if contextual := l.contextualType(node); contextual != nil && l.isObjectType(contextual) {
-		if iface := l.interfaceOf(contextual, node); iface != nil && unprovided(a, iface) == "" && unprovided(b, iface) == "" {
-			return iface
-		}
+	if widened := l.commonObjectFromChecker(node, l.contextualType(node), a, b); widened != nil {
+		return widened
 	}
-	if ctxIface, ok := l.directContextualType(valueConsumer(node)).(*ir.Interface); ok && unprovided(a, ctxIface) == "" && unprovided(b, ctxIface) == "" {
+	ctx := l.orContextualType(node)
+	if ctxIface, ok := ctx.(*ir.Interface); ok && unprovided(a, ctxIface) == "" && unprovided(b, ctxIface) == "" {
 		return ctxIface
 	}
-	if ctxU, ok := l.directContextualType(valueConsumer(node)).(*ir.Union); ok && targetHoldsType(ctxU, a) && targetHoldsType(ctxU, b) {
-		return ctxU
+	if ctxU, ok := ctx.(*ir.Union); ok {
+		var objMembers []ir.Type
+		for _, m := range ctxU.Members {
+			if iface, ok := m.(*ir.Interface); ok && unprovided(a, iface) == "" && unprovided(b, iface) == "" {
+				return iface
+			}
+			if isObject(m) {
+				objMembers = append(objMembers, m)
+			}
+		}
+		if len(objMembers) > 1 {
+			if objU := l.unionOf(objMembers); targetHoldsType(objU, a) && targetHoldsType(objU, b) {
+				return objU
+			}
+		}
+		if targetHoldsType(ctxU, a) && targetHoldsType(ctxU, b) {
+			return ctxU
+		}
 	}
 	return nil
 }
