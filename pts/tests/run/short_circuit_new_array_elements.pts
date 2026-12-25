@@ -1,0 +1,52 @@
+// A new array on the left of `??` or `||` becomes one of the wider element type where its
+// elements go there as they are, so that writes to them are seen where they came from, or
+// where it makes them too (D-246, H19c review 10).
+interface Config { path: string; retries: number }
+interface Loose { path: string; retries: number | null; tags?: (string | number)[] }
+interface Leaf { value: number }
+class Shape { constructor(public size: number) {} }
+class Square extends Shape { side = 2; }
+const configs: Config[] = [{ path: "a", retries: 1 }, { path: "b", retries: 0 }];
+const loose: Loose[] = [{ path: "z", retries: null }];
+const squares = [new Square(1), new Square(2)];
+const shapes: Shape[] = [];
+const some = <T>(list: T[]): T[] | undefined => (list.length > 0 ? list : undefined);
+
+// Elements that go as they are.
+for (const shape of some(squares)?.filter((square) => square.size > 1) ?? shapes) shape.size += 10;
+(some(squares)?.toReversed() || shapes)[1].size += 100;
+const picked = squares.length > 1 ? squares.slice(1) : undefined;
+(picked ?? shapes).forEach((shape) => { shape.size += 1000; });
+console.log(squares);
+const named = [{ value: 1, name: "one" }];
+const leaves: Leaf[] = [];
+for (const leaf of some(named)?.filter((n) => n.name !== "") ?? leaves) leaf.value++;
+console.log(named);
+
+// Elements that are made with the array.
+for (const config of some(configs)?.map((c) => ({ path: c.path + "!", retries: c.retries })) ?? loose) { config.path += "?"; console.log(config); }
+for (const config of some(configs)?.map((c) => ({ ...c, tags: ["t"] })) ?? loose) { config.tags?.push(1); console.log(config); }
+for (const config of some(configs)?.map((c) => { const { path } = c; if (path === "a") return { path, retries: 5 }; return { path, retries: c.retries }; }).filter((c) => c.path !== "") || loose) { config.path += "."; console.log(config); }
+const made = configs.length > 0 ? Array.from(configs, (c) => ({ path: c.path, retries: c.retries * 2 })) : undefined;
+for (const config of made ?? loose) console.log(config.path, config.retries);
+const rows: (number | string)[][] = [];
+for (const row of some(configs)?.map((c) => [c.retries, c.retries + 1]) ?? rows) { row.push("end"); console.log(row); }
+console.log(configs, (some([] as Config[])?.map((c) => ({ path: c.path, retries: c.retries })) ?? loose).length);
+
+// Operands of an element's union type, decided one after the other.
+interface Inner { list: number[] }
+interface Box { kind: string; inner: Inner }
+const boxes: { n: number; box: Box | null }[] = [{ n: 0, box: { kind: "k", inner: { list: [] } } }];
+const others: { n: number; box: { kind: string; inner: Inner; z: number } | { kind: string; inner: Inner } | null }[] = [];
+for (const entry of some(boxes) ?? others) { entry.n++; entry.box?.inner.list.push(entry.n); }
+console.log(boxes);
+
+// A `||` replaces every falsy value, so its left is an array where a flag guards one.
+const on = (): boolean => squares.length > 1;
+const label = (): string => (on() ? "x" : "");
+for (const shape of (on() && squares) || shapes) shape.size++;
+((label() && squares) || shapes).forEach((shape) => { shape.size++; });
+for (const shape of ((squares.length && squares) || some(squares)) ?? shapes) shape.size++;
+console.log(squares, ((!on() && squares) || shapes).length, ((on() && squares) || shapes) === squares);
+for (const leaf of (on() && named.filter((n) => n.value > 0)) || leaves) leaf.value++;
+console.log(named);
