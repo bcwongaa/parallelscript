@@ -213,6 +213,9 @@ func (l *lowerer) narrowedUnionRead(x ir.Expr, narrow ir.Type, node *ast.Node) i
 		// type's too, whose narrowed read isn't (H11b review round 1).
 		return &ir.FromUnion{X: box(x), To: narrow}
 	}
+	if !isCheckedClass(narrow) && l.predicateNarrows(node) {
+		return l.asPredicated(x, narrow)
+	}
 	return &ir.FromUnion{X: x, To: narrow}
 }
 

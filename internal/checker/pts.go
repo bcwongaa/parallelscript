@@ -170,6 +170,19 @@ func (c *Checker) PtsTypePredicateParameterIndex(signature *Signature) int {
 	return int(predicate.parameterIndex)
 }
 
+// PtsProvesTypePredicate reports whether the body of signature's declaration shows that its
+// type predicate (`x is T`) tells the truth: tsc would infer the same predicate from it (C321).
+// The predicates the body calls are taken at their word.
+func (c *Checker) PtsProvesTypePredicate(signature *Signature) bool {
+	predicate := c.getTypePredicateOfSignature(signature)
+	declaration := signature.declaration
+	if predicate == nil || predicate.kind != TypePredicateKindIdentifier || declaration == nil || !ast.IsFunctionLike(declaration) || declaration.Body() == nil {
+		return false
+	}
+	inferred := c.getTypePredicateFromBody(declaration)
+	return inferred != nil && inferred.parameterIndex == predicate.parameterIndex && c.isTypeIdenticalTo(inferred.t, predicate.t)
+}
+
 // PtsInstantiateSignatureInContextOf returns a generic signature instantiated with the
 // type arguments tsc infers from a non-generic contextual signature, as when it relates
 // the two: the instance a generic function used as a value of that type stands for (D-078).
