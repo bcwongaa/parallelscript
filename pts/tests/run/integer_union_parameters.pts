@@ -1,0 +1,26 @@
+// Arguments that aren't numbers, for parameters of a number type or another one.
+const orNull = (n: i32 | null): string => (n === null ? "null" : `${n + 1}`);
+const orText = (n: i32 | string): string => (typeof n === "string" ? n.toUpperCase() : `${n + 1}`);
+const orFlag = (n: f32 | boolean): string => (typeof n === "boolean" ? `${n}` : `${n * 2}`);
+function several(a: i32 | null, b?: i32 | string, c: u8 | undefined = 9): string {
+  return `${a} ${b} ${c}`;
+}
+class Gauge {
+  constructor(readonly level: i32 | null, readonly unit: u8 | string = "m") {}
+  set(level: i32 | null): Gauge {
+    return new Gauge(level, this.unit);
+  }
+}
+const seven: i32 = 7;
+const maybe = (yes: boolean): i32 | null => (yes ? seven : null);
+const name = "x";
+console.log(orNull(null), orNull(seven), orNull(8), orNull(maybe(false)), orNull(maybe(true)));
+console.log(orText("ab"), orText(name), orText(`${name}y`), orText(seven), orText(3), orFlag(true), orFlag(0.5), orFlag(seven > 8));
+console.log(several(null), several(null, "b", undefined), several(1, 2, 3), several(null, undefined, 4));
+console.log(several(maybe(false), name), several(maybe(true), seven), several(seven > 8 ? 1 : null, seven > 8 ? seven : "c"));
+function defaults(a: i32 | null = null, b: i32 | string = "d", c: u8 | undefined = undefined, d: f32 | null = 1.5): string {
+  return `${a} ${b} ${c} ${d}`;
+}
+console.log(defaults(), defaults(1, 2, 3, null), defaults(undefined, undefined));
+console.log(new Gauge(null).set(seven), new Gauge(3, 4).set(null), new Gauge(3, "km"));
+console.log(orNull(seven > 8 ? seven : null), orText(seven > 8 ? seven : "none"));

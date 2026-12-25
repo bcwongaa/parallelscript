@@ -621,10 +621,10 @@ func (c *pass) pair(node *ast.Node, a *ast.Node, aType *Numeric, b *ast.Node, ex
 	if aType == nil && !aUntyped && what == "??" {
 		aType = ptr(c.nullishLeft(a, expected))
 	}
-	if expected != nil && aType == nil && c.isNullish(b) { // `c ? 7 : undefined` where an int | undefined goes (D-172)
+	if expected != nil && aType == nil && c.holdsOther(b) { // `c ? 7 : undefined` where an int | undefined goes (D-172)
 		return c.expr(a, expected)
 	}
-	if expected != nil && aType == nil && c.isNullish(a) {
+	if expected != nil && aType == nil && c.holdsOther(a) {
 		return c.expr(b, expected)
 	}
 	switch {
@@ -683,9 +683,12 @@ func (c *pass) isNeverNumber(node *ast.Node) bool {
 	return !slices.ContainsFunc(t.Types(), func(member *checker.Type) bool { return member.Flags()&others == 0 })
 }
 
-// isNullish reports whether tsc types node as null or undefined.
-func (c *pass) isNullish(node *ast.Node) bool {
-	return c.tc.GetTypeAtLocation(node).Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoid) != 0
+// holdsOther reports whether node's value goes to a place for a number of some type or
+// something else as something else: the null of an `i32 | null`, the string of an
+// `i32 | string`.
+func (c *pass) holdsOther(node *ast.Node) bool {
+	flags := c.tc.GetTypeAtLocation(node).Flags()
+	return flags&checker.TypeFlagsVoid != 0 || flags&checker.TypeFlagsAny == 0 && c.isNeverNumber(node)
 }
 
 // nullishLeft types the left operand of `??`, whose null and undefined the right replaces,

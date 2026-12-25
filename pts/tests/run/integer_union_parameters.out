@@ -1,0 +1,7 @@
+null 8 9 null 8
+AB X XY 8 4 true 1 false
+null undefined 9 null b 9 1 2 3 null undefined 4
+null x 9 7 7 9 null c 9
+null d undefined 1.5 1 2 3 null null d undefined 1.5
+Gauge { level: 7, unit: 'm' } Gauge { level: null, unit: 4 } Gauge { level: 3, unit: 'km' }
+null NONE

@@ -307,15 +307,25 @@ func (c *pass) checkBody(declaration *ast.Node, fn *function) {
 // parameter's default must convert to its type.
 func (c *pass) parameterDefaults(declaration *ast.Node, fn *function) {
 	for i, param := range declaration.Parameters() {
-		value := param.Initializer()
-		switch {
+		switch value := param.Initializer(); {
 		case value == nil:
-		case fn.params[i] != nil && !c.defaultHoldsUndefined(param): // `v: int | undefined = undefined` holds undefined (R1-F9)
-			c.requireConvertible(value, c.expr(value, fn.params[i]), *fn.params[i])
-		default:
+		case c.defaultHoldsUndefined(param): // `v: int | undefined = undefined` holds undefined (R1-F9)
 			c.visit(value)
+		default:
+			c.parameterValue(value, fn.params[i])
 		}
 	}
+}
+
+// parameterValue types value, an argument or a default value, for a parameter of the numeric
+// type target, or nil if the parameter isn't a number. A number must convert to it; what
+// isn't one, or is the undefined that asks for the default, goes as it is (C454).
+func (c *pass) parameterValue(value *ast.Node, target *Numeric) {
+	if target == nil || c.holdsOther(value) {
+		c.visit(value)
+		return
+	}
+	c.requireConvertible(value, c.expr(value, target), *target)
 }
 
 // returnStatement types `return value` in a function that returns a number.
@@ -354,8 +364,8 @@ func (c *pass) call(node *ast.Node, declaration *ast.Node) Numeric {
 	fn := c.functionOf(declaration)
 	c.visit(node.Expression()) // the callee: a.filter(f) in a.filter(f).reverse()
 	for i, arg := range node.Arguments() {
-		if i < len(fn.params) && fn.params[i] != nil && c.tc.GetTypeAtLocation(arg).Flags()&checker.TypeFlagsUndefined == 0 { // undefined means a parameter's default
-			c.requireConvertible(arg, c.expr(arg, fn.params[i]), *fn.params[i])
+		if i < len(fn.params) {
+			c.parameterValue(arg, fn.params[i])
 		} else {
 			c.visit(arg)
 		}
