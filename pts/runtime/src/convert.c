@@ -574,8 +574,10 @@ static bool descriptor_has_properties(implying *s, const pts_type *type, const p
       }
       continue;
     }
-    const pts_method *getter = getter_named(type, property->name); /* which sites call as returning the property's representation */
-    if (getter != NULL ? (!readable && getter->result != property->check->slot) || !implies(s, pts_check_declared(getter->result, getter->check), property->check)
+    /* A getter, which sites call as returning the property's representation; an optional property's box what it returns, as they do a field. */
+    const pts_method *getter = getter_named(type, property->name);
+    if (getter != NULL ? !(readable ? implies(s, pts_check_declared(getter->result, getter->check), property->check)
+                                    : place_implies(s, getter->result, pts_check_declared(getter->result, getter->check), property))
                        : !property->optional) {
       return false;
     }

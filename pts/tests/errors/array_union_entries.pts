@@ -1,0 +1,13 @@
+// The entries and keys of a union of array types that tsc doesn't reduce to one (H19c review 8:
+// this was an internal compiler error).
+interface Plain { n: number }
+interface Noted { n: number; note?: string }
+const plain = (): Plain[] | undefined => undefined;
+const noted: (Noted | null)[] = [null];
+for (const [i, item] of (plain() ?? noted).entries()) console.log(i, item);
+for (const i of (plain() ?? noted).keys()) console.log(i);
+for (const item of (plain() ?? noted).values()) console.log(item);
+console.log((plain() ?? noted).length);
+
+// error: array_union_entries.pts:7:25 - error PTS1001: iterating `.entries()` of
+// error: array_union_entries.pts:8:17 - error PTS1001: iterating `.keys()` of

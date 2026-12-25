@@ -105,6 +105,9 @@ static bool is_string(pts_value value) {
 }
 
 double pts_value_to_number(pts_value value) {
+  if (pts_value_is_object(value) && pts_value_as_object(value)->type->kind == PTS_KIND_FUNCTION) {
+    return __builtin_nan(""); /* the number its source text gives */
+  }
   value = pts_value_to_primitive(value, true);
   if (pts_value_is_number(value)) {
     return pts_value_as_number(value);

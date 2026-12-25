@@ -1,0 +1,26 @@
+// `new Array(n)` has n empty places also where a wider type of array goes (H19c review 8):
+// it isn't an array literal without elements, which fits any type.
+const cells = new Array<string>(2);
+const row: (string | undefined)[] = cells;
+for (let i = 0; i < row.length; i++) row[i] = "c" + i;
+console.log(row, row.length);
+const wide: (number | string)[] = new Array<number>(3);
+wide[1] = "x";
+console.log(wide, wide.length);
+function count(list: readonly (string | undefined)[]): number {
+  return list.length;
+}
+const given = new Array<string>(4);
+console.log(count(given), count(new Array<string>(5)));
+function holes(n: number): (number | null)[] {
+  const made = new Array<number>(n);
+  return made;
+}
+console.log(holes(3).length, holes(0));
+const some = (yes: boolean): (string | undefined)[] => (yes ? new Array<string>(2) : []);
+console.log(some(true).length, some(false));
+function f(): (number | string)[] {
+  const once = [1, 2];
+  return once satisfies (number | string)[];
+}
+console.log(f());

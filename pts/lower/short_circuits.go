@@ -372,11 +372,30 @@ func (l *lowerer) mayCopyKept(x ir.Expr, members []ir.Type, target ir.Type, node
 // tsc narrowed (isNarrowedDynamic), whose members are found at run time.
 func (l *lowerer) keepsOtherArray(node *ast.Node) bool {
 	node = skipParensAndSatisfies(node)
-	if !isFallback(node) || !l.checker.IsArrayType(l.typeAt(node)) || !l.takesArrayItself(node) {
+	if !isFallback(node) {
 		return false
 	}
-	whole, ok := l.irTypeOrNone(l.typeAt(node), node).(*ir.Array)
-	return ok && (l.isOtherArray(node.AsBinaryExpression().Left, whole) || l.isOtherArray(node.AsBinaryExpression().Right, whole))
+	t := l.typeAt(node)
+	if isFallbackLeft(node) { // `cs ?? bs` in `cs ?? bs ?? as`, whose undefined the next one replaces
+		t = l.checker.GetNonNullableType(t)
+	}
+	if !l.checker.IsArrayType(t) || !l.takesArrayItself(node) {
+		return false
+	}
+	whole, ok := l.irTypeOrNone(t, node).(*ir.Array)
+	if !ok {
+		return false
+	}
+	converts := l.readsElements(node)
+	return l.isOtherArray(node.AsBinaryExpression().Left, whole, converts) || l.isOtherArray(node.AsBinaryExpression().Right, whole, converts)
+}
+
+// isFallbackLeft reports whether node is the left operand of a `||` or `??` expression.
+func isFallbackLeft(node *ast.Node) bool {
+	for node.Parent.Kind == ast.KindParenthesizedExpression || node.Parent.Kind == ast.KindSatisfiesExpression {
+		node = node.Parent
+	}
+	return isFallback(node.Parent) && node.Parent.AsBinaryExpression().Left == node
 }
 
 // isFallback reports whether node is a `||` or `??` expression.
@@ -385,8 +404,10 @@ func isFallback(node *ast.Node) bool {
 }
 
 // isOtherArray reports whether the value of operand may be an array of another type than
-// whole that something else may hold.
-func (l *lowerer) isOtherArray(operand *ast.Node, whole *ir.Array) bool {
+// whole that something else may hold, and whose elements, if the place converts them, go as
+// whole's without a copy: the writes to one that converts by a copy (a `Sub[]` in a
+// `Base[][]`) would be lost.
+func (l *lowerer) isOtherArray(operand *ast.Node, whole *ir.Array, converts bool) bool {
 	if l.keepsOtherArray(operand) {
 		return true
 	}
@@ -394,8 +415,8 @@ func (l *lowerer) isOtherArray(operand *ast.Node, whole *ir.Array) bool {
 	if !l.checker.IsArrayType(t) || l.isNewArray(operand) {
 		return false
 	}
-	array := l.irTypeOrNone(t, operand)
-	return array != nil && array != whole
+	array, ok := l.irTypeOrNone(t, operand).(*ir.Array)
+	return ok && array != whole && (!converts || takenAsItIs(array.Elem, whole.Elem))
 }
 
 // takesArrayItself reports whether the place of node's value, or of the `||` and `??` around
@@ -403,9 +424,7 @@ func (l *lowerer) isOtherArray(operand *ast.Node, whole *ir.Array) bool {
 // one that only reads it there: a loop, a spread, an array pattern, an element, its length,
 // a method (isArrayRead), or a library function (readsArgument).
 func (l *lowerer) takesArrayItself(node *ast.Node) bool {
-	for node.Parent.Kind == ast.KindParenthesizedExpression || node.Parent.Kind == ast.KindSatisfiesExpression || isFallback(node.Parent) {
-		node = node.Parent
-	}
+	node = outermostFallback(node)
 	switch parent := node.Parent; {
 	case isArrayRead(node):
 		return parent.Kind != ast.KindPropertyAccessExpression || parent.Parent.Kind != ast.KindCallExpression || parent.Parent.Expression() != parent || l.isDynamicArrayRead(parent)
@@ -429,6 +448,24 @@ func (l *lowerer) takesArrayItself(node *ast.Node) bool {
 		return l.isTruthTested(node) // so does `?:`
 	}
 	return l.isTruthTested(node) || l.placeHolds(node, ir.Value)
+}
+
+// outermostFallback is node with the parentheses, `satisfies`, `||` and `??` around it.
+func outermostFallback(node *ast.Node) *ast.Node {
+	for node.Parent.Kind == ast.KindParenthesizedExpression || node.Parent.Kind == ast.KindSatisfiesExpression || isFallback(node.Parent) {
+		node = node.Parent
+	}
+	return node
+}
+
+// readsElements reports whether the place of node's value, or of the `||` and `??` around it,
+// which takes an array of any type (takesArrayItself), reads its elements as the elements of
+// one type: not its length, whether it is truthy, or a place for any value.
+func (l *lowerer) readsElements(node *ast.Node) bool {
+	node = outermostFallback(node)
+	parent := node.Parent
+	return isArrayRead(node) && !(parent.Kind == ast.KindPropertyAccessExpression && parent.Name().Text() == "length") || isDestructuringSource(node) ||
+		(parent.Kind == ast.KindCallExpression || parent.Kind == ast.KindNewExpression) && l.readsArgument(parent, node)
 }
 
 // readsArgument reports whether call, a call or a `new`, is one of a library function that
@@ -587,55 +624,65 @@ type instanceSymbol struct {
 
 // keptFalsyTypes are the types of the falsy values that symbol, a variable of a generic
 // instance, may hold though its type there leaves them out: tsc takes a T to be never falsy
-// in `const s = v && show(v)` for a `v: T | undefined`, though a T that is a number may be 0.
+// in `const s = v && show(v)` for a `v: T | undefined`, though a T that is a number may be 0
+// and one that holds null may be null.
 // The variable's type holds them too (bindingType), and its reads check them (narrowed).
 func (l *lowerer) keptFalsyTypes(symbol *ast.Symbol) []ir.Type {
 	if !l.inInstance() || symbol == nil || symbol.ValueDeclaration == nil || symbol.ValueDeclaration.Kind != ast.KindVariableDeclaration {
 		return nil
 	}
 	key := instanceSymbol{l.subst, symbol}
-	if kept, ok := l.keptBySymbol[key]; ok {
-		return kept
+	kept, ok := l.keptBySymbol[key]
+	if !ok {
+		kept = l.keptFalsyTypesOf(symbol, map[*ast.Symbol]bool{})
+		l.keptBySymbol[key] = kept
 	}
-	l.keptBySymbol[key] = nil // for a variable written through itself
+	return kept
+}
+
+// keptFalsyTypesOf is keptFalsyTypes without what the variables in seen, whose types are
+// being found, are written with.
+func (l *lowerer) keptFalsyTypesOf(symbol *ast.Symbol, seen map[*ast.Symbol]bool) []ir.Type {
+	if seen[symbol] || symbol == nil || symbol.ValueDeclaration == nil || symbol.ValueDeclaration.Kind != ast.KindVariableDeclaration {
+		return nil
+	}
+	seen[symbol] = true
 	declared := l.irTypeOrNone(l.typeOfSymbol(symbol), symbol.ValueDeclaration)
-	var kept []ir.Type
-	var collect func(value *ast.Node)
-	collect = func(value *ast.Node) {
+	if declared == nil || declared == ir.Value {
+		return nil
+	}
+	var keptBy func(value *ast.Node) []ir.Type
+	keptBy = func(value *ast.Node) []ir.Type {
 		value = skipParensAndSatisfies(value)
 		switch value.Kind {
 		case ast.KindIdentifier:
-			kept = append(kept, l.keptFalsyTypes(l.target(value))...)
+			return l.keptFalsyTypesOf(l.target(value), seen)
 		case ast.KindConditionalExpression:
-			collect(value.AsConditionalExpression().WhenTrue)
-			collect(value.AsConditionalExpression().WhenFalse)
+			return append(keptBy(value.AsConditionalExpression().WhenTrue), keptBy(value.AsConditionalExpression().WhenFalse)...)
 		case ast.KindBinaryExpression:
-			switch binary := value.AsBinaryExpression(); binary.OperatorToken.Kind {
+			binary := value.AsBinaryExpression()
+			switch binary.OperatorToken.Kind {
 			case ast.KindAmpersandAmpersandToken:
 				left := l.irTypeOrNone(l.typeAt(binary.Left), binary.Left)
-				members := []ir.Type{left}
+				falsy := []ir.Type{left}
 				if u, ok := left.(*ir.Union); ok {
-					members = slices.Clone(u.Members)
+					falsy = slices.Clone(u.Members)
 				}
-				kept = append(kept, slices.DeleteFunc(members, func(m ir.Type) bool { return m == nil || m == ir.Value || neverFalsy(m) || isNullish(m) })...)
-				collect(binary.Left)
-				collect(binary.Right)
-			case ast.KindQuestionQuestionToken: // `(v && show(v)) ?? "none"` is v's 0
-				collect(binary.Left)
-				collect(binary.Right)
+				falsy = slices.DeleteFunc(falsy, func(m ir.Type) bool { return m == nil || m == ir.Value || neverFalsy(m) })
+				return slices.Concat(falsy, keptBy(binary.Left), keptBy(binary.Right))
+			case ast.KindQuestionQuestionToken: // `(v && show(v)) ?? "none"` is v's 0, not its null
+				return append(slices.DeleteFunc(keptBy(binary.Left), isNullish), keptBy(binary.Right)...)
 			case ast.KindBarBarToken, ast.KindCommaToken:
-				collect(binary.Right)
+				return keptBy(binary.Right)
 			}
 		}
+		return nil
 	}
-	if declared != nil && declared != ir.Value {
-		for _, value := range l.writtenValues(symbol) {
-			collect(value)
-		}
+	var kept []ir.Type
+	for _, value := range l.writtenValues(symbol) {
+		kept = append(kept, keptBy(value)...)
 	}
-	kept = slices.DeleteFunc(kept, func(m ir.Type) bool { return holdsMember(declared, m) })
-	l.keptBySymbol[key] = kept
-	return kept
+	return slices.DeleteFunc(kept, func(m ir.Type) bool { return holdsMember(declared, m) })
 }
 
 // keptRead is x, what a variable that may hold a falsy value of the types kept holds

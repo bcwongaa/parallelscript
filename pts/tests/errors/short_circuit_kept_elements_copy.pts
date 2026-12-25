@@ -1,0 +1,27 @@
+// The elements of an array that `??` keeps would have to be copied to be of the whole's
+// element type where they hold an array, map or set of another type, or a number where a
+// `number | null` goes; a write to one would be lost (D-094, D-246, H19c review 8).
+class Base { constructor(public a: number) {} }
+class Sub extends Base { b = 1; }
+interface Group { n: number; items: Sub[] }
+interface AnyGroup { n: number; items: Base[] }
+const groups: Group[] = [{ n: 0, items: [] }];
+const others: AnyGroup[] = [];
+const rows: Sub[][] = [[]];
+const otherRows: Base[][] = [];
+const maps: Map<string, Sub>[] = [];
+const otherMaps: Map<string, Base>[] = [];
+interface Config { path: string; retries: number }
+interface Loose { path: string; retries: number | null }
+const configs: Config[] = [{ path: "p", retries: 2 }];
+const loose: Loose[] = [];
+const kept = <T>(list: T[]): T[] | undefined => list;
+for (const group of kept(groups) ?? others) group.n++;
+for (const row of kept(rows) ?? otherRows) row.push(new Base(1));
+(kept(maps) ?? otherMaps).forEach((map) => map.set("a", new Base(1)));
+(kept(configs) ?? loose).forEach((config) => { config.path += "!"; });
+
+// error: short_circuit_kept_elements_copy.pts:19:21 - error PTS1001: using a {items: Sub[]; n: number}[] as a {items: Base[]; n: number}[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:20:19 - error PTS1001: using a Sub[][] as a Base[][] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:21:2 - error PTS1001: using a Map<string, Sub>[] as a Map<string, Base>[] where it may be changed or kept
+// error: short_circuit_kept_elements_copy.pts:22:2 - error PTS1001: using a {path: string; retries: number}[] as a {path: string; retries: null | number}[] where it may be changed or kept

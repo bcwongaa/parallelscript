@@ -1,0 +1,23 @@
+// A number literal next to an integer that may be missing must be a value of the integer type:
+// tsc takes `i32 | 1.5 | undefined` to be `i32 | undefined`, and the fraction was cut silently
+// (H19c review 8).
+const counts = new Map<string, i32>();
+const free = counts.size === 0;
+const rate = counts.get("a") ?? (free ? 1.5 : null);
+const share = free ? 0.5 : counts.get("a");
+const small = new Map<string, u8>();
+const level = free ? 300 : small.get("a");
+function first(list: i32[]) {
+  if (list.length === 0) return -0.25;
+  return counts.get("a");
+}
+const half = 2.5;
+const bound = { limit: free ? half : counts.get("b") };
+const fits = free ? -7 : counts.get("a");
+const nested = counts.get("a") ?? (free ? 3 : undefined);
+
+// error: integer_union_literals.pts:6:33 - error PTS2002: 1.5 is not an integer, so it can't be an i32; write `as i32` to convert it
+// error: integer_union_literals.pts:7:22 - error PTS2002: 0.5 is not an integer, so it can't be an i32; write `as i32` to convert it
+// error: integer_union_literals.pts:9:22 - error PTS2002: 300 doesn't fit in u8 (0 to 255)
+// error: integer_union_literals.pts:11:33 - error PTS2002: -0.25 is not an integer, so it can't be an i32; write `as i32` to convert it
+// error: integer_union_literals.pts:15:31 - error PTS2002: 2.5 is not an integer, so it can't be an i32; write `as i32` to convert it

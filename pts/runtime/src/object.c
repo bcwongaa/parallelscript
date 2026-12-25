@@ -438,7 +438,9 @@ pts_value pts_optional_get_slow(const pts_object *object, pts_site *site, const 
     if (check != NULL && !pts_check_implies(pts_check_declared(accessor->result, accessor->check), check)) {
       return optional_converted(type, name, check, accessor->result, accessor->check, pts_call_getter(accessor->function, accessor->result, (pts_object *)object));
     }
-    cache_accessor(site, type, getter);
+    if (accessor->result == PTS_FIELD_VALUE) { /* what the site's fast path takes a getter to return */
+      cache_accessor(site, type, getter);
+    }
     return pts_call_getter(accessor->function, accessor->result, (pts_object *)object);
   }
   /* An object type that leaves the property out implies it (D-072), so a field here may be of any declared type. */

@@ -95,3 +95,31 @@ bare(1, (n) => "n" + n);
 bare("", (s) => s + s);
 bare(false, () => "b");
 bare(ann, (u) => u.name);
+
+class Cache<V> {
+  items = new Map<string, V>();
+  label(key: string, show: (value: V) => string): string {
+    const value = this.items.get(key);
+    const text = value && show(value);
+    return text ? text : "miss";
+  }
+}
+const users = new Cache<User | null>();
+users.items.set("a", null);
+users.items.set("b", ann);
+console.log(users.label("a", (u) => u!.name), users.label("b", (u) => u!.name), users.label("c", (u) => u!.name));
+
+function own<T>(value: T, f: (value: T) => string): void {
+  let text = value && f(value);
+  let copy = text;
+  text = copy;
+  copy = text;
+  const name = (value && f(value)) ?? "none";
+  console.log(text, copy, name, name === "none", text ? "t" : "f");
+}
+own<User | null>(null, (u) => u!.name);
+own<User | null>(ann, (u) => u!.name);
+own<string | undefined>(undefined, (s) => s!);
+own<string | undefined>("", (s) => s!);
+own<number | null>(0, (n) => "n" + n);
+own<boolean | undefined>(false, () => "b");

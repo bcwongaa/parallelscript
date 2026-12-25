@@ -1105,6 +1105,9 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 	case value.Type() == ir.Value:
 		return l.dynamicConversion(value, target, node)
 	case isUnion(target):
+		if l.cutsLiteral(value.Type(), target.(*ir.Union), node) {
+			return nil
+		}
 		if widened := l.widenNumber(value, target.(*ir.Union)); widened != nil {
 			return widened
 		}
@@ -1119,6 +1122,8 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 		return &ir.FromUnion{X: value, To: target} // `Dog | Bird` as an Animal
 	case isEmptyArrayLiteral(value) && isArray(target):
 		return &ir.NewArray{Array: target.(*ir.Array)} // `[]` nested in a literal, typed never[], fits any array type
+	case isArrayOfLength(value) && isArray(target):
+		return &ir.NewArray{Array: target.(*ir.Array), Length: value.(*ir.NewArray).Length} // `new Array<string>(n)` as a `(string | undefined)[]`
 	case isDynamicArray(value.Type()) && isArray(target):
 		return l.dynamicConversion(box(value), target, node) // an any[] (`new Array(n).fill(0)`, `Array.from(…, () => [])`) copied and checked, as dynamic data is (D-071)
 	case (isArray(value.Type()) || isTuple(value.Type())) && isArray(target) && (l.isNewArray(node) || l.isReadOnlyArgument(node) || l.isFlattened(node)) && !l.copiesInstanceElements(target, node):
@@ -1150,6 +1155,42 @@ func (l *lowerer) widenNumber(value ir.Expr, u *ir.Union) ir.Expr {
 	ref := &ir.LocalRef{Local: tmp}
 	number := &ir.ToUnion{X: &ir.Convert{X: fromUnion(ref, from), To: to}, To: u}
 	return &ir.Bind{Local: tmp, Value: value, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: fromUnion(ref, u), Else: number}}
+}
+
+// cutsLiteral reports, at node, the number literal that its value, of type from, may be and
+// that the integer member of u doesn't hold, if there is one. tsc takes `i32 | 1.5` to be i32,
+// as it takes `number | 1.5` to be number, so the semantic pass doesn't see the conversion in
+// `rates.get(k) ?? (free ? 1.5 : undefined)`.
+func (l *lowerer) cutsLiteral(from ir.Type, u *ir.Union, node *ast.Node) bool {
+	to := numericMember(u)
+	if from != ir.Number && numericMember(from) != ir.Number || to == nil || !ir.IsInteger(to) {
+		return false
+	}
+	n := integerOf(to)
+	for _, member := range l.typeAt(node).Distributed() {
+		if member.Flags()&checker.TypeFlagsNumberLiteral == 0 {
+			continue
+		}
+		switch value := member.AsLiteralType().Value().(jsnum.Number); {
+		case float64(value) != math.Trunc(float64(value)):
+			l.report(diagnostic.At(node, diagnostic.NumericLiteral, "%s is not an integer, so it can't be %s; write `as %s` to convert it", value, check.WithArticle(n), n))
+			return true
+		case float64(value) < float64(n.Min()) || float64(value) > float64(n.Max()):
+			l.report(diagnostic.At(node, diagnostic.NumericLiteral, "%s doesn't fit in %s (%d to %d)", value, n, n.Min(), n.Max()))
+			return true
+		}
+	}
+	return false
+}
+
+// integerOf is the semantic pass's type for t, an integer type.
+func integerOf(t ir.Type) check.Numeric {
+	for n, numeric := range numericTypes {
+		if numeric == t {
+			return n
+		}
+	}
+	panic(fmt.Sprintf("lower: %s is not a numeric type", t))
 }
 
 // numericMember is the one numeric member of t, a union, or nil.
@@ -3737,14 +3778,14 @@ func (l *lowerer) increment(node *ast.Node, operand *ast.Node, operator ast.Kind
 // that a `&&` kept is NaN (D-246), or a TypeError where n has none.
 func (l *lowerer) unionIncrement(target place, n ir.Type, operand *ast.Node, op ir.BinaryOp, postfix, discarded bool) ir.Expr {
 	read := target.read()
-	if n != ir.Number || !l.mayHaveChanged(operand) && !l.isLooseIdentifier(operand) { // else what it holds now, whatever tsc narrowed it to
+	if ir.IsInteger(n) || !l.mayHaveChanged(operand) && !l.isLooseIdentifier(operand) { // else what it holds now, whatever tsc narrowed it to
 		read = l.narrowed(operand, read)
 	}
 	switch {
 	case read == nil:
 		return nil
-	case n == ir.Number:
-		read = toNumber(read)
+	case !ir.IsInteger(n):
+		read = l.convert(toNumber(read), n, operand)
 	case read.Type() != n:
 		if read = l.checkedConversion(read, n, operand); read == nil {
 			return nil
@@ -4017,6 +4058,9 @@ func (l *lowerer) sameTypeOf(node, a, b *ast.Node, x, y ir.Expr, deadX, deadY bo
 	}
 	if !deadX && !deadY && (isUnion(x.Type()) || isUnion(y.Type())) { // an undefined that a `&&` in an operand kept, where node's place takes it
 		t := l.irTypeOrNone(l.typeAt(node), node)
+		if t != nil {
+			t = l.operatorType(l.typeAt(node), node) // `c ? u && u.count : 2.5` is a number
+		}
 		for _, pair := range [2][2]ir.Expr{{x, y}, {y, x}} { // `c ? new Map() : u && u.m` is a Map<any, any> to tsc, though it is made as u.m's type
 			if u, ok := pair[1].Type().(*ir.Union); ok && l.withoutUndefined(u) == pair[0].Type() {
 				t = pair[0].Type()

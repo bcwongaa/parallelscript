@@ -557,7 +557,8 @@ func (l *lowerer) isElementRead(node *ast.Node) bool {
 	if l.decidingLooseness > 0 && node.Kind == ast.KindElementAccessExpression && l.checker.PtsCouldContainTypeVariables(l.checker.GetTypeAtLocation(node.Expression())) {
 		return true
 	}
-	return l.isArrayElement(node) || l.isTypedArrayElement(node) || l.isStringElement(node) || l.isRecordElement(node)
+	return l.isArrayElement(node) || l.isTypedArrayElement(node) || l.isStringElement(node) || l.isRecordElement(node) ||
+		node.Kind == ast.KindElementAccessExpression && l.keepsOtherArray(node.Expression()) // `(subs ?? bases)[0]`, an array read as a dynamic value
 }
 
 // mayHoldUndefined reports whether a type has undefined among its values, or may hold

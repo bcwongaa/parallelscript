@@ -86,3 +86,10 @@ if (tally.hits !== undefined) {
   const before = tally.hits++;
   console.log(before, tally.hits);
 }
+let turned: number | (() => number) = 1;
+const turn = (): void => { turned = () => 1; };
+if (typeof turned === "number") {
+  turn();
+  turned++;
+  console.log(turned);
+}

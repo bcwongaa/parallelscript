@@ -254,7 +254,13 @@ func isArrayLiteral(x ir.Expr) bool {
 // isEmptyArrayLiteral reports whether x is the array of a literal without elements.
 func isEmptyArrayLiteral(x ir.Expr) bool {
 	literal, ok := x.(*ir.NewArray)
-	return ok && len(literal.Elems) == 0
+	return ok && len(literal.Elems) == 0 && literal.Length == nil // a `new Array(n)` has n
+}
+
+// isArrayOfLength reports whether x is a `new Array(n)`.
+func isArrayOfLength(x ir.Expr) bool {
+	made, ok := x.(*ir.NewArray)
+	return ok && made.Length != nil
 }
 
 // isArrayElement reports whether node is a[i] for an array a.
@@ -1713,10 +1719,11 @@ func (l *lowerer) onlyUseOfConst(symbol *ast.Symbol) *ast.Node {
 // the last one changed (D-094, C448).
 func (l *lowerer) arrayTypeOfOnlyUse(symbol *ast.Symbol) ir.Type {
 	use := l.onlyUseOfConst(symbol)
-	if use == nil || use.Parent.Kind == ast.KindShorthandPropertyAssignment || !l.isNewArray(symbol.ValueDeclaration.Initializer()) {
+	if use == nil || use.Parent.Kind == ast.KindShorthandPropertyAssignment || !l.isNewArray(symbol.ValueDeclaration.Initializer()) ||
+		ast.WalkUpParenthesizedExpressions(use.Parent).Kind == ast.KindSatisfiesExpression { // whose value has the array's own type
 		return nil
 	}
-	contextual := l.contextualType(use)
+	contextual := l.contextualType(outermostFallback(use)) // `ints ?? once` alone asks for nothing: tsc's context there is the type of ints
 	if contextual == nil {
 		return nil
 	}

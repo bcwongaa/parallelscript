@@ -363,7 +363,7 @@ func (c *pass) switchStatement(node *ast.Node) {
 func (c *pass) requireConvertible(node *ast.Node, from Numeric, target Numeric) {
 	if !numeric.ImplicitlyConvertible(from, target) {
 		c.report(node, diagnostic.NumericConversion,
-			"%s doesn't convert to %s implicitly because the value could change; write `as %s` to convert it", withArticle(from), target, target)
+			"%s doesn't convert to %s implicitly because the value could change; write `as %s` to convert it", WithArticle(from), target, target)
 	}
 }
 
@@ -509,7 +509,7 @@ func (c *pass) literal(literal *ast.Node, at *ast.Node, negated bool, expected *
 	}
 	value, ok := numeric.IntegerLiteralValue(literal)
 	if !ok {
-		c.report(at, diagnostic.NumericLiteral, "%s is not an integer, so it can't be %s; write `as %s` to convert it", scanner.GetTextOfNode(literal), withArticle(*expected), *expected)
+		c.report(at, diagnostic.NumericLiteral, "%s is not an integer, so it can't be %s; write `as %s` to convert it", scanner.GetTextOfNode(literal), WithArticle(*expected), *expected)
 		return *expected
 	}
 	if text := scanner.GetTextOfNode(literal); hasDecimalPoint(text) {
@@ -534,14 +534,14 @@ func hasDecimalPoint(text string) bool {
 // an integer: `seven / 2.0` with `seven: int` would divide as integers (D-170).
 func (c *pass) reportDecimalPoint(at *ast.Node, text string, value *big.Int, expected Numeric) {
 	if parent := ast.WalkUpParenthesizedExpressions(at.Parent); parent != nil && ast.IsBinaryExpression(parent) && numeric.IsArithmetic(parent.AsBinaryExpression().OperatorToken.Kind) {
-		c.report(at, diagnostic.NumericLiteral, "%s has a decimal point, but the other operand makes it %s here, so the arithmetic is %s arithmetic: write %s for that, or convert the other operand with `as number` for number arithmetic", text, withArticle(expected), expected, value)
+		c.report(at, diagnostic.NumericLiteral, "%s has a decimal point, but the other operand makes it %s here, so the arithmetic is %s arithmetic: write %s for that, or convert the other operand with `as number` for number arithmetic", text, WithArticle(expected), expected, value)
 		return
 	}
-	c.report(at, diagnostic.NumericLiteral, "%s has a decimal point, so it can't be %s; write %s", text, withArticle(expected), value)
+	c.report(at, diagnostic.NumericLiteral, "%s has a decimal point, so it can't be %s; write %s", text, WithArticle(expected), value)
 }
 
-// withArticle is "an int", "a u8", "a number", ….
-func withArticle(n Numeric) string {
+// WithArticle is "an int", "a u8", "a number", ….
+func WithArticle(n Numeric) string {
 	if name := n.String(); name[0] == 'u' || name[0] == 'n' {
 		return "a " + name
 	}

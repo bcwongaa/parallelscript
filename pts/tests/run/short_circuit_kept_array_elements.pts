@@ -1,0 +1,65 @@
+// The elements of an array of a narrower type that `??` or `||` keeps are the array's own:
+// what writes change in one is seen in the array, and one that isn't there is undefined where
+// it is tested (D-094, D-246; H19c review 8).
+interface Leaf { value: number; note?: string | number }
+interface Named { value: number; note: string }
+class Shape { constructor(public size: number) {} grow(): void { this.size++; } }
+class Square extends Shape { side = 2; }
+class Tile extends Square { color = "red"; }
+const named: Named[] = [{ value: 1, note: "a" }, { value: 2, note: "b" }];
+const leaves: Leaf[] = [];
+const squares: Square[] = [new Square(1), new Square(5)];
+const shapes: Shape[] = [];
+const maybeNamed = (yes: boolean): Named[] | undefined => (yes ? named : undefined);
+const maybeSquares = (yes: boolean): Square[] | null => (yes ? squares : null);
+
+for (const leaf of maybeNamed(true) ?? leaves) leaf.value += 10;
+(maybeNamed(true) ?? leaves)[1].value++;
+(maybeNamed(true) ?? leaves).forEach((leaf) => { leaf.value *= 2; });
+const last = (maybeNamed(true) || leaves).filter((leaf) => leaf.value > 22)[0];
+last.value = 0;
+const [first] = maybeNamed(true) ?? leaves;
+first.value--;
+console.log(named, (maybeNamed(true) ?? leaves)[0] === (maybeNamed(true) ?? leaves)[0]);
+for (const shape of maybeSquares(true) ?? shapes) shape.grow();
+const found = (maybeSquares(true) ?? shapes).find((shape) => shape.size > 5);
+if (found) found.size = 50;
+const sizes = new Map<Shape, number>();
+for (const shape of maybeSquares(true) ?? shapes) sizes.set(shape, shape.size);
+console.log(squares, (maybeSquares(true) ?? shapes).map((shape) => sizes.get(shape)));
+
+function describe(yes: boolean, i: number): string {
+  const shape = (maybeSquares(yes) ?? shapes)[i];
+  if (!shape) return "none";
+  return "size " + shape.size;
+}
+console.log(describe(true, 1), describe(true, 2), describe(false, 0));
+for (let i = 0; ; i++) {
+  const leaf = (maybeNamed(true) ?? leaves)[i];
+  if (leaf === undefined) break;
+  console.log(i, leaf.value);
+}
+console.log((maybeSquares(true) ?? shapes)[(maybeSquares(true) ?? shapes).length - 1]?.size, (maybeSquares(false) ?? shapes)[0]?.size);
+
+const tiles = (): Tile[] | undefined => undefined;
+for (const shape of tiles() ?? maybeSquares(true) ?? shapes) console.log(shape.size);
+console.log((tiles() ?? maybeSquares(true) ?? shapes).length, ((tiles() || maybeSquares(false)) ?? shapes).length);
+
+const rows: Square[][] = [[new Square(3)]];
+const maybeRows = (): Square[][] | undefined => rows;
+const others: Shape[][] = [];
+console.log((maybeRows() ?? others).length, (maybeRows() ?? others) === rows, maybeRows() ?? others ? "rows" : "none", maybeRows() ?? others);
+
+// A property the whole's elements declare optional reads a getter's or a field's value.
+class Counter { value = 1; get note(): string { return "n" + this.value; } }
+class Gauge { value = 1; reads = 0; get note(): number { return ++this.reads; } }
+const counters = [new Counter(), new Counter()];
+const gauges = [new Gauge()];
+const maybeCounters = (yes: boolean): Counter[] | undefined => (yes ? counters : undefined);
+const maybeGauges = (yes: boolean): Gauge[] | undefined => (yes ? gauges : undefined);
+const readable: { value: number; readonly note?: string | number }[] = [];
+for (let i = 0; i < 3; i++) {
+  for (const counter of maybeCounters(true) ?? readable) { counter.value++; console.log(counter.note); }
+  (maybeGauges(true) ?? readable).forEach((gauge) => { gauge.value *= 2; console.log(gauge.note, gauge.value); });
+}
+console.log(counters, gauges, (maybeGauges(true) ?? readable)[0] === gauges[0]);

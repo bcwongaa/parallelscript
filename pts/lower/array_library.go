@@ -363,11 +363,16 @@ func (l *lowerer) arrayIteration(node *ast.Node) (x ir.Expr, ok bool) {
 	if array == nil {
 		return nil, true
 	}
-	switch callee.Name().Text() {
-	case "keys":
-		return &ir.ArrayCall{Op: ir.ArrayKeys, Args: []ir.Expr{array}}, true
-	case "values":
+	name := callee.Name().Text()
+	if name == "values" {
 		return array, true
+	}
+	if isUnion(array.Type()) { // `(xs ?? ys).entries()`, whose types tsc doesn't reduce to one
+		l.notSupportedYet(node, fmt.Sprintf("iterating `.%s()` of %s is", name, array.Type()))
+		return nil, true
+	}
+	if name == "keys" {
+		return &ir.ArrayCall{Op: ir.ArrayKeys, Args: []ir.Expr{array}}, true
 	}
 	return &ir.Call{Func: l.entriesHelper(array.Type().(*ir.Array), node), Args: []ir.Expr{array}}, true
 }

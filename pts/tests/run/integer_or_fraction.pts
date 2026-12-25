@@ -1,5 +1,5 @@
 // A fraction next to an integer that may be missing makes a number wherever the operator is: on a
-// record's element, and around an await or a yield in either branch (H19c review 7, D-246).
+// record's element, and around an await or a yield in either branch (H19c reviews 7 and 8, D-246).
 const counts: Record<string, i32> = { a: 7 as i32, z: 0 as i32 };
 console.log(counts["b"] ?? 1.5, counts["a"] ?? 1.5, counts.b ?? 2.5, counts["b"] || 1.5, counts["z"] || 2.5);
 const missing = counts["b"] ?? 1.5;
@@ -33,3 +33,44 @@ steps.next();
 steps.next(1.5);
 steps.next(2.5);
 steps.next(3.5);
+
+// An array of numbers next to one of integers: each is sorted as what it holds.
+const tallies: i32[] = [3, 1, 2];
+const maybeTallies = (yes: boolean): i32[] | undefined => (yes ? tallies : undefined);
+const shares: number[] = [2.5, 0.5];
+for (const yes of [true, false]) {
+  console.log((maybeTallies(yes) ?? shares).toSorted(), (maybeTallies(yes) ?? shares).toReversed(), Math.max(...(maybeTallies(yes) ?? shares)));
+}
+function sorted(list: u8[] | undefined): number[] {
+  const spare: number[] = [1.5, 0.25];
+  return (list ?? spare).toSorted((a, b) => a - b);
+}
+console.log(sorted([200, 100]), sorted(undefined));
+
+// An f32 that became a string counts to NaN; one that is still a number is rounded to f32.
+let volume: f32 | string = 0.1 as f32;
+const rename = (): void => { volume = "x"; };
+const lower = (): void => { volume = 2.5 as f32; };
+if (typeof volume === "number") {
+  rename();
+  volume++;
+}
+console.log(volume);
+if (typeof volume === "number") {
+  lower();
+  volume--;
+}
+console.log(volume);
+
+// A fraction in the other branch of a `?:` whose first is an integer that a `&&` may leave out.
+interface Stock { count: i32 }
+const stocks: Stock[] = [{ count: 7 as i32 }];
+const stock = stocks[0];
+const absent = stocks[9];
+const halved = no ? stock && stock.count : 2.5;
+const halvedOrMissing: number | undefined = no ? absent && absent.count : 2.5;
+const counted: number | undefined = no ? 2.5 : absent && absent.count;
+const half = (whole: boolean): number | undefined => (whole ? stock && stock.count : 0.5);
+console.log(halved, halvedOrMissing, counted, half(true), half(false), (no ? 1 : stock && stock.count) + 0.5);
+const parts: { size?: number } = { size: no ? stock && stock.count : 1.25 };
+console.log(parts.size, `${no ? stock && stock.count : 1.5}`);
