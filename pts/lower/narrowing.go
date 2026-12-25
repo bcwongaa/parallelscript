@@ -156,6 +156,12 @@ func (l *lowerer) use(subst *substitution) {
 
 // useFrom records that u makes or finds the instance of subst.
 func (l *lowerer) useFrom(subst *substitution, u use) {
+	if l.quiet > 0 {
+		prevUsed, prevOwn, prevUsers := subst.used, subst.ownUse, slices.Clone(subst.users)
+		l.onQuietUndo(func() {
+			subst.used, subst.ownUse, subst.users = prevUsed, prevOwn, prevUsers
+		})
+	}
 	subst.used = true
 	if subst.ownUse {
 		return // the program's own: what else uses it doesn't matter

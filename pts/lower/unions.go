@@ -78,7 +78,11 @@ func (l *lowerer) isUninhabited(t *checker.Type) bool {
 // dynamic (D-089). ok is false outside unions.
 func (l *lowerer) recurring() (t ir.Type, ok bool) {
 	for u := range l.unionsInProgress {
-		l.recursiveUnions[u] = true
+		if !l.recursiveUnions[u] {
+			uu := u
+			l.recursiveUnions[uu] = true
+			l.onQuietUndo(func() { delete(l.recursiveUnions, uu) })
+		}
 	}
 	return ir.Value, len(l.unionsInProgress) > 0
 }
@@ -99,6 +103,7 @@ func (l *lowerer) unionOf(members []ir.Type) *ir.Union {
 	slices.SortStableFunc(sorted, func(a, b ir.Type) int { return strings.Compare(a.String(), b.String()) })
 	u := &ir.Union{Members: sorted}
 	l.unions = append(l.unions, u)
+	l.onQuietUndo(func() { l.unions = l.unions[:len(l.unions)-1] })
 	return u
 }
 
@@ -706,9 +711,32 @@ func (l *lowerer) singleUseConstFreshHere(node *ast.Node) *ast.Node {
 	return nil
 }
 
+// isPrimitiveOrNullishType reports whether t can only hold primitive, null, or undefined
+// values (never an array, tuple, object, or dynamic any/unknown).
+func isPrimitiveOrNullishType(t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	const safe = checker.TypeFlagsStringLike | checker.TypeFlagsNumberLike |
+		checker.TypeFlagsBooleanLike | checker.TypeFlagsVoid |
+		checker.TypeFlagsUndefined | checker.TypeFlagsNull |
+		checker.TypeFlagsNever | checker.TypeFlagsBigIntLike |
+		checker.TypeFlagsESSymbolLike
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		members := t.Types()
+		for _, m := range members {
+			if !isPrimitiveOrNullishType(m) {
+				return false
+			}
+		}
+		return len(members) > 0
+	}
+	return t.Flags()&safe != 0
+}
+
 // isNewNullableArray reports whether node evaluates only to freshly created arrays (never
-// an aliased/kept array) or null/undefined, e.g. `(flag ? [new Sub()] : null)` or
-// `(xs.length > 0 ? xs.slice() : null)`.
+// an aliased/kept array) or non-array primitive/nullish values, e.g. `(flag ? [new Sub()] : null)`
+// or `(flag ? [new Sub()] : false)`.
 func (l *lowerer) isNewNullableArray(node *ast.Node) bool {
 	if node == nil {
 		return false
@@ -723,10 +751,21 @@ func (l *lowerer) isNewNullableArray(node *ast.Node) bool {
 		break
 	}
 	switch node.Kind {
-	case ast.KindNullKeyword, ast.KindVoidExpression:
+	case ast.KindNullKeyword, ast.KindVoidExpression, ast.KindFalseKeyword, ast.KindTrueKeyword,
+		ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression, ast.KindBigIntLiteral, ast.KindTypeOfExpression:
 		return true
+	case ast.KindPrefixUnaryExpression:
+		switch node.AsPrefixUnaryExpression().Operator {
+		case ast.KindExclamationToken, ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken:
+			return true
+		}
+		return false
 	case ast.KindIdentifier:
 		if isUndefined(node) {
+			return true
+		}
+		if sym := l.valueSymbolAt(node); sym != nil && isPrimitiveOrNullishType(l.typeOfSymbol(sym)) {
 			return true
 		}
 		if init := l.singleUseConstFreshHere(node); init != nil {
@@ -738,8 +777,20 @@ func (l *lowerer) isNewNullableArray(node *ast.Node) bool {
 		return l.isNewNullableArray(cond.WhenTrue) && l.isNewNullableArray(cond.WhenFalse)
 	case ast.KindBinaryExpression:
 		b := node.AsBinaryExpression()
-		if b.OperatorToken.Kind == ast.KindQuestionQuestionToken || b.OperatorToken.Kind == ast.KindBarBarToken {
+		switch b.OperatorToken.Kind {
+		case ast.KindQuestionQuestionToken, ast.KindBarBarToken:
 			return l.isNewNullableArray(b.Left) && l.isNewNullableArray(b.Right)
+		case ast.KindAmpersandAmpersandToken:
+			return l.isNewNullableArray(b.Right)
+		case ast.KindPlusToken, ast.KindMinusToken, ast.KindAsteriskToken, ast.KindSlashToken,
+			ast.KindPercentToken, ast.KindAsteriskAsteriskToken, ast.KindLessThanToken,
+			ast.KindLessThanEqualsToken, ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
+			ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken, ast.KindEqualsEqualsEqualsToken,
+			ast.KindExclamationEqualsEqualsToken, ast.KindLessThanLessThanToken,
+			ast.KindGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanGreaterThanToken,
+			ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken, ast.KindInKeyword,
+			ast.KindInstanceOfKeyword:
+			return true
 		}
 		return false
 	case ast.KindCallExpression:
@@ -750,6 +801,9 @@ func (l *lowerer) isNewNullableArray(node *ast.Node) bool {
 			if (owner == "Array" || owner == "ReadonlyArray") && sameArrayMethods[method] {
 				return l.isNewNullableArray(callee.Expression())
 			}
+		}
+		if isPrimitiveOrNullishType(l.typeAt(node)) {
+			return true
 		}
 	}
 	return l.isNewArray(node)

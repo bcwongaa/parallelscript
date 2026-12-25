@@ -20,6 +20,7 @@ func (l *lowerer) arrayOf(elem ir.Type) *ir.Array {
 	if !ok {
 		array = &ir.Array{Elem: elem}
 		l.arrays[elem] = array
+		l.onQuietUndo(func() { delete(l.arrays, elem) })
 	}
 	return array
 }

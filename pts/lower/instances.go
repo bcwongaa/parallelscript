@@ -393,18 +393,19 @@ func (l *lowerer) irTypeKeyPart(identity *keyIdentity, t *checker.Type, node *as
 	}
 }
 
-// irTypeOrNone is t's IR type (at node), or nil if it has none, its report taken back with
-// the trial's mark.
+// irTypeOrNone is t's IR type (at node), or nil if it has none, its report and any
+// speculative type/class cache mutations taken back with the trial's mark.
 func (l *lowerer) irTypeOrNone(t *checker.Type, node *ast.Node) ir.Type {
-	reported := l.reportedSoFar()
-	foreign := l.trial != nil && l.trial.foreign
-	irType := l.irType(t, node)
-	if irType == nil {
-		l.restoreReported(reported)
-		if l.trial != nil {
-			l.trial.foreign = foreign // the report that marked it is taken back
+	var irType ir.Type
+	before := l.reports
+	l.quietly(func() bool {
+		irType = l.irType(t, node)
+		if irType == nil || l.reports != before {
+			irType = nil
+			return false
 		}
-	}
+		return true
+	})
 	return irType
 }
 

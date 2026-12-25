@@ -185,6 +185,8 @@ func (l *lowerer) classInstanceOf(generic *genericClass, t *checker.Type, node *
 		l.reportInstanceLimit(limit, generic.node.Name().Text(), node)
 		return nil
 	}
+	mark := l.quietMark()
+	beforeReports := l.reports
 	if recursive {
 		l.countInstance(generic.node, true)
 	}
@@ -192,20 +194,38 @@ func (l *lowerer) classInstanceOf(generic *genericClass, t *checker.Type, node *
 	inst := &classInstance{generic: generic, arguments: arguments, class: class, members: newClassMembers(),
 		subst: &substitution{declaration: generic.node, parameters: generic.parameters, arguments: concrete, instance: true, made: l.subst}}
 	generic.instances = append(generic.instances, inst)
+	l.onQuietUndo(func() { generic.instances = generic.instances[:len(generic.instances)-1] })
 	l.use(inst.subst)
 	l.classInstances[class] = inst
+	l.onQuietUndo(func() { delete(l.classInstances, class) })
 	l.classNodes[class] = generic.node
+	l.onQuietUndo(func() { delete(l.classNodes, class) })
 	if !l.declareInstanceSuperclass(inst) {
-		inst.class = nil
+		if l.quiet > 0 {
+			l.rollbackQuiet(mark)
+		} else {
+			inst.class = nil
+		}
 		return nil
 	}
 	l.instanceClasses = append(l.instanceClasses, class)
+	l.onQuietUndo(func() { l.instanceClasses = l.instanceClasses[:len(l.instanceClasses)-1] })
 	generic.classes = append(generic.classes, class)
+	l.onQuietUndo(func() { generic.classes = generic.classes[:len(generic.classes)-1] })
 	if l.membersDeclared {
 		l.ensureMembers(class)
+		if l.quiet > 0 && l.reports != beforeReports {
+			l.rollbackQuiet(mark)
+			return nil
+		}
 		l.linkOverrides(class)
+		if l.quiet > 0 && l.reports != beforeReports {
+			l.rollbackQuiet(mark)
+			return nil
+		}
 	}
 	l.classInstanceBodies = append(l.classInstanceBodies, inst)
+	l.onQuietUndo(func() { l.classInstanceBodies = l.classInstanceBodies[:len(l.classInstanceBodies)-1] })
 	return class
 }
 
@@ -557,6 +577,7 @@ func (l *lowerer) ensureMembers(class *ir.Class) {
 		return // a builtin class's are declared with it (D-068)
 	}
 	l.membersStarted[class] = true
+	l.onQuietUndo(func() { delete(l.membersStarted, class) })
 	l.ensureMembers(class.Parent)
 	outerSubst, outerDeclaring, outerFunction := l.subst, l.declaring, l.function
 	l.subst, l.declaring, l.function = nil, nil, class.Module.Init

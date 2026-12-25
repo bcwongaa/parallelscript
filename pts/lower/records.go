@@ -147,6 +147,7 @@ func (l *lowerer) recordOf(value ir.Type) *ir.MapType {
 	}
 	mt := &ir.MapType{Key: ir.String, Value: value, Record: true}
 	l.mapTypes = append(l.mapTypes, mt)
+	l.onQuietUndo(func() { l.mapTypes = l.mapTypes[:len(l.mapTypes)-1] })
 	return mt
 }
 

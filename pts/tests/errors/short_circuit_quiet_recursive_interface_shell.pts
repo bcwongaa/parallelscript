@@ -1,0 +1,19 @@
+// H19c Review-6 F2b: a mutually recursive interface that fails inside quietly() must roll
+// back every sibling interface cached while it was in progress, leaving no dead empty shell.
+// error: numeric property names
+
+type A = { outer?: Outer; v: number };
+type Outer = { a: A; bad: { 0: number; x: string } };
+const xs: string[] = ["hi"];
+const [a] = xs;
+let c = 0;
+const tick = (): number => ++c;
+function* g(): Generator<number, string, number> {
+  const arr: (Outer | string | number | undefined)[] = [(tick(), a && 4), yield 1];
+  const plain = { v: 99 };
+  const x: A = plain;
+  return x.v + ":" + arr.length + "|c=" + c;
+}
+const it = g();
+it.next();
+console.log(it.next(7).value);

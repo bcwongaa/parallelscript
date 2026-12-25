@@ -77,13 +77,16 @@ func (l *lowerer) instanceLimitAt(declaration *ast.Node, class bool) (limit inst
 // The total is kept: the class instances a failed trial made stay, and their bodies may
 // start trials that make the same trees again.
 func (l *lowerer) countInstance(declaration *ast.Node, class bool) {
-	l.instanceCounts[recursionBudget{nil, declaration}]++
+	total := recursionBudget{nil, declaration}
+	l.instanceCounts[total]++
+	l.onQuietUndo(func() { l.instanceCounts[total]-- })
 	if class {
 		return
 	}
 	_, root, _ := instanceChain(l.subst, declaration)
 	budget := recursionBudget{root, declaration}
 	l.instanceCounts[budget]++
+	l.onQuietUndo(func() { l.instanceCounts[budget]-- })
 	if t := l.trial; t != nil {
 		t.counted = append(t.counted, budget)
 	}
@@ -1101,6 +1104,7 @@ func (l *lowerer) erasedInstance(generic *genericFunc, node *ast.Node) *ir.Func 
 	}
 	inst := &instance{generic: generic, subst: subst}
 	generic.erased = inst
+	l.onQuietUndo(func() { generic.erased = nil })
 	l.use(subst)
 	l.declareInstance(inst, generic.name+"_dynamic")
 	return inst.fn
@@ -1134,7 +1138,10 @@ func (l *lowerer) declareGenericMethod(member *ast.Node, class *ir.Class) {
 	}
 	generic := &genericFunc{node: member, name: class.Name + "." + name, module: class.Module.Init, class: class, outer: l.subst, dispatched: abstract}
 	if overridden := l.inheritedGenericMethod(class.Parent, name); !ast.IsStatic(member) && class.Parent != nil && overridden != nil {
-		overridden.dispatched = true
+		if !overridden.dispatched {
+			overridden.dispatched = true
+			l.onQuietUndo(func() { overridden.dispatched = false })
+		}
 	}
 	if abstract || generic.dispatched || !ast.IsStatic(member) && class.Parent != nil && l.inheritedGenericMethod(class.Parent, name) != nil {
 		// Calls of an abstract or overridden generic method find the method of the
@@ -1155,6 +1162,7 @@ func (l *lowerer) declareGenericMethod(member *ast.Node, class *ir.Class) {
 	}
 	l.declaringMembers().genericMethods[member] = generic
 	l.genericMethodList = append(l.genericMethodList, generic)
+	l.onQuietUndo(func() { l.genericMethodList = l.genericMethodList[:len(l.genericMethodList)-1] })
 	if l.tableMethodNames[name] || l.allMethodsInTables {
 		l.addErasedMethod(generic)
 	}
@@ -1213,6 +1221,7 @@ func (l *lowerer) wantInMethodTables(name string) {
 		return
 	}
 	l.tableMethodNames[name] = true
+	l.onQuietUndo(func() { delete(l.tableMethodNames, name) })
 	for _, generic := range l.genericMethodList {
 		if generic.node.Name().Text() == name {
 			l.addErasedMethod(generic)
@@ -1226,6 +1235,7 @@ func (l *lowerer) addErasedMethod(generic *genericFunc) {
 		return
 	}
 	generic.inTable = true
+	l.onQuietUndo(func() { generic.inTable = false })
 	if fn := l.erasedInstance(generic, generic.node); fn != nil {
 		l.addMethod(&ir.Method{Name: generic.node.Name().Text(), Kind: ir.Plain, Class: generic.class, Func: fn}, generic.node)
 	}
@@ -1472,6 +1482,7 @@ func (l *lowerer) declareInstance(inst *instance, name string) {
 			l.arrows[inst.fn] = l.arrows[closure]
 		}
 		l.instances = append(l.instances, inst)
+		l.onQuietUndo(func() { l.instances = l.instances[:len(l.instances)-1] })
 	}
 }
 

@@ -1,0 +1,16 @@
+// H19c Review-6 F1: irTypeOrNone() must run inside quietly() so speculative contextual-type
+// probes during hoisting do not poison interfacesByType with nil and silently drop declarations.
+// error: numeric property names
+
+type Bad = { 0: number; x: string };
+const xs: string[] = ["hi"];
+const [a] = xs;
+let c = 0;
+const tick = (): number => ++c;
+function* g(): Generator<number, string, number> {
+  const arr: (Bad | string | number | undefined)[] = [(tick(), a && 4), yield 1, tick()];
+  return "ok|c=" + c;
+}
+const it = g();
+it.next();
+console.log(it.next(7).value);

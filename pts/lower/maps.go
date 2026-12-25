@@ -63,6 +63,7 @@ func (l *lowerer) mapOf(key ir.Type, value ir.Type, set bool) *ir.MapType {
 	}
 	mt := &ir.MapType{Key: key, Value: value, Set: set}
 	l.mapTypes = append(l.mapTypes, mt)
+	l.onQuietUndo(func() { l.mapTypes = l.mapTypes[:len(l.mapTypes)-1] })
 	return mt
 }
 

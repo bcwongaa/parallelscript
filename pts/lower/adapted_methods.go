@@ -120,7 +120,11 @@ func (l *lowerer) reslotOverride(method, overridden *ir.Method) bool {
 	}
 	method.Replaces, method.Adapter, method.Virtual = overridden, adapter, true
 	for m := overridden; m != nil; m = m.Overrides {
-		m.Virtual = true
+		if !m.Virtual {
+			mm := m
+			mm.Virtual = true
+			l.onQuietUndo(func() { mm.Virtual = false })
+		}
 	}
 	return true
 }

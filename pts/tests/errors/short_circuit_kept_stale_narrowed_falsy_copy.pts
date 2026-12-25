@@ -1,0 +1,15 @@
+// H19c Review-6 F4 guard: a mutable binding declared as Sub[] | false that is narrowed to
+// false may be reassigned before the branch runs, so isNewNullableArray must not treat it as
+// a non-array primitive (D-094).
+// error: where it may be changed or kept
+
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+const kept: Sub[] = [new Sub(1, "a")];
+let x: Sub[] | false = false;
+function mutate(): void { x = kept; }
+const flag = false;
+if (x === false) {
+  const r: Base[] = (flag ? [new Sub(2, "b")] : (mutate(), x)) || [new Base(3)];
+  console.log(r[0].a);
+}

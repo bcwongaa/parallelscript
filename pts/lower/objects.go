@@ -52,12 +52,14 @@ func (l *lowerer) shape(t *checker.Type, node *ast.Node) *ir.Class {
 		l.noteRecursion(shape)
 		return shape // nil if it failed, which was reported
 	}
+	mark := l.quietMark()
 	shape := &ir.Class{Shape: true}
 	l.shapesByType[t] = shape // a recursive type finds itself here
+	l.onQuietUndo(func() { delete(l.shapesByType, t) })
 	fields, methods, ok := l.membersMaking(shape, t, node)
 	if !ok {
 		if l.quiet > 0 {
-			delete(l.shapesByType, t)
+			l.rollbackQuiet(mark)
 		} else {
 			l.shapesByType[t] = nil
 		}
@@ -81,8 +83,10 @@ func (l *lowerer) shape(t *checker.Type, node *ast.Node) *ir.Class {
 	shape.Fields = fields
 	if _, ok := l.shapesByKey[key]; !ok {
 		l.shapesByKey[key] = shape
+		l.onQuietUndo(func() { delete(l.shapesByKey, key) })
 	}
 	l.shapeList = append(l.shapeList, shape)
+	l.onQuietUndo(func() { l.shapeList = l.shapeList[:len(l.shapeList)-1] })
 	l.rememberShape(t, shape)
 	return shape
 }
@@ -92,6 +96,7 @@ func (l *lowerer) shape(t *checker.Type, node *ast.Node) *ir.Class {
 func (l *lowerer) rememberShape(t *checker.Type, shape *ir.Class) {
 	if shape != nil && l.shapeSource[shape] == nil {
 		l.shapeSource[shape] = t
+		l.onQuietUndo(func() { delete(l.shapeSource, shape) })
 	}
 }
 
@@ -157,12 +162,14 @@ func (l *lowerer) interfaceOf(t *checker.Type, node *ast.Node) *ir.Interface {
 		l.noteRecursion(iface)
 		return iface // nil if it failed, which was reported
 	}
+	mark := l.quietMark()
 	iface := &ir.Interface{}
 	l.interfacesByType[t] = iface
+	l.onQuietUndo(func() { delete(l.interfacesByType, t) })
 	fields, methods, ok := l.membersMaking(iface, t, node)
 	if !ok {
 		if l.quiet > 0 {
-			delete(l.interfacesByType, t)
+			l.rollbackQuiet(mark)
 		} else {
 			l.interfacesByType[t] = nil
 		}
@@ -176,8 +183,10 @@ func (l *lowerer) interfaceOf(t *checker.Type, node *ast.Node) *ir.Interface {
 	iface.Fields, iface.Methods = fields, methods
 	if _, ok := l.interfacesByKey[key]; !ok {
 		l.interfacesByKey[key] = iface
+		l.onQuietUndo(func() { delete(l.interfacesByKey, key) })
 	}
 	l.interfaceList = append(l.interfaceList, iface)
+	l.onQuietUndo(func() { l.interfaceList = l.interfaceList[:len(l.interfaceList)-1] })
 	return iface
 }
 
@@ -193,8 +202,9 @@ func (l *lowerer) membersMaking(made ir.Type, t *checker.Type, node *ast.Node) (
 
 // noteRecursion records that a shape or interface was found while it was being made.
 func (l *lowerer) noteRecursion(t ir.Type) {
-	if t != nil && l.typesInProgress[t] {
+	if t != nil && l.typesInProgress[t] && !l.recursiveTypes[t] {
 		l.recursiveTypes[t] = true
+		l.onQuietUndo(func() { delete(l.recursiveTypes, t) })
 	}
 }
 

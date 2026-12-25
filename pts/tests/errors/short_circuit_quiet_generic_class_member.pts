@@ -1,0 +1,23 @@
+// H19c Review-6 F2a: a generic class whose member declaration fails inside quietly() must
+// be rolled back completely rather than staying cached with membersStarted = true and
+// swallowing the member diagnostic on later uses.
+// error: numeric property names
+
+class Box<T> {
+  bad?: { 0: number; y: T };
+  val: T;
+  constructor(v: T) { this.val = v; }
+}
+const xs: string[] = ["hi"];
+const [a] = xs;
+let c = 0;
+const tick = (): number => ++c;
+function* g(): Generator<number, string, number> {
+  const o: { p?: Box<number> | string | number; q: number } = { p: (tick(), a && 4), q: yield 1 };
+  const b = new Box<number>(42);
+  console.log(b);
+  return b.val + ":" + o.q + "|c=" + c;
+}
+const it = g();
+it.next();
+console.log(it.next(7).value);

@@ -218,6 +218,10 @@ func (l *lowerer) declareMethod(member *ast.Node, class *ir.Class) {
 func (l *lowerer) addMethod(method *ir.Method, declaration *ast.Node) {
 	method.Class.Methods = append(method.Class.Methods, method)
 	l.methodDeclarations[method] = declaration
+	l.onQuietUndo(func() {
+		method.Class.Methods = method.Class.Methods[:len(method.Class.Methods)-1]
+		delete(l.methodDeclarations, method)
+	})
 }
 
 // declareAbstractField makes an abstract field's getter and, unless it is readonly, its
@@ -487,6 +491,7 @@ func (l *lowerer) implementAbstractAccessors(field *ir.Field, member *ast.Node) 
 		getter.Body = &ir.Block{At: pos, Stmts: []ir.Stmt{&ir.Return{At: pos, Value: read}}}
 		l.addMethod(&ir.Method{Name: field.Name, Kind: ir.Getter, Class: class, Func: getter}, member)
 		l.lowered = append(l.lowered, getter)
+		l.onQuietUndo(func() { l.lowered = l.lowered[:len(l.lowered)-1] })
 	}
 	if class.Parent.Method(field.Name, ir.Setter) != nil {
 		setter := l.newSetter(class, class.Name+".set_"+field.Name, field.Type, pos)
@@ -494,6 +499,7 @@ func (l *lowerer) implementAbstractAccessors(field *ir.Field, member *ast.Node) 
 		setter.Body = &ir.Block{At: pos, Stmts: []ir.Stmt{&ir.ExprStmt{At: pos, X: store}}}
 		l.addMethod(&ir.Method{Name: field.Name, Kind: ir.Setter, Class: class, Func: setter}, member)
 		l.lowered = append(l.lowered, setter)
+		l.onQuietUndo(func() { l.lowered = l.lowered[:len(l.lowered)-1] })
 	}
 }
 
@@ -542,7 +548,11 @@ func (l *lowerer) linkOverrides(class *ir.Class) {
 		}
 		method.Overrides = overridden
 		for m := method; m != nil; m = m.Overrides {
-			m.Virtual = true
+			if !m.Virtual {
+				mm := m
+				mm.Virtual = true
+				l.onQuietUndo(func() { mm.Virtual = false })
+			}
 		}
 	}
 }
@@ -766,8 +776,8 @@ func (l *lowerer) fieldInitializers(node *ast.Node, class *ir.Class) []ir.Stmt {
 // inFunction lowers with fn as the function being lowered.
 func (l *lowerer) inFunction(fn *ir.Func, lower func()) {
 	l.funcUses[fn] = l.here()
-	outer, outerTargets, outerFinallies := l.function, l.targets, l.finallies
-	l.function, l.targets, l.finallies = fn, nil, nil
+	outer, outerTargets, outerFinallies, outerLiteralAsWritten := l.function, l.targets, l.finallies, l.literalAsWritten
+	l.function, l.targets, l.finallies, l.literalAsWritten = fn, nil, nil, false
 	prologue := l.parameterPrologue(fn) // declares the names the body uses
 	lower()
 	if len(prologue) > 0 && fn.Body != nil {
@@ -776,8 +786,12 @@ func (l *lowerer) inFunction(fn *ir.Func, lower func()) {
 			fn.Prologue = len(prologue) // bound at the call (N1)
 		}
 	}
-	l.function, l.targets, l.finallies = outer, outerTargets, outerFinallies
+	l.function, l.targets, l.finallies, l.literalAsWritten = outer, outerTargets, outerFinallies, outerLiteralAsWritten
 	l.lowered = append(l.lowered, fn)
+	l.onQuietUndo(func() {
+		l.lowered = l.lowered[:len(l.lowered)-1]
+		delete(l.funcUses, fn)
+	})
 }
 
 // thisExpression lowers `this` in a constructor or method, or an arrow function in one.

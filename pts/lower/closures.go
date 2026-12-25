@@ -114,6 +114,7 @@ func (l *lowerer) funcType(params []ir.Type, result ir.Type) *ir.FuncType {
 	}
 	ft := &ir.FuncType{Params: params, Result: result}
 	l.funcTypes = append(l.funcTypes, ft)
+	l.onQuietUndo(func() { l.funcTypes = l.funcTypes[:len(l.funcTypes)-1] })
 	return ft
 }
 

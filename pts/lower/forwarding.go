@@ -227,17 +227,43 @@ func (l *lowerer) genericSignature(node *ast.Node) *checker.Signature {
 	return signatures[0]
 }
 
-// quietly runs f, taking back what it reports: for a type that may not lower, whose
-// lowering is optional.
+// quietMark returns the current undo-log length for a nested rollback inside quietly().
+func (l *lowerer) quietMark() int {
+	return len(l.quietUndos)
+}
+
+// onQuietUndo records an undo hook to run in LIFO order if the enclosing quietly() or
+// speculative type/class lowering rolls back.
+func (l *lowerer) onQuietUndo(undo func()) {
+	if l.quiet > 0 {
+		l.quietUndos = append(l.quietUndos, undo)
+	}
+}
+
+// rollbackQuiet unwinds every undo hook recorded since mark.
+func (l *lowerer) rollbackQuiet(mark int) {
+	for i := len(l.quietUndos) - 1; i >= mark; i-- {
+		l.quietUndos[i]()
+	}
+	l.quietUndos = l.quietUndos[:mark]
+}
+
+// quietly runs f, taking back what it reports and any speculative type/class cache
+// mutations when f returns false: for a type that may not lower, whose lowering is optional.
 func (l *lowerer) quietly(f func() bool) bool {
 	reported := l.reportedSoFar()
 	foreign := l.trial != nil && l.trial.foreign
+	mark := l.quietMark()
 	l.quiet++
 	ok := f()
 	l.quiet--
 	if ok {
+		if l.quiet == 0 {
+			l.quietUndos = l.quietUndos[:0]
+		}
 		return true
 	}
+	l.rollbackQuiet(mark)
 	l.restoreReported(reported) // a trial counts reports (tryInstance)
 	if l.trial != nil {
 		l.trial.foreign = foreign

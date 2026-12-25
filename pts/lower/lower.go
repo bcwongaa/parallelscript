@@ -390,7 +390,8 @@ type lowerer struct {
 	helpers              map[helperKey]*ir.Func             // the helpers of the array methods that take callbacks; nil if one failed
 	copyShapesOptional   bool                               // prepareDynamicTarget leaves an object type it can't make a copy shape for without one (prepareCheckedUnion)
 	literalAsWritten     bool                               // an accessor literal's property is lowered as its own type, not as a contextual record (H16)
-	quiet                int                                // depth inside quietly(): speculative failures must not cache nil in shapesByType/interfacesByType
+	quiet                int                                // depth inside quietly(): speculative type/class mutations record undo hooks
+	quietUndos           []func()                           // LIFO undo hooks recorded while quiet > 0
 	mapTypes             []*ir.MapType                      // the map and set types met
 	unions               []*ir.Union                        // the union types met
 	chainObjects         map[*ast.Node]chainObject          // the objects of the `?.` links whose chains are being lowered
@@ -1343,6 +1344,7 @@ func (l *lowerer) restOf(array *ir.Array) *ir.Rest {
 	if !ok {
 		rest = &ir.Rest{Array: array}
 		l.rests[array] = rest
+		l.onQuietUndo(func() { delete(l.rests, array) })
 	}
 	return rest
 }
@@ -4645,6 +4647,7 @@ func (l *lowerer) irTypeOf(t *checker.Type, node *ast.Node, wantClass bool) ir.T
 		}
 		if l.firstResult == nil {
 			l.firstResult = node
+			l.onQuietUndo(func() { l.firstResult = nil })
 		}
 		// A finished generator's next() gives undefined, whatever it returned; a yield
 		// result holds it too, so that IteratorResult<T, T> is one shape.

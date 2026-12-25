@@ -76,7 +76,10 @@ func (l *lowerer) iteratorResultShape(value ir.Type) *ir.Class {
 	fields := []*ir.Field{{Name: "done", Type: ir.Bool}, {Name: "value", Type: value}}
 	key := membersKey(fields, nil)
 	if existing, ok := l.shapesByKey[key]; ok {
-		existing.Result = true // an object type of the program's with the same fields is one, its reads testing the descriptor too
+		if !existing.Result {
+			existing.Result = true // an object type of the program's with the same fields is one, its reads testing the descriptor too
+			l.onQuietUndo(func() { existing.Result = false })
+		}
 		return existing
 	}
 	shape := &ir.Class{Shape: true, Result: true, Name: "object" + strconv.Itoa(len(l.shapeList)+1), Fields: fields}
@@ -86,6 +89,10 @@ func (l *lowerer) iteratorResultShape(value ir.Type) *ir.Class {
 	shape.Order([]*ir.Field{fields[1], fields[0]}) // V8's order, which copies of dynamic results take (D-115)
 	l.shapesByKey[key] = shape
 	l.shapeList = append(l.shapeList, shape)
+	l.onQuietUndo(func() {
+		delete(l.shapesByKey, key)
+		l.shapeList = l.shapeList[:len(l.shapeList)-1]
+	})
 	return shape
 }
 

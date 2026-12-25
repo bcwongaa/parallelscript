@@ -1,0 +1,19 @@
+// H19c Review-6 F2a: a generic class whose superclass fails inside quietly() must not leave
+// a nil entry cached in generic.instances that silently drops later declarations.
+// error: extending `Map`
+
+class Box<T> extends Map<string, T> {
+  v: T;
+  constructor(v: T) { super(); this.v = v; }
+}
+const xs: string[] = ["hi"];
+const [a] = xs;
+let c = 0;
+const tick = (): number => ++c;
+function* g(): Generator<number, string, number> {
+  const o: { p?: Box<number> | string | number; q: number; r: number } = { p: (tick(), a && 4), q: yield 1, r: tick() };
+  return "ok|c=" + c;
+}
+const it = g();
+it.next();
+console.log(it.next(7).value);

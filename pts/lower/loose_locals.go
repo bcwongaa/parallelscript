@@ -637,34 +637,33 @@ func (l *lowerer) literalIsWrittenAsOwn(literal *ast.Node) bool {
 	if l.literalAsWritten {
 		return true
 	}
-	parent := literal.Parent
-	for parent != nil && (parent.Kind == ast.KindParenthesizedExpression || parent.Kind == ast.KindSatisfiesExpression) {
-		parent = parent.Parent
+	for child, parent := literal, literal.Parent; parent != nil; child, parent = parent, parent.Parent {
+		if ast.IsFunctionLike(parent) || ast.IsClassLike(parent) {
+			return false
+		}
+		if parent.Kind != ast.KindPropertyAssignment || parent.Initializer() != child {
+			continue
+		}
+		outer := parent.Parent
+		if outer == nil || outer.Kind != ast.KindObjectLiteralExpression {
+			continue
+		}
+		if l.literalIsWrittenAsOwn(outer) {
+			return true
+		}
+		if l.recordContext(outer) != nil {
+			return false
+		}
+		props := outer.AsObjectLiteralExpression().Properties.Nodes
+		hasSpread := slices.ContainsFunc(props, isSpreadAssignment)
+		hasAccessor := len(l.literalAccessors(l.literalType(outer))) > 0
+		if !hasSpread && !hasAccessor {
+			return false
+		}
+		fieldType := l.literalFieldType(parent)
+		return fieldType != nil && !isRecordType(fieldType) && l.recordContext(parent.Initializer()) != nil
 	}
-	if parent == nil || parent.Kind != ast.KindPropertyAssignment || parent.Initializer() == nil {
-		return false
-	}
-	if skipParensAndSatisfies(parent.Initializer()) != literal {
-		return false
-	}
-	outer := parent.Parent
-	if outer == nil || outer.Kind != ast.KindObjectLiteralExpression {
-		return false
-	}
-	if l.literalIsWrittenAsOwn(outer) {
-		return true
-	}
-	if l.recordContext(outer) != nil {
-		return false
-	}
-	props := outer.AsObjectLiteralExpression().Properties.Nodes
-	hasSpread := slices.ContainsFunc(props, isSpreadAssignment)
-	hasAccessor := len(l.literalAccessors(l.literalType(outer))) > 0
-	if !hasSpread && !hasAccessor {
-		return false
-	}
-	fieldType := l.literalFieldType(parent)
-	return fieldType != nil && !isRecordType(fieldType) && l.recordContext(literal) != nil
+	return false
 }
 
 // literalFieldType is the type of the field that property, of an object literal, gives
@@ -698,9 +697,11 @@ func (l *lowerer) literalFieldType(property *ast.Node) ir.Type {
 	}
 	if rt := l.recordContext(literal); rt != nil {
 		var value ir.Type
+		before := l.reports
 		l.quietly(func() bool {
-			if mt, _ := l.recordType(rt, literal); mt != nil {
+			if mt, _ := l.recordType(rt, literal); mt != nil && l.reports == before {
 				value = mt.Value
+				return true
 			}
 			return false
 		})
@@ -742,12 +743,17 @@ func (l *lowerer) literalFieldType(property *ast.Node) ir.Type {
 		return nil
 	}
 	var fieldType ir.Type
+	before := l.reports
 	l.quietly(func() bool {
-		fieldType = l.propertyType(prop, literal)
-		if fieldType != nil && prop.Flags&ast.SymbolFlagsOptional != 0 {
-			fieldType = l.withUndefined(fieldType)
+		t := l.propertyType(prop, literal)
+		if t == nil || l.reports != before {
+			return false
 		}
-		return false
+		if prop.Flags&ast.SymbolFlagsOptional != 0 {
+			t = l.withUndefined(t)
+		}
+		fieldType = t
+		return true
 	})
 	return fieldType
 }

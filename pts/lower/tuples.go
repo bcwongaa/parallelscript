@@ -82,6 +82,10 @@ func (l *lowerer) tupleWithOptional(types []ir.Type, required int) *ir.Class {
 	shape.Order(shape.Fields)
 	l.tuples[key] = shape
 	l.shapeList = append(l.shapeList, shape)
+	l.onQuietUndo(func() {
+		delete(l.tuples, key)
+		l.shapeList = l.shapeList[:len(l.shapeList)-1]
+	})
 	return shape
 }
 

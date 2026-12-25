@@ -117,6 +117,10 @@ func (l *lowerer) resultUnionProperty(node *ast.Node, field *ir.Field) (ir.Expr,
 		iface = &ir.Interface{Fields: []*ir.Field{field}, Result: true}
 		l.interfacesByKey[key] = iface
 		l.interfaceList = append(l.interfaceList, iface)
+		l.onQuietUndo(func() {
+			delete(l.interfacesByKey, key)
+			l.interfaceList = l.interfaceList[:len(l.interfaceList)-1]
+		})
 	}
 	object := l.expression(node.Expression())
 	if object == nil || object.Type() == ir.Value {
@@ -291,6 +295,10 @@ func (l *lowerer) internInterface(fields []*ir.Field, methods []*ir.InterfaceMet
 	iface := &ir.Interface{Fields: fields, Methods: methods}
 	l.interfacesByKey[key] = iface
 	l.interfaceList = append(l.interfaceList, iface)
+	l.onQuietUndo(func() {
+		delete(l.interfacesByKey, key)
+		l.interfaceList = l.interfaceList[:len(l.interfaceList)-1]
+	})
 	return iface
 }
 
