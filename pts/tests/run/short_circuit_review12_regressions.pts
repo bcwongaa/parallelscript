@@ -1,0 +1,219 @@
+// Regression tests for H19c Review-12 Finding 1 (honest type predicates and asserts with
+// `u || rhs` targeting contextual interfaces or common base classes) plus honest structural
+// `find`/`findLast` and `Map.get ??` into `any[] | Map` / `Record`. Must match Node verbatim.
+// expect:
+// f1-iface:ada|none|ada|none|ada|hi ada|ada|none
+// f1-class:rex|num|7|-1|5|0|7|7|-1|8|null|7|0|7|-1|7|3|7|0|7|-1|sub:7|none
+// f2-honest-find:3|5|42|ok|2|2
+// f4-honest-map-any:1,2|set=1|rec=1
+
+interface R12Named { name: string; }
+class R12Person { constructor(public name: string, public age: number) {} }
+class R12Animal { constructor(public name: string) {} }
+class R12Dog extends R12Animal { constructor(name: string, public bark: boolean) { super(name); } }
+class R12Cat extends R12Animal { constructor(name: string, public purr: boolean) { super(name); } }
+class R12Base { constructor(public a: number) {} }
+class R12Sub extends R12Base { constructor(a: number, public b: string) { super(a); } }
+interface R12BaseI { a: number; }
+interface R12SubA extends R12BaseI { x: string; }
+interface R12SubB extends R12BaseI { y: boolean; }
+
+function isPerson(x: R12Person | null | number): x is R12Person { return x instanceof R12Person; }
+function assertPerson(x: R12Person | null): asserts x is R12Person { if (!(x instanceof R12Person)) throw new Error("nope"); }
+function isDog(x: R12Dog | number): x is R12Dog { return x instanceof R12Dog; }
+function isSub(x: R12Sub | null): x is R12Sub { return x instanceof R12Sub; }
+function isNullSub(x: R12Sub | null): x is null { return x === null; }
+function isSubA(x: R12SubA | null): x is R12SubA { return x !== null; }
+function myAssert12(c: boolean): asserts c { if (!c) throw new Error("assert"); }
+
+function greetNamed(n: R12Named): string { return "hi " + n.name; }
+
+function testF1Interfaces(): string {
+  const f1 = (u: R12Person | null): string => {
+    if (isPerson(u)) {
+      const n: R12Named = u || { name: "anon" };
+      return n.name;
+    }
+    return "none";
+  };
+  const f2 = (u: R12Person | null | number): string => {
+    if (isPerson(u)) {
+      const n: R12Named = u || { name: "anon" };
+      return n.name;
+    }
+    return "none";
+  };
+  const f3 = (u: R12Person | null): string => {
+    assertPerson(u);
+    const n: R12Named = u || { name: "anon" };
+    return n.name;
+  };
+  const f4 = (u: R12Person | number): string => {
+    if (isPerson(u)) {
+      return greetNamed(u || { name: "anon" });
+    }
+    return "num";
+  };
+  const f5 = (u: R12Person | null): string => {
+    if (isPerson(u)) {
+      const o: { who: R12Named } = { who: u || { name: "anon" } };
+      return o.who.name;
+    }
+    return "none";
+  };
+  return [
+    f1(new R12Person("ada", 30)), f1(null),
+    f2(new R12Person("ada", 30)), f2(42),
+    f3(new R12Person("ada", 30)),
+    f4(new R12Person("ada", 30)),
+    f5(new R12Person("ada", 30)), f5(null),
+  ].join("|");
+}
+
+async function testF1ClassesAndCommonIfaces(): Promise<string> {
+  const fDog = (u: R12Dog | number): string => {
+    if (isDog(u)) {
+      const a: R12Animal = u || new R12Cat("mimi", true);
+      return a.name;
+    }
+    return "num";
+  };
+  const fSub = (u: R12Sub | null): number => {
+    if (isSub(u)) {
+      const b: R12Base = u || new R12Base(99);
+      return b.a;
+    }
+    return -1;
+  };
+  const fCommonIface = (u: R12SubA | null): number => {
+    const fb: R12SubB = { a: 99, y: true };
+    if (isSubA(u)) {
+      const r: R12BaseI = u || fb;
+      return r.a;
+    }
+    return 0;
+  };
+  const fAssertCond = (u: R12Sub | null): number => {
+    myAssert12(u !== null);
+    const b: R12Base = u || new R12Base(99);
+    return b.a;
+  };
+  const fFallthrough = (u: R12Sub | null): number => {
+    if (isNullSub(u)) return -1;
+    const b: R12Base = u || new R12Base(99);
+    return b.a;
+  };
+  const fClosure = (u: R12Sub | null): string => {
+    if (isSub(u)) {
+      const fn = (): R12Base => u || new R12Base(1);
+      return String(fn().a);
+    }
+    return "null";
+  };
+  const fElse = (u: R12Sub | null): number => {
+    if (isNullSub(u)) {
+      return 0;
+    } else {
+      return (u || new R12Base(99)).a;
+    }
+  };
+  const fArrLit = (u: R12Sub | null): number => {
+    if (isSub(u)) {
+      const arr: R12Base[] = [u || new R12Base(99)];
+      return arr[0].a;
+    }
+    return -1;
+  };
+  const fRet = (u: R12Sub | null): R12Base => {
+    if (isSub(u)) {
+      return u || new R12Base(99);
+    }
+    return new R12Base(3);
+  };
+  const fTern = (u: R12Sub | null, flag: boolean): number => {
+    if (isSub(u)) {
+      const b: R12Base = flag ? (u || new R12Base(1)) : new R12Base(2);
+      return b.a;
+    }
+    return 0;
+  };
+  const getBaseAsync = async (): Promise<R12Base> => new R12Base(99);
+  const fHoisted = async (u: R12Sub | null): Promise<number> => {
+    if (isSub(u)) {
+      const b: R12Base = u || await getBaseAsync();
+      return b.a;
+    }
+    return -1;
+  };
+  const fUnknownOr = (u: R12Sub | null): string => {
+    if (isSub(u)) {
+      const v: unknown = u || "fallback";
+      return v instanceof R12Sub ? "sub:" + v.a : String(v);
+    }
+    return "none";
+  };
+  return [
+    fDog(new R12Dog("rex", true)), fDog(1),
+    String(fSub(new R12Sub(7, "x"))), String(fSub(null)),
+    String(fCommonIface({ a: 5, x: "hi" })), String(fCommonIface(null)),
+    String(fAssertCond(new R12Sub(7, "x"))),
+    String(fFallthrough(new R12Sub(7, "x"))), String(fFallthrough(null)),
+    fClosure(new R12Sub(8, "x")), fClosure(null),
+    String(fElse(new R12Sub(7, "x"))), String(fElse(null)),
+    String(fArrLit(new R12Sub(7, "x"))), String(fArrLit(null)),
+    String(fRet(new R12Sub(7, "x")).a), String(fRet(null).a),
+    String(fTern(new R12Sub(7, "x"), true)), String(fTern(null, true)),
+    String(await fHoisted(new R12Sub(7, "x"))), String(await fHoisted(null)),
+    fUnknownOr(new R12Sub(7, "x")), fUnknownOr(null),
+  ].join("|");
+}
+
+class R12Impl implements R12BaseI { constructor(public a: number) {} }
+
+function testF2HonestStructuralFind(): string {
+  interface HasA { a: number; }
+  interface HasAB extends HasA { b: string; }
+  const arr1: (R12Sub[] | HasA)[] = [[new R12Sub(1, "a")], { a: 3, b: "ok" } as HasAB];
+  const f1 = arr1.find((x): x is HasAB => !Array.isArray(x));
+  const f2 = arr1.findLast((x): x is HasAB => !Array.isArray(x));
+  const arr2: (R12Sub[] | ((a: number) => number))[] = [[new R12Sub(1, "a")], () => 42];
+  const f3 = arr2.find((x): x is () => number => typeof x === "function");
+  const arr3: (R12Sub[] | { a: number; b?: string })[] = [[new R12Sub(1, "a")], { a: 5, b: "ok" }];
+  const f4 = arr3.find((x): x is { a: number; b: string } => !Array.isArray(x));
+  const arr4: R12BaseI[] = [{ a: 1 }, new R12Impl(2)];
+  const f5 = arr4.find((x): x is R12Impl => x instanceof R12Impl);
+  const f6 = arr4.find((x): x is R12Impl => x instanceof R12Impl)!;
+  return [
+    String(f1 ? f1.a : -1),
+    String(f2 && f4 ? f4.a : -1),
+    String(f3 ? f3() : -1),
+    f4 ? f4.b : "none",
+    String(f5 ? f5.a : -1),
+    String(f6.a),
+  ].join("|");
+}
+
+function testF4HonestMapAndAny(): string {
+  const cond = true;
+  const m1 = new Map<string, number[]>([["k", [1, 2]]]);
+  const r1: any[] | Map<string, R12Base> = m1.get("k") ?? (cond ? new Array(2).fill(0) : new Map<string, R12Base>());
+  const arr1: (Map<string, R12Sub> | Set<number> | null)[] = [new Set([10])];
+  let s1 = "none";
+  if (!(arr1[0] instanceof Map)) {
+    const r: Map<string, R12Base> | Set<number> = arr1[0] ?? new Map<string, R12Base>();
+    s1 = r instanceof Set ? "set=" + r.size : "map";
+  }
+  const m2 = new Map<string, Record<string, number>>([["k", { a: 1 }]]);
+  const fb: Record<string, number> = {};
+  const r2: Record<string, number> = m2.get("k") ?? fb;
+  return [
+    Array.isArray(r1) ? r1.join(",") : "map",
+    s1,
+    "rec=" + r2["a"],
+  ].join("|");
+}
+
+console.log("f1-iface:" + testF1Interfaces());
+console.log("f1-class:" + await testF1ClassesAndCommonIfaces());
+console.log("f2-honest-find:" + testF2HonestStructuralFind());
+console.log("f4-honest-map-any:" + testF4HonestMapAndAny());

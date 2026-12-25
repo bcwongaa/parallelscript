@@ -517,8 +517,9 @@ type Func struct {
 	// adapting its arguments and result to another function type (D-041). Binds marks a
 	// function value that `bind` made of another, which it captures first (D-044). Both
 	// show as the function they wrap.
-	Adapts bool
-	Binds  bool
+	Adapts         bool
+	ForwardDynamic bool // dynamic call entry forwards directly to the adapted closure
+	Binds          bool
 	// Instances, for a function whose closures are a generic function's erased copy, are
 	// the instances of the generic function that typed calls of the closures find (D-148).
 	Instances []*Instance

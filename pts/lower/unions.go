@@ -219,7 +219,7 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 // narrowedUnionRead is x, a value of a union read at node, as narrow, the member or smaller
 // union tsc narrowed it to there.
 func (l *lowerer) narrowedUnionRead(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr {
-	if !isCheckedClass(narrow) && (l.mayHaveChanged(node) || l.isPredicateNarrowed(node) && narrow != ir.Void && (!cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(narrow) || mayHoldMap(x.Type()) && !mayHoldMap(narrow))) {
+	if !isCheckedClass(narrow) && (l.mayHaveChanged(node) || l.isPredicateNarrowed(node) && narrow != ir.Void && (!cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(narrow) || dropsMapMember(x.Type(), narrow))) {
 		// Its value is checked as a dynamic value is (D-089, D-140): a tuple's or an object
 		// type's too, whose narrowed read isn't (H11b review round 1). A union narrowed to a
 		// non-container type by a user type predicate or assertion function is checked as-is
@@ -577,10 +577,10 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 		}
 	case ast.KindReturnStatement, ast.KindArrowFunction:
 		if l.function != nil && (l.function.Generator || l.function.Async || l.function.AsyncGenerator) {
-			if contextual := l.contextualType(consumer); contextual != nil {
-				return l.irTypeOrNone(contextual, consumer)
+			if parent.Kind == ast.KindArrowFunction && parent.Body() != consumer {
+				return nil
 			}
-			return nil
+			return l.stateMachineReturnType(consumer)
 		}
 		return l.function.Result
 	case ast.KindYieldExpression:
@@ -1413,7 +1413,7 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 	if x.Type() == ir.Value {
 		if !l.isDynamicSource(leftNode) {
 			narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(leftNode)), leftNode)
-			needsRecordCopy := false
+			needsCopy := false
 			if narrowed != nil {
 				var members []ir.Type
 				if nu, ok := narrowed.(*ir.Union); ok {
@@ -1426,17 +1426,38 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 						if l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR, true) {
 							return nil
 						}
-						if hasRecordType(target) && isObject(m) {
-							needsRecordCopy = true
+						if hasRecordType(target) && isObject(m) || isArray(m) && !isDynamicArray(m) || isTuple(m) {
+							needsCopy = true
 						}
 					}
 				}
 			}
+			if needsCopy && (mayHoldMap(target) || !cannotHoldArrayOrTuple(target)) &&
+				narrowed != nil && narrowed != ir.Void && narrowed != ir.Value {
+				// Verify x matches target or tsc's narrowed type as-is before copying into target,
+				// so a stale Map/Set/Record or typed array throws TypeError instead of silently
+				// copying into another member of target alongside an any[] or Record copy.
+				var narrowedMembers []ir.Type
+				if nu, ok := narrowed.(*ir.Union); ok {
+					narrowedMembers = nu.Members
+				} else {
+					narrowedMembers = []ir.Type{narrowed}
+				}
+				allowed := l.unionWith(target, narrowedMembers)
+				verified := l.checkedProgramConversion(x, allowed, wholeNode)
+				if verified == nil {
+					return nil
+				}
+				if fu, ok := verified.(*ir.FromUnion); ok {
+					fu.AsIs = true
+				}
+				x = box(verified)
+			}
 			checked := l.checkedProgramConversion(x, target, wholeNode)
 			if fu, ok := checked.(*ir.FromUnion); ok {
-				if mayHoldMap(target) && (narrowed == nil || narrowed == ir.Void || !mayHoldMap(narrowed)) && !needsRecordCopy {
+				if mayHoldMap(target) && !needsCopy {
 					fu.AsIs = true
-				} else if (narrowed == nil || narrowed == ir.Void || cannotHoldArrayOrTuple(narrowed)) &&
+				} else if !needsCopy && (narrowed == nil || narrowed == ir.Void || cannotHoldArrayOrTuple(narrowed)) &&
 					!cannotHoldArrayOrTuple(target) && !hasDynamicArray(target) &&
 					!l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode)) {
 					fu.AsIs = true
@@ -1447,6 +1468,61 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 		return l.checkedConversion(x, target, wholeNode)
 	}
 	return l.convert(x, target, leftNode)
+}
+
+func dropsMapMember(from, to ir.Type) bool {
+	u, ok := from.(*ir.Union)
+	if !ok {
+		return false
+	}
+	for _, m := range u.Members {
+		if _, isMap := m.(*ir.MapType); isMap && !holdsMember(to, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// stateMachineReturnType returns the unwrapped IR return value type T of the enclosing
+// async (Promise<T>), generator (Generator<Y, T, N>), or async-generator
+// (AsyncGenerator<Y, T, N>) function, without collapsing T | PromiseLike<T> to ir.Value.
+func (l *lowerer) stateMachineReturnType(node *ast.Node) ir.Type {
+	if contextual := l.contextualType(node); contextual != nil && contextual.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+		return ir.Value
+	}
+	fnNode := l.funcNodes[l.function]
+	if fnNode == nil {
+		return nil
+	}
+	sig := l.checker.GetSignatureFromDeclaration(fnNode)
+	if sig == nil {
+		return nil
+	}
+	ret := l.returnTypeOf(sig)
+	var returned *checker.Type
+	switch {
+	case l.function.AsyncGenerator:
+		if l.isAsyncIteratorType(ret) {
+			if args := l.checker.GetTypeArguments(ret); len(args) >= 2 {
+				returned = args[1]
+			}
+		}
+	case l.function.Async:
+		if l.isPromiseType(ret) {
+			if args := l.checker.GetTypeArguments(ret); len(args) >= 1 {
+				returned = args[0]
+			}
+		}
+	case l.function.Generator:
+		_, returned, _ = l.iterationTypes(ret)
+	}
+	if returned == nil {
+		return nil
+	}
+	if returned.Flags()&checker.TypeFlagsVoid != 0 {
+		return ir.Undefined
+	}
+	return l.irTypeOrNone(returned, node)
 }
 
 func mayHoldMap(t ir.Type) bool {
@@ -1986,8 +2062,66 @@ func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.
 		}
 		result = l.shortCircuitAndResult(node, x.Type(), result)
 	}
+	if op == ir.Or {
+		result = l.widenOrResult(node, result, y.Type())
+	}
 	result = l.shortCircuitAndResult(node, y.Type(), result)
 	return l.unionLogicalResult(node, op, x, y, result, right)
+}
+
+// widenOrResult widens result in `left || right` when tsc simplified the whole expression
+// to a never-falsy narrowed left type that differs from rightType, mirroring sameType's
+// commonClass / asContextualInterface and honoring direct union or any/unknown contexts.
+func (l *lowerer) widenOrResult(node *ast.Node, result, rightType ir.Type) ir.Type {
+	if result == rightType {
+		return result
+	}
+	if isObject(result) && isObject(rightType) {
+		if widened := l.commonOrContextualObject(node, result, rightType); widened != nil {
+			return widened
+		}
+	}
+	ctx := l.directContextualType(valueConsumer(node))
+	if ctx == ir.Value {
+		return ir.Value
+	}
+	if ctxU, ok := ctx.(*ir.Union); ok && targetHoldsType(ctxU, result) && targetHoldsType(ctxU, rightType) {
+		return ctxU
+	}
+	return result
+}
+
+// commonOrContextualObject widens two distinct object types a and b in `u || rhs` to a
+// common base class or contextual interface, mirroring sameType's commonClass and
+// asContextualInterface when tsc simplifies `u || rhs` to a never-falsy narrowed left type.
+func (l *lowerer) commonOrContextualObject(node *ast.Node, a, b ir.Type) ir.Type {
+	if iface, ok := a.(*ir.Interface); ok && unprovided(b, iface) == "" {
+		return iface
+	}
+	if iface, ok := b.(*ir.Interface); ok && unprovided(a, iface) == "" {
+		return iface
+	}
+	if ac, ok1 := a.(*ir.Class); ok1 {
+		if bc, ok2 := b.(*ir.Class); ok2 {
+			for ancestor := ac; ancestor != nil; ancestor = ancestor.Parent {
+				if bc.IsSubclassOf(ancestor) {
+					return ancestor
+				}
+			}
+		}
+	}
+	if contextual := l.contextualType(node); contextual != nil && l.isObjectType(contextual) {
+		if iface := l.interfaceOf(contextual, node); iface != nil && unprovided(a, iface) == "" && unprovided(b, iface) == "" {
+			return iface
+		}
+	}
+	if ctxIface, ok := l.directContextualType(valueConsumer(node)).(*ir.Interface); ok && unprovided(a, ctxIface) == "" && unprovided(b, ctxIface) == "" {
+		return ctxIface
+	}
+	if ctxU, ok := l.directContextualType(valueConsumer(node)).(*ir.Union); ok && targetHoldsType(ctxU, a) && targetHoldsType(ctxU, b) {
+		return ctxU
+	}
+	return nil
 }
 
 func (l *lowerer) unionLogicalResult(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.Expr, result ir.Type, right *ast.Node) ir.Expr {

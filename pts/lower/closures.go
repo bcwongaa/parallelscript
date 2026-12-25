@@ -663,7 +663,7 @@ func (l *lowerer) adaptSkipping(value ir.Expr, to *ir.FuncType, skip int, node *
 	from := value.Type().(*ir.FuncType)
 	wrapped := l.newLocal("adapted", from)
 	fn := &ir.Func{Name: l.closureName("adapter", node), Module: l.function.Module, Pos: l.pos(node), Result: to.Result,
-		Closure: true, Outer: l.function, Adapts: true, Captures: []*ir.Local{wrapped}}
+		Closure: true, Outer: l.function, Adapts: true, ForwardDynamic: forward == nil, Captures: []*ir.Local{wrapped}}
 	failed := false
 	l.inFunction(fn, func() {
 		for i, t := range to.Params {

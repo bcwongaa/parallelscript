@@ -123,6 +123,13 @@ func (e *emitter) dynamicEntries(program *ir.Program, write func(name string, se
 
 	for _, f := range e.closureOrder {
 		write(closureDynamicEntry(e.closureNames[f]), "pts_closure *self", func() {
+			if f.ForwardDynamic && len(f.Captures) == 1 && !f.Captures[0].Cell {
+				if _, ok := f.Captures[0].Type.(*ir.FuncType); ok {
+					name := e.closureNames[f]
+					e.line(1, "return pts_dynamic_call_closure(((pts_closure_%s *)self)->%s, argc, argv);", name, e.captureField(f, f.Captures[0]))
+					return
+				}
+			}
 			params := paramTypes(f.Params)
 			args := append([]string{"self"}, e.dynamicArguments(params)...)
 			code := "((" + e.functionPointer(&ir.FuncType{Params: params, Result: f.Result}) + ")self->code)"

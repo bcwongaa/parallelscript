@@ -144,6 +144,9 @@ func (l *lowerer) guardedFilterResult(call *ast.CallExpression, array *ir.Array)
 // guardedFindElem is the narrower element type `a.find(guard)` / `a.findLast(guard)` returns
 // when its callback is a type guard narrowing a's elements, or nil when unnarrowed.
 func (l *lowerer) guardedFindElem(call *ast.CallExpression, array *ir.Array, checked bool) ir.Type {
+	if holdsDynamicValues(array.Elem, map[ir.Type]bool{}) {
+		return nil // dynamic array elements are checked at use (trustsDynamic is false)
+	}
 	ret := l.irTypeOrNone(l.typeAt(call.AsNode()), call.AsNode())
 	if ret == nil || ret == ir.Void || ret == ir.Value {
 		return nil
@@ -158,16 +161,10 @@ func (l *lowerer) guardedFindElem(call *ast.CallExpression, array *ir.Array, che
 			elem = l.withoutUndefined(retU)
 		}
 	}
-	if elem == nil || elem == ir.Void {
+	if elem == nil || elem == ir.Void || elem == ir.Value || elem == array.Elem {
 		return nil
 	}
-	if isSubclassElement(array.Elem, elem) {
-		return elem
-	}
-	if union, ok := array.Elem.(*ir.Union); ok && isNarrowing(union, elem) {
-		return elem
-	}
-	return nil
+	return elem
 }
 
 // isSubclassElement reports whether to is a class (not a shape) that descends from from, a class.
@@ -419,7 +416,11 @@ func (h *helperBuilder) find(base string) []ir.Stmt {
 			if isSubclassElement(h.key.array.Elem, h.key.findElem) {
 				matched = downcast(element, h.key.findElem.(*ir.Class))
 			} else if isCheckedClass(h.key.findElem) {
-				matched = &ir.FromUnion{X: element, To: h.key.findElem}
+				x := element
+				if !isDynamic(x.Type()) {
+					x = box(x)
+				}
+				matched = &ir.FromUnion{X: x, To: h.key.findElem}
 			} else {
 				matched = &ir.FromUnion{X: box(element), To: h.key.findElem, AsIs: true}
 			}

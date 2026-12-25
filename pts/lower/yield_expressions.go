@@ -346,6 +346,9 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	if op == ast.KindAmpersandAmpersandToken {
 		t = l.shortCircuitAndResult(node, left.Type(), t)
 	}
+	if op == ast.KindBarBarToken {
+		t = l.widenOrResult(node, t, thenExpr.Type())
+	}
 	t = l.shortCircuitAndResult(node, thenExpr.Type(), t)
 	chosen := l.newLocal("chosen", t)
 	if op == ast.KindAmpersandAmpersandToken {

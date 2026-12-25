@@ -603,6 +603,12 @@ func (l *lowerer) placeType(node *ast.Node) ir.Type {
 			return nil // a literal made as its own type (`console.log([k, v])`'s string[]), not its context's
 		}
 	case ast.KindReturnStatement, ast.KindArrowFunction:
+		if l.function != nil && (l.function.Generator || l.function.Async || l.function.AsyncGenerator) {
+			if node.Parent.Kind == ast.KindArrowFunction && node.Parent.Body() != node {
+				return nil
+			}
+			return l.stateMachineReturnType(node)
+		}
 		return l.function.Result
 	case ast.KindYieldExpression:
 		yielded, _, _ := l.iterationTypes(l.generatorType()) // as yieldPoint converts it
@@ -864,7 +870,7 @@ func (l *lowerer) looseValue(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr 
 		return x
 	case l.mayHaveChanged(node):
 		return &ir.FromUnion{X: box(x), To: t} // a dynamic value's checked conversion
-	case l.isPredicateNarrowed(node) && (!cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(t) || mayHoldMap(x.Type()) && !mayHoldMap(t)):
+	case l.isPredicateNarrowed(node) && (!cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(t) || dropsMapMember(x.Type(), t)):
 		return &ir.FromUnion{X: box(x), To: t, AsIs: true}
 	}
 	return &ir.FromUnion{X: x, To: t}
