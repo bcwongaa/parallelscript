@@ -1,0 +1,80 @@
+// The microtasks a timer's callback queues run once the timer is set again or done, and
+// only when the next timer of its list is known to be due, as in Node's listOnTimeout
+// (H19d, D-245).
+function spin(ms: number): void {
+  const end = performance.now() + ms;
+  while (performance.now() < end) {}
+}
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+// a refresh in a microtask moves an interval that is already set again
+{
+  const log: string[] = [];
+  let runs = 0;
+  const interval = setInterval(async () => {
+    log.push(`interval ${++runs}`);
+    if (runs === 2) {
+      clearInterval(interval);
+      return;
+    }
+    setTimeout(() => log.push("between"), 60);
+    spin(40);
+    await null;
+    interval.refresh();
+  }, 40);
+  await sleep(300);
+  console.log(log.join(", "));
+}
+
+// the next timer is due when the microtask refreshes it: it runs all the same, once
+{
+  const log: string[] = [];
+  const a = setTimeout(() => {
+    log.push("a");
+    Promise.resolve().then(() => b.refresh());
+  }, 10);
+  const b = setTimeout(() => log.push("b"), 10);
+  const c = setTimeout(() => log.push("c"), 10);
+  spin(20);
+  await sleep(80);
+  console.log(log.join(", "), a.hasRef(), c.hasRef());
+}
+
+// one that the microtask clears doesn't run
+{
+  const log: string[] = [];
+  setTimeout(() => {
+    log.push("a");
+    queueMicrotask(() => clearTimeout(b));
+  }, 10);
+  const b = setTimeout(() => log.push("b"), 10);
+  setTimeout(() => log.push("c"), 10);
+  spin(20);
+  await sleep(50);
+  console.log(log.join(", "));
+}
+
+// a timer that has fired is set again by its own microtask
+{
+  let fired = 0;
+  const t = setTimeout(async () => {
+    fired++;
+    await null;
+    if (fired < 3) t.refresh();
+  }, 5);
+  await sleep(120);
+  console.log("fired", fired);
+}
+
+// a callback that clears its own timer, then sets one of the same duration
+{
+  const log: string[] = [];
+  const t = setTimeout(() => {
+    clearTimeout(t);
+    log.push("first");
+    setTimeout(() => log.push("second"), 7);
+    t.refresh();
+  }, 7);
+  await sleep(80);
+  console.log(log.join(", "));
+}

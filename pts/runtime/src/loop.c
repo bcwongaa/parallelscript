@@ -7,32 +7,54 @@
 #include <uv.h>
 
 /*
- * The event loop's timers (D-114) on the thread's libuv loop (scheduler.c, D-121), as
- * Node's. setTimeout and setInterval timers wait in a heap ordered by when they are due,
- * then by when they were scheduled, behind one uv timer armed for the first;
- * setImmediate's callbacks wait in a queue that a uv check handle runs after the loop
- * polls. Microtasks run after each callback, as in Node.
+ * The event loop's timers (D-114, D-245) on the thread's libuv loop (scheduler.c, D-121),
+ * as Node's. setTimeout and setInterval timers of one duration wait in a list, in the
+ * order they were set, and the lists wait in a heap ordered by when each is due, then by
+ * when it was made or last put back, behind one uv timer armed for the first. So a timer
+ * may run before one that was due earlier, when its duration's list comes first; Node's
+ * lib/internal/timers.js orders them this way. setImmediate's callbacks wait in a queue
+ * that a uv check handle runs after the loop polls. Microtasks run after each callback,
+ * as in Node.
  *
  * A timer or immediate belongs to the loop that made it, and only that loop touches its
- * heap, queue and counts (D-139). Other threads (other loops, pool threads) may still
- * clear, ref, unref and refresh it: clearing takes effect at once through the atomic
- * active flag, so the callback doesn't start after clearTimeout returns, and the rest
- * runs on the owning loop by a message (pts_post_call).
+ * lists, heap, queue and counts (D-139). Other threads (other loops, pool threads) may
+ * still clear, ref, unref and refresh it: clearing takes effect at once through the atomic
+ * phase, so the callback doesn't start after clearTimeout returns, and the rest runs on
+ * the owning loop by a message (pts_post_call).
  */
+
+typedef struct timer_list timer_list;
+
+/* Where a timer is in its life; any thread may clear it, its loop does the rest. */
+enum timer_phase {
+  TIMER_CLEARED, /* for good: refresh doesn't set it again */
+  TIMER_ACTIVE,  /* in a list, or running */
+  TIMER_FIRED,   /* a setTimeout whose callback has run; refresh sets it again (C135) */
+};
 
 struct pts_timer {
   const pts_type *type;
   pts_value callback;
   pts_array *args;            /* the arguments to call it with, or NULL */
   uint64_t delay;             /* in ms, at least 1 */
-  uint64_t due;               /* in the loop's ms */
-  uint64_t order;             /* when it was scheduled, among timers due at the same time */
-  size_t slot;                /* its index in the heap while it is there */
+  uint64_t start;             /* the loop's ms it counts its delay from */
+  timer_list *list;           /* the list it waits in, or NULL */
+  pts_timer *previous, *next; /* in that list */
   uint16_t loop;              /* the loop it belongs to */
   bool repeat;                /* setInterval's */
-  bool counted;               /* counted in its loop's referenced timers while in the heap */
-  atomic_bool active;         /* in the heap, or running, and not cleared */
+  bool counted;               /* counted in its loop's referenced timers while in a list */
+  _Atomic(enum timer_phase) phase;
   atomic_bool referenced;     /* keeps the loop alive (ref, unref): what the program asked, which the loop applies */
+};
+
+/* The waiting timers of one duration, in the order they were set (Node's TimersList). */
+struct timer_list {
+  uint64_t delay;
+  uint64_t due;   /* no later than its first timer is, in the loop's ms */
+  uint64_t order; /* when it was made or put back, among lists due at the same time */
+  size_t slot;    /* its index in the heap */
+  pts_timer *first, *last;
+  timer_list *chain; /* the next list in its bucket */
 };
 
 const pts_type pts_type_builtin_Timeout = {
@@ -63,9 +85,12 @@ typedef struct loop_state {
   uv_timer_t *timer;
   uv_check_t *check;
   uv_idle_t *idle; /* keeps the loop from blocking in poll while immediates wait */
-  pts_timer **heap;
+  timer_list **heap; /* every list, the first due first */
+  timer_list **buckets; /* every list by its duration: as many buckets as the heap has room for lists, a power of two */
   size_t count, capacity;
   uint64_t order;
+  uint64_t earliest; /* on_timer runs no sooner than this, in the loop's ms */
+  bool running;      /* on_timer is running callbacks */
   size_t referenced; /* active timers that keep the loop alive */
   immediate *first, *last;
 } loop_state;
@@ -99,26 +124,26 @@ void pts_loop_init(void) {
   state = s;
 }
 
-/* ---------------------------------------------------------------- the heap of timers */
+/* ---------------------------------------------------------------- lists of timers, and the heap of lists */
 
-static bool earlier(const pts_timer *a, const pts_timer *b) { return a->due < b->due || (a->due == b->due && a->order < b->order); }
+static bool earlier(const timer_list *a, const timer_list *b) { return a->due < b->due || (a->due == b->due && a->order < b->order); }
 
-static void place(loop_state *s, size_t slot, pts_timer *timer) {
-  s->heap[slot] = timer;
-  timer->slot = slot;
+static void place(loop_state *s, size_t slot, timer_list *list) {
+  s->heap[slot] = list;
+  list->slot = slot;
 }
 
 static void sift_up(loop_state *s, size_t slot) {
-  pts_timer *timer = s->heap[slot];
-  while (slot > 0 && earlier(timer, s->heap[(slot - 1) / 2])) {
+  timer_list *list = s->heap[slot];
+  while (slot > 0 && earlier(list, s->heap[(slot - 1) / 2])) {
     place(s, slot, s->heap[(slot - 1) / 2]);
     slot = (slot - 1) / 2;
   }
-  place(s, slot, timer);
+  place(s, slot, list);
 }
 
 static void sift_down(loop_state *s, size_t slot) {
-  pts_timer *timer = s->heap[slot];
+  timer_list *list = s->heap[slot];
   for (;;) {
     size_t child = 2 * slot + 1;
     if (child >= s->count) {
@@ -127,13 +152,78 @@ static void sift_down(loop_state *s, size_t slot) {
     if (child + 1 < s->count && earlier(s->heap[child + 1], s->heap[child])) {
       child++;
     }
-    if (!earlier(s->heap[child], timer)) {
+    if (!earlier(s->heap[child], list)) {
       break;
     }
     place(s, slot, s->heap[child]);
     slot = child;
   }
-  place(s, slot, timer);
+  place(s, slot, list);
+}
+
+/* The bucket of a duration's list; capacity is a power of two. Fibonacci hashing, so that durations with a common factor spread. */
+static timer_list **bucket_of(timer_list **buckets, size_t capacity, uint64_t delay) {
+  return &buckets[(delay * UINT64_C(0x9E3779B97F4A7C15) >> 32) & (capacity - 1)];
+}
+
+static timer_list *find_list(const loop_state *s, uint64_t delay) {
+  timer_list *list = s->capacity == 0 ? NULL : *bucket_of(s->buckets, s->capacity, delay);
+  while (list != NULL && list->delay != delay) {
+    list = list->chain;
+  }
+  return list;
+}
+
+/* Makes room for one more list in the heap and the buckets. */
+static void reserve_list(loop_state *s) {
+  if (s->count < s->capacity) {
+    return;
+  }
+  size_t capacity = s->capacity ? 2 * s->capacity : 16;
+  timer_list **heap = checked(GC_MALLOC(capacity * sizeof *heap));
+  timer_list **buckets = checked(GC_MALLOC(capacity * sizeof *buckets));
+  for (size_t i = 0; i < s->count; i++) {
+    timer_list **bucket = bucket_of(buckets, capacity, s->heap[i]->delay);
+    heap[i] = s->heap[i];
+    heap[i]->chain = *bucket;
+    *bucket = heap[i];
+  }
+  pts_publish();
+  s->heap = heap;
+  s->buckets = buckets;
+  s->capacity = capacity;
+}
+
+/* A new empty list for a duration that has none. */
+static timer_list *add_list(loop_state *s, uint64_t delay, uint64_t due) {
+  reserve_list(s);
+  timer_list *list = checked(GC_MALLOC(sizeof *list));
+  timer_list **bucket = bucket_of(s->buckets, s->capacity, delay);
+  list->delay = delay;
+  list->due = due;
+  list->order = s->order++;
+  list->chain = *bucket;
+  pts_publish(); /* the list, before the heap and its bucket hold it (D-226) */
+  *bucket = list;
+  place(s, s->count++, list);
+  sift_up(s, list->slot);
+  return list;
+}
+
+static void remove_list(loop_state *s, timer_list *list) {
+  timer_list **link = bucket_of(s->buckets, s->capacity, list->delay);
+  while (*link != list) {
+    link = &(*link)->chain;
+  }
+  *link = list->chain;
+  size_t slot = list->slot;
+  timer_list *last = s->heap[--s->count];
+  s->heap[s->count] = NULL;
+  if (slot < s->count) {
+    place(s, slot, last);
+    sift_up(s, slot);
+    sift_down(s, last->slot);
+  }
 }
 
 /* The loop's time read afresh, as Node's getLibuvNow reads it: the time cached at the loop's last turn is stale after synchronous work or a sleep. */
@@ -142,13 +232,17 @@ static uint64_t now_of(loop_state *s) {
   return uv_now(s->loop);
 }
 
-/* Arms the uv timer for the first timer due, and keeps the loop alive while a referenced timer waits; now is now_of's, not the time before callbacks that ran meanwhile, which libuv would wait from. */
-static void arm(loop_state *s, uint64_t now) {
+/* Arms the uv timer for the first list due, and keeps the loop alive while a referenced timer waits. libuv waits from the time it last read, so the time is read afresh: callbacks may have run since. What timer callbacks do to the timers is armed for once, when they have all run (on_timer): reading the time at each set, clear or unref would push `earliest` past timers that are already due. */
+static void arm(loop_state *s) {
+  if (s->running) {
+    return; /* on_timer arms once its timers have run */
+  }
   if (s->count == 0) {
     uv_timer_stop(s->timer);
     return;
   }
-  uint64_t due = s->heap[0]->due;
+  uint64_t now = now_of(s);
+  uint64_t due = s->heap[0]->due > s->earliest ? s->heap[0]->due : s->earliest;
   uv_timer_start(s->timer, on_timer, due > now ? due - now : 0, 0);
   if (s->referenced > 0) {
     uv_ref((uv_handle_t *)s->timer);
@@ -157,42 +251,34 @@ static void arm(loop_state *s, uint64_t now) {
   }
 }
 
-/* Puts a timer in the heap, due its delay after start (the loop's time when it was scheduled, now_of). */
+/* Takes a timer out of its list, and out of the loop's count of referenced timers; the list stays, also when it is empty. */
+static void unlink_timer(loop_state *s, pts_timer *timer) {
+  timer_list *list = timer->list;
+  *(timer->previous == NULL ? &list->first : &timer->previous->next) = timer->next;
+  *(timer->next == NULL ? &list->last : &timer->next->previous) = timer->previous;
+  timer->list = NULL;
+  timer->previous = timer->next = NULL;
+  s->referenced -= timer->counted;
+}
+
+/* Puts a timer at the end of its duration's list, due its delay after start (the loop's time when it was scheduled, now_of). A list keeps the due time of the timer it was made for. */
 static void schedule(loop_state *s, pts_timer *timer, uint64_t start) {
-  if (s->count == s->capacity) {
-    size_t capacity = s->capacity ? 2 * s->capacity : 16;
-    pts_timer **heap = checked(GC_MALLOC(capacity * sizeof *heap));
-    for (size_t i = 0; i < s->count; i++) {
-      heap[i] = s->heap[i];
-    }
-    pts_publish();
-    s->heap = heap;
-    s->capacity = capacity;
+  if (timer->list != NULL) {
+    unlink_timer(s, timer);
   }
-  timer->due = start + timer->delay;
-  timer->order = s->order++;
+  timer_list *list = find_list(s, timer->delay);
+  if (list == NULL) {
+    list = add_list(s, timer->delay, start + timer->delay);
+  }
+  timer->start = start;
   timer->counted = atomic_load(&timer->referenced);
   s->referenced += timer->counted;
-  pts_publish(); /* the timer and a new heap, before the heap holds them (D-226) */
-  place(s, s->count++, timer);
-  sift_up(s, timer->slot);
+  timer->list = list;
+  timer->previous = list->last;
+  pts_publish(); /* the timer, before its list holds it (D-226) */
+  *(list->last == NULL ? &list->first : &list->last->next) = timer;
+  list->last = timer;
 }
-
-/* Takes a timer out of the heap, and out of the loop's count of referenced timers. */
-static void unschedule(loop_state *s, pts_timer *timer) {
-  size_t slot = timer->slot;
-  pts_timer *last = s->heap[--s->count];
-  s->heap[s->count] = NULL;
-  s->referenced -= timer->counted;
-  if (slot < s->count) {
-    place(s, slot, last);
-    sift_up(s, slot);
-    sift_down(s, last->slot);
-  }
-}
-
-/* Whether a timer of this loop waits in its heap (it isn't running, fired or cleared out). */
-static bool waiting(const loop_state *s, const pts_timer *timer) { return s->count > timer->slot && s->heap[timer->slot] == timer; }
 
 /* Runs a callback with its arguments; then the microtasks it queued run, as after every callback in Node. */
 static void run_callback(pts_value callback, pts_array *args) {
@@ -203,28 +289,62 @@ static void run_callback(pts_value callback, pts_array *args) {
     argv[i] = pts_array_element(args, (double)i);
   }
   pts_dynamic_call(callback, text, (uint32_t)argc, argv);
-  pts_run_microtasks();
 }
 
-/* Node's processTimers: every timer due by now, in order, each followed by its microtasks; an interval is due again its delay after its callback started (Node's getLibuvNow before it). */
-static void on_timer(uv_timer_t *handle) {
-  loop_state *s = handle->data;
-  uint64_t now = uv_now(s->loop);
-  while (s->count > 0 && s->heap[0]->due <= now) {
-    pts_timer *timer = s->heap[0];
-    unschedule(s, timer);
-    if (!atomic_load(&timer->active)) {
+/* Node's listOnTimeout: the timers of a list that is due, in order, each followed by its microtasks. At the first that isn't due by now the list goes back in the heap for it. An interval is due again its delay after its callback started (Node's getLibuvNow before it). */
+static void run_list(loop_state *s, timer_list *list, uint64_t now) {
+  pts_timer *timer;
+  bool ran = false;
+  while ((timer = list->first) != NULL) {
+    uint64_t due = timer->start + timer->delay;
+    if (due > now) {
+      list->due = due;
+      list->order = s->order++;
+      sift_down(s, list->slot);
+      return;
+    }
+    if (ran) {
+      pts_run_microtasks();
+    }
+    ran = true;
+    if (timer->list != NULL) {
+      unlink_timer(s, timer);
+    }
+    if (atomic_load(&timer->phase) != TIMER_ACTIVE) {
       continue; /* cleared by another thread, whose message hasn't come yet */
     }
     uint64_t started = timer->repeat ? now_of(s) : now;
     run_callback(timer->callback, timer->args);
-    if (atomic_load(&timer->active) && timer->repeat) {
+    if (timer->repeat && atomic_load(&timer->phase) == TIMER_ACTIVE) {
       schedule(s, timer, started);
-    } else {
-      atomic_store(&timer->active, false);
+    } else if (timer->list == NULL) { /* not refreshed by its callback */
+      enum timer_phase running = TIMER_ACTIVE;
+      atomic_compare_exchange_strong(&timer->phase, &running, TIMER_FIRED);
     }
   }
-  arm(s, now_of(s));
+  if (find_list(s, list->delay) == list) { /* a callback may have cleared its last timer, and the list with it */
+    remove_list(s, list);
+  }
+}
+
+/* Node's processTimers: every list due by now, in order. The next one runs no sooner than 1 ms after libuv last read the time, as in Node's RunTimers: that was before the last callback, unless the callback set a timer. */
+static void on_timer(uv_timer_t *handle) {
+  loop_state *s = handle->data;
+  uint64_t now = now_of(s);
+  bool ran = false;
+  s->running = true;
+  while (s->count > 0 && s->heap[0]->due <= now) {
+    timer_list *list = s->heap[0];
+    if (ran) {
+      pts_run_microtasks();
+    }
+    ran = true;
+    run_list(s, list, now);
+  }
+  s->earliest = uv_now(s->loop) + 1;
+  pts_run_microtasks();
+  s->running = false;
+  arm(s);
 }
 
 /* The delay setTimeout takes: at least 1 ms, and 1 for anything that isn't a number of ms up to 2^31 - 1, as Node's. */
@@ -249,11 +369,10 @@ pts_value pts_timer_set(pts_value callback, pts_value ms, pts_array *args, bool 
   timer->delay = delay_of(ms);
   timer->repeat = repeat;
   timer->loop = pts_own_loop(); /* whose heap it is in, also when this thread helps another loop's operation */
-  atomic_init(&timer->active, true);
+  atomic_init(&timer->phase, TIMER_ACTIVE);
   atomic_init(&timer->referenced, true);
-  uint64_t now = now_of(state);
-  schedule(state, timer, now);
-  arm(state, now);
+  schedule(state, timer, now_of(state));
+  arm(state);
   pts_publish();
   return pts_value_from_object(timer);
 }
@@ -274,31 +393,38 @@ static void on_owner(pts_timer *timer, void (*operation)(void *timer)) {
   }
 }
 
-/* On the timer's loop: a cleared timer leaves the heap. */
+/* On the timer's loop: a cleared timer leaves its list. The list goes with a referenced timer that was its last, and stays until it is due after an unreferenced one, which Node's internals set and clear often: the next timer of that duration then takes the list's place in the order. */
 static void remove_cleared(void *data) {
   pts_timer *timer = data;
-  if (waiting(state, timer)) {
-    unschedule(state, timer);
-    arm(state, now_of(state));
+  timer_list *list = timer->list;
+  if (list != NULL) {
+    unlink_timer(state, timer);
+  } else {
+    list = find_list(state, timer->delay); /* a running timer that clears itself */
+  }
+  if (list != NULL) {
+    if (atomic_load(&timer->referenced) && list->first == NULL) {
+      remove_list(state, list);
+    }
+    arm(state);
   }
 }
 
 void pts_timer_clear(pts_value value) {
   pts_timer *timer = as_timer(value);
-  if (timer == NULL || !atomic_exchange(&timer->active, false)) {
-    return; /* clearTimeout of undefined, of another value, or of a timer that has fired: nothing */
+  if (timer != NULL && atomic_exchange(&timer->phase, TIMER_CLEARED) == TIMER_ACTIVE) { /* clearTimeout of undefined, of another value, or of a timer that has fired: nothing to remove */
+    on_owner(timer, remove_cleared);
   }
-  on_owner(timer, remove_cleared);
 }
 
 /* On the timer's loop: its count of referenced timers follows what the program asked of the timer. */
 static void apply_ref(void *data) {
   pts_timer *timer = data;
   bool referenced = atomic_load(&timer->referenced);
-  if (waiting(state, timer) && timer->counted != referenced) {
+  if (timer->list != NULL && timer->counted != referenced) {
     timer->counted = referenced;
     state->referenced += referenced ? 1 : (size_t)-1;
-    arm(state, now_of(state));
+    arm(state);
   }
 }
 
@@ -315,14 +441,13 @@ bool pts_timer_has_ref(pts_value value) {
   return timer != NULL && atomic_load(&timer->referenced);
 }
 
-/* On the timer's loop: a waiting timer is due its delay from now. */
+/* On the timer's loop: a timer that isn't cleared is due its delay from now, also one that has fired (C135). An interval's callback schedules it once more when it returns, from when it started. */
 static void reschedule(void *data) {
   pts_timer *timer = data;
-  if (atomic_load(&timer->active) && waiting(state, timer)) {
-    unschedule(state, timer);
-    uint64_t now = now_of(state);
-    schedule(state, timer, now);
-    arm(state, now);
+  enum timer_phase fired = TIMER_FIRED;
+  if (atomic_compare_exchange_strong(&timer->phase, &fired, TIMER_ACTIVE) || fired == TIMER_ACTIVE) {
+    schedule(state, timer, now_of(state));
+    arm(state);
   }
 }
 
@@ -366,6 +491,7 @@ static void on_check(uv_check_t *handle) {
     }
     if (atomic_exchange(&next->active, false)) {
       run_callback(next->callback, next->args);
+      pts_run_microtasks();
     }
     if (next == last) {
       break;

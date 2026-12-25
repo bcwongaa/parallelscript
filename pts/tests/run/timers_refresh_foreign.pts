@@ -1,0 +1,51 @@
+// refresh() of a fired timer from another thread sets it again on its own loop, and a clear
+// wins over it whichever thread each comes from (D-139, D-245).
+// threads: 1 2 4
+const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+{
+  let runs = 0;
+  let ran: () => void = () => {};
+  const next = (): Promise<void> => new Promise((resolve) => { ran = () => resolve(); });
+  let run = next();
+  const timer = setTimeout(() => { runs++; ran(); }, 2);
+  await run;
+  run = next();
+  await parallel timer.refresh();
+  await run;
+  console.log("refreshed from a task after it fired:", runs);
+  run = next();
+  [timer].par.forEach((t) => { t.refresh(); });
+  await run;
+  console.log("refreshed from a .par callback after it fired:", runs);
+  await parallel clearTimeout(timer);
+  timer.refresh();
+  await parallel timer.refresh();
+  await wait(50);
+  console.log("cleared from a task, then refreshed:", runs);
+}
+
+{
+  // Refreshes and clears of many fired timers from many threads: once its clear has
+  // returned, no timer fires again.
+  let runs = 0;
+  const timers: Timeout[] = [];
+  for (let i = 0; i < 400; i++) timers.push(setTimeout(() => { runs++; }, 1 + i % 3));
+  while (runs < 400) await wait(1);
+  console.log("all fired:", runs);
+  timers.par.forEach((t, i) => {
+    t.refresh();
+    clearTimeout(t);
+    if (i % 2 === 0) t.refresh();
+  });
+  const before = runs;
+  await wait(50);
+  console.log("fired after they were cleared:", runs - before);
+}
+
+// expect:
+// refreshed from a task after it fired: 2
+// refreshed from a .par callback after it fired: 3
+// cleared from a task, then refreshed: 3
+// all fired: 400
+// fired after they were cleared: 0
