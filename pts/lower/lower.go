@@ -3737,13 +3737,18 @@ func (l *lowerer) increment(node *ast.Node, operand *ast.Node, operator ast.Kind
 // that a `&&` kept is NaN (D-246), or a TypeError where n has none.
 func (l *lowerer) unionIncrement(target place, n ir.Type, operand *ast.Node, op ir.BinaryOp, postfix, discarded bool) ir.Expr {
 	read := target.read()
-	if n == ir.Number {
-		read = toNumber(read) // also of what a call that tsc doesn't follow put there since it was narrowed
-	} else if read = l.narrowed(operand, read); read != nil && read.Type() != n {
-		read = l.checkedConversion(read, n, operand)
+	if n != ir.Number || !l.mayHaveChanged(operand) && !l.isLooseIdentifier(operand) { // else what it holds now, whatever tsc narrowed it to
+		read = l.narrowed(operand, read)
 	}
-	if read == nil {
+	switch {
+	case read == nil:
 		return nil
+	case n == ir.Number:
+		read = toNumber(read)
+	case read.Type() != n:
+		if read = l.checkedConversion(read, n, operand); read == nil {
+			return nil
+		}
 	}
 	if discarded {
 		return target.store(l.convert(&ir.Binary{Op: op, X: read, Y: one(n)}, target.valueType(), operand), false)
