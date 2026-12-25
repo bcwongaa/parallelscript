@@ -218,8 +218,10 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 	if t == nil {
 		return nil, false
 	}
-	thenStmts, thenExpr, thenOK := l.hoistedBranchValue(expr.WhenTrue, t)
-	elseStmts, elseExpr, otherwiseOK := l.hoistedBranchValue(expr.WhenFalse, t)
+	ctx := l.directContextualType(valueConsumer(node))
+	allowUndef := l.acceptsAllFalsy(node) || (ctx != nil && holdsMember(ctx, ir.Undefined))
+	thenStmts, thenExpr, thenOK := l.hoistedBranchValue(node, expr.WhenTrue, t, allowUndef)
+	elseStmts, elseExpr, otherwiseOK := l.hoistedBranchValue(node, expr.WhenFalse, t, allowUndef)
 	if !thenOK || !otherwiseOK {
 		return nil, false
 	}
@@ -335,7 +337,9 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 		return l.hoistRightOnly(node, stmts, keptLeft, t)
 	}
 	test := l.shortCircuitTest(op, expr.Left, left, unset)
-	thenStmts, thenExpr, ok := l.hoistedBranchValue(expr.Right, t)
+	ctx := l.directContextualType(valueConsumer(node))
+	allowUndef := l.acceptsAllFalsy(node) || (ctx != nil && holdsMember(ctx, ir.Undefined))
+	thenStmts, thenExpr, ok := l.hoistedBranchValue(node, expr.Right, t, allowUndef)
 	if test == nil || !ok {
 		return nil, false
 	}
@@ -511,7 +515,9 @@ func (l *lowerer) keepEvaluated(node *ast.Node, read func() ir.Expr) ([]ir.Stmt,
 // is never falsy. b is the value; a is only evaluated.
 func (l *lowerer) hoistRightOnly(node *ast.Node, stmts []ir.Stmt, keptLeft []ir.Stmt, t ir.Type) ([]ir.Stmt, bool) {
 	right := node.AsBinaryExpression().Right
-	branchStmts, branchExpr, ok := l.hoistedBranchValue(right, t)
+	ctx := l.directContextualType(valueConsumer(node))
+	allowUndef := l.acceptsAllFalsy(node) || (ctx != nil && holdsMember(ctx, ir.Undefined))
+	branchStmts, branchExpr, ok := l.hoistedBranchValue(node, right, t, allowUndef)
 	if !ok {
 		return nil, false
 	}
@@ -675,9 +681,17 @@ func targetHoldsType(target, t ir.Type) bool {
 	return holdsMember(target, t)
 }
 
+// acceptsAnyHoistedValue reports whether parent, a hoisted conditional or short-circuit
+// expression, goes directly into an any/unknown/value consumer where any runtime value is
+// accepted as it is without checking branches against parent's inferred union type.
+func (l *lowerer) acceptsAnyHoistedValue(parent *ast.Node) bool {
+	consumer := valueConsumer(parent)
+	return l.directContextualType(consumer) == ir.Value || l.takesAnyValueAsIs(consumer)
+}
+
 // hoistedBranchValue evaluates node, its yields included, returning the hoisted
 // statements and the expression before conversion to the chosen local's type.
-func (l *lowerer) hoistedBranchValue(node *ast.Node, target ir.Type) ([]ir.Stmt, ir.Expr, bool) {
+func (l *lowerer) hoistedBranchValue(parent, node *ast.Node, target ir.Type, allowUndef bool) ([]ir.Stmt, ir.Expr, bool) {
 	stmts, ok := l.hoistYields(node)
 	if !ok {
 		return nil, nil, false
@@ -686,25 +700,27 @@ func (l *lowerer) hoistedBranchValue(node *ast.Node, target ir.Type) ([]ir.Stmt,
 	if x == nil {
 		return nil, nil, false
 	}
-	if x.Type() == ir.Value && target != ir.Value && !cannotHoldArrayOrTuple(target) && !l.isDynamicSource(node) {
-		rv := rightValue(node)
-		if rv.Kind == ast.KindYieldExpression || rv.Kind == ast.KindAwaitExpression {
-			pt := l.irTypeOrNone(l.typeAt(node), node)
-			if rv.Kind == ast.KindAwaitExpression && pt == ir.Void {
-				pt = ir.Undefined
-			}
-			if pt != nil && pt != ir.Void && isPrimitiveOrNullishIR(pt) && targetHoldsType(target, pt) {
-				if rv.Kind == ast.KindYieldExpression && holdsMember(target, ir.Undefined) && !holdsMember(pt, ir.Undefined) {
-					pt = l.withUndefined(pt)
+	if !l.acceptsAnyHoistedValue(parent) {
+		if x.Type() == ir.Value && target != ir.Value && !cannotHoldArrayOrTuple(target) && !l.isDynamicSource(node) {
+			rv := rightValue(node)
+			if rv.Kind == ast.KindYieldExpression || rv.Kind == ast.KindAwaitExpression {
+				pt := l.irTypeOrNone(l.typeAt(node), node)
+				if rv.Kind == ast.KindAwaitExpression && pt == ir.Void {
+					pt = ir.Undefined
 				}
-				if conv := l.checkedConversion(x, pt, node); conv != nil {
-					x = conv
+				if pt != nil && pt != ir.Void && isPrimitiveOrNullishIR(pt) && targetHoldsType(target, pt) {
+					if rv.Kind == ast.KindYieldExpression && holdsMember(target, ir.Undefined) && !holdsMember(pt, ir.Undefined) {
+						pt = l.withUndefined(pt)
+					}
+					if conv := l.checkedConversion(x, pt, node); conv != nil {
+						x = conv
+					}
 				}
 			}
 		}
-	}
-	if x = l.checkFixedTupleBranch(x, node, target, false); x == nil {
-		return nil, nil, false
+		if x = l.checkFixedTupleBranch(x, node, target, allowUndef); x == nil {
+			return nil, nil, false
+		}
 	}
 	return stmts, x, true
 }

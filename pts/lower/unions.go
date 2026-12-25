@@ -3,12 +3,14 @@ package lower
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
+	"github.com/microsoft/typescript-go/internal/jsnum"
 	"github.com/microsoft/typescript-go/pts/check"
 	"github.com/microsoft/typescript-go/pts/ir"
 )
@@ -217,7 +219,7 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 // narrowedUnionRead is x, a value of a union read at node, as narrow, the member or smaller
 // union tsc narrowed it to there.
 func (l *lowerer) narrowedUnionRead(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr {
-	if !isCheckedClass(narrow) && (l.mayHaveChanged(node) || l.isPredicateNarrowed(node) && narrow != ir.Void && !cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(narrow)) {
+	if !isCheckedClass(narrow) && (l.mayHaveChanged(node) || l.isPredicateNarrowed(node) && narrow != ir.Void && (!cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(narrow) || mayHoldMap(x.Type()) && !mayHoldMap(narrow))) {
 		// Its value is checked as a dynamic value is (D-089, D-140): a tuple's or an object
 		// type's too, whose narrowed read isn't (H11b review round 1). A union narrowed to a
 		// non-container type by a user type predicate or assertion function is checked as-is
@@ -264,19 +266,28 @@ func (l *lowerer) fixedTuplePrimitiveSlotType(node *ast.Node) ir.Type {
 	}
 	access := node.AsElementAccessExpression()
 	index := ast.SkipParentheses(access.ArgumentExpression)
-	if index.Kind != ast.KindNumericLiteral {
-		return nil
-	}
-	idx, err := strconv.Atoi(index.Text())
-	if err != nil || idx < 0 {
-		return nil
-	}
 	objType := l.checker.GetNonNullableType(l.typeAt(access.Expression))
 	if !checker.IsTupleType(objType) {
 		return nil
 	}
 	flags := objType.TargetTupleType().ElementFlags()
 	args := l.checker.GetTypeArguments(objType)
+	var idx int
+	if index.Kind == ast.KindNumericLiteral {
+		n, err := strconv.Atoi(index.Text())
+		if err != nil || n < 0 {
+			return nil
+		}
+		idx = n
+	} else if indexType := l.typeAt(index); indexType != nil && indexType.Flags()&checker.TypeFlagsNumberLiteral != 0 {
+		v := float64(indexType.AsLiteralType().Value().(jsnum.Number))
+		if v < 0 || math.Trunc(v) != v || v >= float64(len(flags)) {
+			return nil
+		}
+		idx = int(v)
+	} else {
+		return nil
+	}
 	if idx >= len(flags) || idx >= len(args) {
 		return nil
 	}
@@ -407,7 +418,7 @@ func (l *lowerer) mayLowerAsDynamicLeft(left *ast.Node) bool {
 	if l.isKeyedElement(inner) && l.isNarrowedProperty(inner) {
 		return true
 	}
-	if !l.mayHaveChanged(inner) {
+	if !l.mayHaveChanged(inner) && !l.isPredicateNarrowed(inner) {
 		return false
 	}
 	declared, narrowed := l.readTypes(inner)
@@ -565,6 +576,12 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 			return nil
 		}
 	case ast.KindReturnStatement, ast.KindArrowFunction:
+		if l.function != nil && (l.function.Generator || l.function.Async || l.function.AsyncGenerator) {
+			if contextual := l.contextualType(consumer); contextual != nil {
+				return l.irTypeOrNone(contextual, consumer)
+			}
+			return nil
+		}
 		return l.function.Result
 	case ast.KindYieldExpression:
 		yielded, _, _ := l.iterationTypes(l.generatorType())
@@ -1367,7 +1384,8 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 	if u, ok := x.Type().(*ir.Union); ok {
 		narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(leftNode)), leftNode)
 		allHeld := true
-		unnarrowedCopy := false
+		unnarrowedArrayCopy := false
+		unnarrowedMapCopy := false
 		for _, m := range u.Members {
 			if m != ir.Null && m != ir.Undefined && !holdsMember(target, m) {
 				allHeld = false
@@ -1375,8 +1393,10 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 					if l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR, false) {
 						return nil
 					}
-				} else if _, isMap := m.(*ir.MapType); isMap || !cannotHoldArrayOrTuple(m) {
-					unnarrowedCopy = true
+				} else if _, isMap := m.(*ir.MapType); isMap {
+					unnarrowedMapCopy = true
+				} else if !cannotHoldArrayOrTuple(m) {
+					unnarrowedArrayCopy = true
 				}
 			}
 		}
@@ -1384,8 +1404,8 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 			return fromUnion(x, target)
 		}
 		checked := l.checkedProgramConversion(x, target, wholeNode)
-		if fu, ok := checked.(*ir.FromUnion); ok && unnarrowedCopy &&
-			!l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode)) {
+		if fu, ok := checked.(*ir.FromUnion); ok && (unnarrowedMapCopy ||
+			unnarrowedArrayCopy && !l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode))) {
 			fu.AsIs = true
 		}
 		return checked
@@ -1393,6 +1413,7 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 	if x.Type() == ir.Value {
 		if !l.isDynamicSource(leftNode) {
 			narrowed := l.irTypeOrNone(l.checker.GetNonNullableType(l.typeAt(leftNode)), leftNode)
+			needsRecordCopy := false
 			if narrowed != nil {
 				var members []ir.Type
 				if nu, ok := narrowed.(*ir.Union); ok {
@@ -1405,21 +1426,55 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 						if l.rejectsKeptContainerCopy(m, target, wholeNode, leftIR, true) {
 							return nil
 						}
+						if hasRecordType(target) && isObject(m) {
+							needsRecordCopy = true
+						}
 					}
 				}
 			}
 			checked := l.checkedProgramConversion(x, target, wholeNode)
-			if fu, ok := checked.(*ir.FromUnion); ok &&
-				(narrowed == nil || narrowed == ir.Void || cannotHoldArrayOrTuple(narrowed)) &&
-				!cannotHoldArrayOrTuple(target) && !hasDynamicArray(target) &&
-				!l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode)) {
-				fu.AsIs = true
+			if fu, ok := checked.(*ir.FromUnion); ok {
+				if mayHoldMap(target) && (narrowed == nil || narrowed == ir.Void || !mayHoldMap(narrowed)) && !needsRecordCopy {
+					fu.AsIs = true
+				} else if (narrowed == nil || narrowed == ir.Void || cannotHoldArrayOrTuple(narrowed)) &&
+					!cannotHoldArrayOrTuple(target) && !hasDynamicArray(target) &&
+					!l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode)) {
+					fu.AsIs = true
+				}
 			}
 			return checked
 		}
 		return l.checkedConversion(x, target, wholeNode)
 	}
 	return l.convert(x, target, leftNode)
+}
+
+func mayHoldMap(t ir.Type) bool {
+	if _, ok := t.(*ir.MapType); ok {
+		return true
+	}
+	if u, ok := t.(*ir.Union); ok {
+		for _, m := range u.Members {
+			if _, ok := m.(*ir.MapType); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasRecordType(t ir.Type) bool {
+	if m, ok := t.(*ir.MapType); ok && m.Record {
+		return true
+	}
+	if u, ok := t.(*ir.Union); ok {
+		for _, mem := range u.Members {
+			if m, ok := mem.(*ir.MapType); ok && m.Record {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasDynamicArray(t ir.Type) bool {

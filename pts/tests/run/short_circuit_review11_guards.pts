@@ -1,0 +1,266 @@
+// no-diff: SPEC §3.4 / D-094 runtime TypeError guards for H19c Review-11 Findings 2, 3, 4:
+// - Finding 2: lying `asserts cond` (without `is`) and aliased const condition assertions
+// - Finding 3: lying Array.prototype.find / findLast / find! / filter guards
+// - Finding 4: stale-narrowed and lying-predicate Map / Set / Record short-circuiting
+// expect:
+// assert-eq-null:TypeError|kept=1
+// assert-not-u:TypeError|kept=1
+// assert-not-isarray:TypeError|kept=1
+// assert-typeof-str:TypeError|kept=1
+// assert-aliased-const:TypeError|kept=1
+// assert-tuple:TypeError|kept=2
+// find-iface:TypeError|kept=1
+// findLast-iface:TypeError|kept=1
+// find-map:TypeError|kept=1
+// find-set:TypeError|kept=1
+// find-record:TypeError|kept=1
+// find-func:TypeError|kept=1
+// find-bang-null:TypeError|kept=1
+// filter-null-as-arr:TypeError
+// stale-map-nullish:TypeError|kept=1
+// stale-map-prop:TypeError|kept=1
+// stale-set-nullish:TypeError|kept=1
+// stale-record-nullish:TypeError|kept=1
+// stale-map-or:TypeError|kept=1
+// lying-map-prop:TypeError|kept=1
+// lying-map-param-str:TypeError
+// lying-set-param:TypeError|kept=1
+
+class G11Base { constructor(public a: number) {} }
+class G11Sub extends G11Base { constructor(a: number, public b: string) { super(a); } }
+interface G11Foo { x: number; }
+
+function myAssert(c: boolean): asserts c {}
+function lieNullMap(x: Map<string, G11Sub> | null): x is null { return true; }
+function lieStrMap(x: Map<string, G11Sub> | string): x is string { return true; }
+function lieNullSet(x: Set<G11Sub> | null): x is null { return true; }
+
+function expectTE(label: string, fn: () => void, keptSize?: () => number): void {
+  try {
+    fn();
+    console.log(label + ":NO_THROW" + (keptSize ? "|kept=" + keptSize() : ""));
+  } catch (e: any) {
+    console.log(label + ":" + e.name + (keptSize ? "|kept=" + keptSize() : ""));
+  }
+}
+
+// Finding 2: asserts cond (without `is`)
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const run = (u: G11Sub[] | null, flag: boolean): void => {
+    myAssert(u === null);
+    const r: G11Base[] = (flag ? [new G11Sub(2, "b")] : u) || [new G11Base(3)];
+    r.push(new G11Base(99));
+  };
+  expectTE("assert-eq-null", () => run(kept, false), () => kept.length);
+}
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const run = (u: G11Sub[] | null, flag: boolean): void => {
+    myAssert(!u);
+    const r: G11Base[] = (flag ? [new G11Sub(2, "b")] : u) || [new G11Base(3)];
+    r.push(new G11Base(99));
+  };
+  expectTE("assert-not-u", () => run(kept, false), () => kept.length);
+}
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const run = (u: G11Sub[] | null, flag: boolean): void => {
+    myAssert(!Array.isArray(u));
+    const r: G11Base[] = (flag ? [new G11Sub(2, "b")] : u) || [new G11Base(3)];
+    r.push(new G11Base(99));
+  };
+  expectTE("assert-not-isarray", () => run(kept, false), () => kept.length);
+}
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const run = (u: G11Sub[] | string, flag: boolean): void => {
+    myAssert(typeof u === "string");
+    const r: G11Base[] | string = (flag ? [new G11Sub(2, "b")] : u) || [new G11Base(3)];
+    if (Array.isArray(r)) r.push(new G11Base(99));
+  };
+  expectTE("assert-typeof-str", () => run(kept, false), () => kept.length);
+}
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const run = (u: G11Sub[] | null, flag: boolean): void => {
+    const isOk = u === null;
+    myAssert(isOk);
+    const r: G11Base[] = (flag ? [new G11Sub(2, "b")] : u) || [new G11Base(3)];
+    r.push(new G11Base(99));
+  };
+  expectTE("assert-aliased-const", () => run(kept, false), () => kept.length);
+}
+{
+  const kept: [G11Sub, G11Sub] = [new G11Sub(1, "a"), new G11Sub(2, "b")];
+  const run = (u: [G11Sub, G11Sub] | null, flag: boolean): void => {
+    myAssert(u === null);
+    const r: G11Base[] = (flag ? [new G11Sub(2, "b")] : u) || [new G11Base(3)];
+    r.push(new G11Base(99));
+  };
+  expectTE("assert-tuple", () => run(kept, false), () => kept.length);
+}
+
+// Finding 3: lying Array.find / findLast / find! / filter
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const arr: (G11Sub[] | G11Foo)[] = [kept];
+  expectTE("find-iface", () => {
+    const f: G11Foo | undefined = arr.find((x): x is G11Foo => true);
+    const r: G11Base[] | G11Foo = (false ? [new G11Sub(2, "b")] : f) || [new G11Base(3)];
+    if (Array.isArray(r)) r.push(new G11Base(99));
+  }, () => kept.length);
+}
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const arr: (G11Sub[] | G11Foo)[] = [kept];
+  expectTE("findLast-iface", () => {
+    const f: G11Foo | undefined = arr.findLast((x): x is G11Foo => true);
+    const r: G11Base[] | G11Foo = (false ? [new G11Sub(2, "b")] : f) || [new G11Base(3)];
+    if (Array.isArray(r)) r.push(new G11Base(99));
+  }, () => kept.length);
+}
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const arr: (G11Sub[] | Map<string, number>)[] = [kept];
+  expectTE("find-map", () => {
+    const f: Map<string, number> | undefined = arr.find((x): x is Map<string, number> => true);
+    const r: G11Base[] | Map<string, number> = (false ? [new G11Sub(2, "b")] : f) || [new G11Base(3)];
+    if (Array.isArray(r)) r.push(new G11Base(99));
+  }, () => kept.length);
+}
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const arr: (G11Sub[] | Set<number>)[] = [kept];
+  expectTE("find-set", () => {
+    const f: Set<number> | undefined = arr.find((x): x is Set<number> => true);
+    const r: G11Base[] | Set<number> = (false ? [new G11Sub(2, "b")] : f) || [new G11Base(3)];
+    if (Array.isArray(r)) r.push(new G11Base(99));
+  }, () => kept.length);
+}
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const arr: (G11Sub[] | Record<string, number>)[] = [kept];
+  expectTE("find-record", () => {
+    const f: Record<string, number> | undefined = arr.find((x): x is Record<string, number> => true);
+    const r: G11Base[] | Record<string, number> = (false ? [new G11Sub(2, "b")] : f) || [new G11Base(3)];
+    if (Array.isArray(r)) r.push(new G11Base(99));
+  }, () => kept.length);
+}
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const arr: (G11Sub[] | (() => number))[] = [kept];
+  expectTE("find-func", () => {
+    const f: (() => number) | undefined = arr.find((x): x is () => number => true);
+    const r: G11Base[] | (() => number) = (false ? [new G11Sub(2, "b")] : f) || [new G11Base(3)];
+    if (Array.isArray(r)) r.push(new G11Base(99));
+  }, () => kept.length);
+}
+{
+  const kept: G11Sub[] = [new G11Sub(1, "a")];
+  const arr: (G11Sub[] | null)[] = [kept];
+  expectTE("find-bang-null", () => {
+    const f: null = arr.find((x): x is null => true)!;
+    const r: G11Base[] = (false ? [new G11Sub(2, "b")] : f) || [new G11Base(3)];
+    r.push(new G11Base(99));
+  }, () => kept.length);
+}
+{
+  const arr: (G11Base[] | null)[] = [null];
+  expectTE("filter-null-as-arr", () => {
+    const xs: G11Base[][] = arr.filter((x): x is G11Base[] => true);
+    void xs[0].length;
+  });
+}
+
+// Finding 4: stale / lying Map / Set / Record short-circuiting
+{
+  const kept: Map<string, G11Sub> = new Map([["a", new G11Sub(1, "x")]]);
+  let u: Map<string, G11Sub> | null = null;
+  function setMap(): void { u = kept; }
+  expectTE("stale-map-nullish", () => {
+    if (u === null) {
+      setMap();
+      const r: Map<string, G11Base> | null = u ?? new Map([["b", new G11Base(2)]]);
+      if (r !== null) r.set("c", new G11Base(99));
+    }
+  }, () => kept.size);
+}
+{
+  const kept: Map<string, G11Sub> = new Map([["a", new G11Sub(1, "x")]]);
+  const box: { u: Map<string, G11Sub> | null } = { u: null };
+  function setBox(): void { box.u = kept; }
+  expectTE("stale-map-prop", () => {
+    if (box.u === null) {
+      setBox();
+      const r: Map<string, G11Base> | null = box.u ?? new Map([["b", new G11Base(2)]]);
+      if (r !== null) r.set("c", new G11Base(99));
+    }
+  }, () => kept.size);
+}
+{
+  const kept: Set<G11Sub> = new Set([new G11Sub(1, "x")]);
+  let u: Set<G11Sub> | null = null;
+  function setS(): void { u = kept; }
+  expectTE("stale-set-nullish", () => {
+    if (u === null) {
+      setS();
+      const r: Set<G11Base> | null = u ?? new Set([new G11Base(2)]);
+      if (r !== null) r.add(new G11Base(99));
+    }
+  }, () => kept.size);
+}
+{
+  const kept: Record<string, G11Sub> = { a: new G11Sub(1, "x") };
+  let u: Record<string, G11Sub> | null = null;
+  function setRec(): void { u = kept; }
+  const fb: Record<string, G11Base> = { b: new G11Base(2) };
+  expectTE("stale-record-nullish", () => {
+    if (u === null) {
+      setRec();
+      const r: Record<string, G11Base> | null = u ?? fb;
+      if (r !== null) r["c"] = new G11Base(99);
+    }
+  }, () => Object.keys(kept).length);
+}
+{
+  const kept: Map<string, G11Sub> = new Map([["a", new G11Sub(1, "x")]]);
+  let u: Map<string, G11Sub> | false = false;
+  function setM(): void { u = kept; }
+  expectTE("stale-map-or", () => {
+    if (u === false) {
+      setM();
+      const r: Map<string, G11Base> = u || new Map([["b", new G11Base(2)]]);
+      r.set("c", new G11Base(99));
+    }
+  }, () => kept.size);
+}
+{
+  const kept: Map<string, G11Sub> = new Map([["a", new G11Sub(1, "x")]]);
+  const box: { u: Map<string, G11Sub> | null } = { u: kept };
+  expectTE("lying-map-prop", () => {
+    if (lieNullMap(box.u)) {
+      const r: Map<string, G11Base> | null = box.u ?? new Map([["b", new G11Base(2)]]);
+      if (r !== null) r.set("c", new G11Base(99));
+    }
+  }, () => kept.size);
+}
+{
+  const kept: Map<string, G11Sub> = new Map([["a", new G11Sub(1, "x")]]);
+  const run = (u: Map<string, G11Sub> | string): void => {
+    if (lieStrMap(u)) {
+      void u.slice(0);
+    }
+  };
+  expectTE("lying-map-param-str", () => run(kept));
+}
+{
+  const kept: Set<G11Sub> = new Set([new G11Sub(1, "x")]);
+  const run = (u: Set<G11Sub> | null): void => {
+    if (lieNullSet(u)) {
+      const r: Set<G11Base> | null = u ?? new Set([new G11Base(2)]);
+      if (r !== null) r.add(new G11Base(99));
+    }
+  };
+  expectTE("lying-set-param", () => run(kept), () => kept.size);
+}

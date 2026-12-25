@@ -31,9 +31,10 @@ func (l *lowerer) collectOutsideAssignments(files []*ast.SourceFile) {
 	}
 }
 
-// markPredicateCall records any variable passed as the narrowed parameter of a user-defined
-// type predicate (`x is T`) or assertion function (`asserts x is T`), excluding Array.isArray,
-// so narrowedUnionRead checks that a lying predicate cannot smuggle a kept container past D-094.
+// markPredicateCall records any variable passed to a user-defined type predicate (`x is T`),
+// assertion function (`asserts x is T`), or boolean assertion (`asserts cond`), excluding
+// Array.isArray, so narrowedUnionRead checks that a lying predicate cannot smuggle a kept
+// container past D-094.
 func (l *lowerer) markPredicateCall(call *ast.CallExpression) {
 	sig := l.checker.GetResolvedSignature(call.AsNode())
 	if sig == nil {
@@ -50,19 +51,34 @@ func (l *lowerer) markPredicateCall(call *ast.CallExpression) {
 		return
 	}
 	arg := rightValue(call.Arguments.Nodes[idx])
-	for arg != nil {
-		switch arg.Kind {
-		case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression:
-			arg = rightValue(arg.Expression())
-			continue
-		}
-		break
+	if arg == nil {
+		return
 	}
-	if arg != nil && arg.Kind == ast.KindIdentifier {
-		if sym := l.readSymbol(arg); sym != nil {
-			l.predicateNarrowed[sym] = true
+	seen := map[*ast.Symbol]bool{}
+	var markIdents ast.Visitor
+	markIdents = func(node *ast.Node) bool {
+		if node == nil || ast.IsTypeNode(node) || ast.IsFunctionLike(node) || ast.IsClassLike(node) {
+			return false
 		}
+		if node.Kind == ast.KindPropertyAccessExpression {
+			markIdents(node.AsPropertyAccessExpression().Expression)
+			return false
+		}
+		if node.Kind == ast.KindIdentifier {
+			if sym := l.readSymbol(node); sym != nil && !seen[sym] {
+				seen[sym] = true
+				l.predicateNarrowed[sym] = true
+				if decl := sym.ValueDeclaration; decl != nil && decl.Kind == ast.KindVariableDeclaration &&
+					decl.Initializer() != nil && ast.GetCombinedNodeFlags(decl)&ast.NodeFlagsConst != 0 {
+					markIdents(decl.Initializer())
+				}
+			}
+			return false
+		}
+		node.ForEachChild(markIdents)
+		return false
 	}
+	markIdents(arg)
 }
 
 func (l *lowerer) isPredicateNarrowed(node *ast.Node) bool {

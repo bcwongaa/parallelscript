@@ -1,0 +1,213 @@
+// Regression tests for H19c Review-11 valid-code regressions:
+// - Finding 1: honest type predicates with ||/&& (primitive/tuple/union, else branch, later typeof, asserts, template, array lit)
+// - Finding 5a: emptied variadic tuple slots in conditionals targeting T | undefined
+// - Finding 5b: unmutated variadic tuple slots with const/enum literal indices
+// - Finding 6: hoisted yield/await/tuple branches targeting any/unknown
+// Must match Node verbatim.
+// expect:
+// f1-honest:ok|fb|num|yes||num|3|42|7|null|hi:nonempty|empty:|99|hi|ok/fb||a,y,a|x,,|ok|fb|tup|val=ok|has=yes|val=empty|has=
+// f5a-emptied:undefined|undefined|undefined|undefined|undefined
+// f5b-const-idx:2|2
+// f6-hoisted-any:true|true|true|true|true|true|true|true
+
+class R11Base { constructor(public a: number) {} }
+class R11Sub extends R11Base { constructor(a: number, public b: string) { super(a); } }
+
+function isStr(x: number | string): x is string { return typeof x === "string"; }
+function isStrNull(x: string | number | null): x is string { return typeof x === "string"; }
+function assertStr(x: number | string): asserts x is string {
+  if (typeof x !== "string") throw new Error("not string");
+}
+function isTupleStr(x: [number, number] | string): x is string { return typeof x === "string"; }
+
+function testF1HonestPredicates(): string {
+  const fOr = (u: number | string): string => {
+    if (isStr(u)) return u || "fb";
+    return "num";
+  };
+  const fAnd = (u: number | string): string => {
+    if (isStr(u)) {
+      const s = u && "yes";
+      return s;
+    }
+    return "num";
+  };
+  const fElse = (u: number | string): number => {
+    if (isStr(u)) {
+      return u.length;
+    } else {
+      const n = u || 42;
+      return n;
+    }
+  };
+  const fLaterTypeof = (u: string | number | null): string => {
+    if (isStrNull(u)) {
+      return (u || "empty") + ":" + (u && "nonempty");
+    }
+    if (u === null) return "null";
+    return String(u);
+  };
+  const fAssert = (u: number | string): string => {
+    assertStr(u);
+    return (u || "fb") + "|" + (u && "ok");
+  };
+  const fArrLit = (u: string | number): string => {
+    if (isStr(u)) {
+      return [u || "x", u && "y", u ?? "z"].join(",");
+    }
+    return "n";
+  };
+  const fTup = (u: [number, number] | string): string => {
+    if (isTupleStr(u)) return u || "fb";
+    return "tup";
+  };
+  const fTpl = (u: number | string): string => {
+    if (isStr(u)) return `val=${u || "empty"}|has=${u && "yes"}`;
+    return "num";
+  };
+  return [
+    fOr("ok"), fOr(""), fOr(1),
+    fAnd("hi"), fAnd(""), fAnd(1),
+    String(fElse("abc")), String(fElse(0)), String(fElse(7)),
+    fLaterTypeof(null), fLaterTypeof("hi"), fLaterTypeof(""), fLaterTypeof(99),
+    fAssert("hi") + "/" + fAssert(""),
+    fArrLit("a"), fArrLit(""),
+    fTup("ok"), fTup(""), fTup([1, 2]),
+    fTpl("ok"), fTpl(""),
+  ].join("|");
+}
+
+function pickEmptied(t: [false, ...R11Sub[][]] | null, flag: boolean): R11Base[] | false | undefined {
+  if (t !== null) {
+    return flag ? [new R11Sub(2, "b")] : t[0];
+  }
+  return undefined;
+}
+
+function testF5aEmptiedTuples(): string {
+  const flag = false;
+  const t1: [false, ...R11Sub[][]] | null = [false];
+  t1.shift();
+  const r1: R11Base[] | false | undefined = flag ? [new R11Sub(2, "b")] : t1?.[0];
+
+  const t2: [false, ...R11Sub[][]] = [false];
+  t2.shift();
+  const r2: R11Base[] | false | undefined = flag ? [new R11Sub(2, "b")] : t2[0];
+
+  const t3: [number, ...R11Sub[][]] = [7];
+  t3.shift();
+  const r3: R11Base[] | number | undefined = flag ? [new R11Sub(2, "b")] : t3[0];
+
+  const t4: [string, ...R11Sub[][]] = ["hi"];
+  t4.shift();
+  const r4: R11Base[] | string | undefined = flag ? [new R11Sub(2, "b")] : t4[0];
+
+  const t5: [false, ...R11Sub[][]] = [false];
+  t5.shift();
+  const r5 = pickEmptied(t5, false);
+
+  return [String(r1), String(r2), String(r3), String(r4), String(r5)].join("|");
+}
+
+enum R11Idx { Zero = 0 }
+
+function testF5bConstEnumIdx(): string {
+  const flag = true;
+  const t1: [false?, ...R11Sub[][]] = [false];
+  const idx = 0;
+  const r1: R11Base[] = (flag ? [new R11Sub(2, "b")] : t1[idx]) || [new R11Base(3)];
+
+  const t2: [false?, ...R11Sub[][]] = [false];
+  const r2: R11Base[] = (flag ? [new R11Sub(2, "b")] : t2[R11Idx.Zero]) || [new R11Base(3)];
+
+  return [r1[0].a, r2[0].a].join("|");
+}
+
+async function getFresh(): Promise<R11Sub[]> {
+  return [new R11Sub(2, "b")];
+}
+
+async function testF6HoistedAnyUnknown(): Promise<string> {
+  const out: string[] = [];
+  const kept: R11Sub[] = [new R11Sub(1, "a")];
+
+  // 1. yield + tuple shift -> unknown
+  {
+    const t: [false?, ...R11Sub[][]] = [false, kept];
+    t.shift();
+    function* g(flag: boolean): Generator<number, unknown, number> {
+      const x: unknown = flag ? (yield 1, [new R11Sub(2, "b")]) : t[0];
+      return x;
+    }
+    const r = g(false).next().value;
+    out.push(String(Array.isArray(r)));
+  }
+  // 2. yield + tuple shift -> any
+  {
+    const t: [false?, ...R11Sub[][]] = [false, kept];
+    t.shift();
+    function* g(flag: boolean): Generator<number, any, number> {
+      const x: any = flag ? (yield 1, [new R11Sub(2, "b")]) : t[0];
+      return x;
+    }
+    const r = g(false).next().value;
+    out.push(String(Array.isArray(r)));
+  }
+  // 3. await + tuple shift -> unknown
+  {
+    const t: [false?, ...R11Sub[][]] = [false, kept];
+    t.shift();
+    const flag = false;
+    const x: unknown = flag ? await getFresh() : t[0];
+    out.push(String(Array.isArray(x)));
+  }
+  // 4. await + tuple shift -> any
+  {
+    const t: [false?, ...R11Sub[][]] = [false, kept];
+    t.shift();
+    const flag = false;
+    const x: any = flag ? await getFresh() : t[0];
+    out.push(String(Array.isArray(x)));
+  }
+  // 5. typed branch + yield -> unknown
+  {
+    function* g(flag: boolean): Generator<number, unknown, number> {
+      const x: unknown = flag ? [new R11Base(1)] : (yield 1);
+      return x;
+    }
+    const it: Generator<number, unknown, any> = g(false);
+    it.next();
+    out.push(String(Array.isArray(it.next([new R11Base(99)]).value)));
+  }
+  // 6. typed branch + yield -> any
+  {
+    function* g(flag: boolean): Generator<number, any, number> {
+      const x: any = flag ? [new R11Base(1)] : (yield 1);
+      return x;
+    }
+    const it: Generator<number, any, any> = g(false);
+    it.next();
+    out.push(String(Array.isArray(it.next([new R11Base(99)]).value)));
+  }
+  // 7. typed branch + await Promise<void> -> unknown
+  {
+    const p: Promise<void> = Promise.resolve([new R11Base(99)] as any);
+    const flag = false;
+    const x: unknown = flag ? [new R11Base(1)] : await p;
+    out.push(String(Array.isArray(x)));
+  }
+  // 8. typed branch + await Promise<void> -> any
+  {
+    const p: Promise<void> = Promise.resolve([new R11Base(99)] as any);
+    const flag = false;
+    const x: any = flag ? [new R11Base(1)] : await p;
+    out.push(String(Array.isArray(x)));
+  }
+
+  return out.join("|");
+}
+
+console.log("f1-honest:" + testF1HonestPredicates());
+console.log("f5a-emptied:" + testF5aEmptiedTuples());
+console.log("f5b-const-idx:" + testF5bConstEnumIdx());
+console.log("f6-hoisted-any:" + await testF6HoistedAnyUnknown());

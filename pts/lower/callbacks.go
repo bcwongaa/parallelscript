@@ -29,6 +29,7 @@ type helperKey struct {
 	callback    *ir.FuncType
 	collection  *ir.MapType
 	narrowed    *ir.Array
+	findElem    ir.Type   // find/findLast's narrowed element type when callback is a type predicate
 	flattened   *ir.Array // flatMap's result, tsc's type for the call (D-180)
 	arrayUnused bool      // the callback's array parameter, of another type, is one its literal doesn't declare
 }
@@ -108,6 +109,9 @@ func (l *lowerer) callbackMethodCall(call *ast.CallExpression, name string, arra
 	if name == "filter" && key.array != nil {
 		key.narrowed = l.guardedFilterResult(call, key.array)
 	}
+	if (name == "find" || name == "findLast") && key.array != nil {
+		key.findElem = l.guardedFindElem(call, key.array, checked)
+	}
 	if name == "flatMap" {
 		if key.flattened = l.flattenedResult(call, name); key.flattened == nil || l.spreadsOtherElements(call) || !l.keepsLeaves(args[0], ft.Result, key.flattened.Elem) {
 			return nil
@@ -133,6 +137,35 @@ func (l *lowerer) guardedFilterResult(call *ast.CallExpression, array *ir.Array)
 	}
 	if isSubclassElement(array.Elem, result.Elem) {
 		return result // `staff.filter((e) => e instanceof Salaried)` is a Salaried[]
+	}
+	return nil
+}
+
+// guardedFindElem is the narrower element type `a.find(guard)` / `a.findLast(guard)` returns
+// when its callback is a type guard narrowing a's elements, or nil when unnarrowed.
+func (l *lowerer) guardedFindElem(call *ast.CallExpression, array *ir.Array, checked bool) ir.Type {
+	ret := l.irTypeOrNone(l.typeAt(call.AsNode()), call.AsNode())
+	if ret == nil || ret == ir.Void || ret == ir.Value {
+		return nil
+	}
+	if ret == array.Elem || ret == l.withUndefined(array.Elem) {
+		return nil
+	}
+	elem := ret
+	if retU, ok := ret.(*ir.Union); ok && retU.Has(ir.Undefined) {
+		arrayUnion, isU := array.Elem.(*ir.Union)
+		if checked || !isU || !arrayUnion.Has(ir.Undefined) {
+			elem = l.withoutUndefined(retU)
+		}
+	}
+	if elem == nil || elem == ir.Void {
+		return nil
+	}
+	if isSubclassElement(array.Elem, elem) {
+		return elem
+	}
+	if union, ok := array.Elem.(*ir.Union); ok && isNarrowing(union, elem) {
+		return elem
 	}
 	return nil
 }
@@ -214,7 +247,7 @@ func (h *helperBuilder) build() *ir.Func {
 	if h.failed {
 		return nil
 	}
-	if (base == "find" || base == "findLast") && result == ir.Value && (key.typed != nil || (key.array != nil && cannotHoldArrayOrTuple(key.array.Elem))) {
+	if (base == "find" || base == "findLast") && result == ir.Value && (key.typed != nil || (key.array != nil && cannotHoldArrayOrTuple(key.array.Elem)) || (key.findElem != nil && cannotHoldArrayOrTuple(key.findElem))) {
 		l.nonContainerFns[h.fn] = true
 	}
 	return h.fn
@@ -245,6 +278,9 @@ func (h *helperBuilder) resultType() ir.Type {
 	case base == "findIndex" || base == "findLastIndex":
 		return ir.Number
 	case key.method == "find!" || key.method == "findLast!":
+		if key.findElem != nil {
+			return key.findElem
+		}
 		return elem
 	case base == "find" || base == "findLast":
 		return ir.Value
@@ -296,7 +332,7 @@ func (h *helperBuilder) body() []ir.Stmt {
 			if h.key.narrowed != nil && isSubclassElement(h.key.array.Elem, resultType.Elem) {
 				kept = downcast(element, resultType.Elem.(*ir.Class)) // the guard held for it, unless it lies (checked)
 			} else if h.key.narrowed != nil {
-				if !cannotHoldArrayOrTuple(h.key.array.Elem) && cannotHoldArrayOrTuple(resultType.Elem) && !isCheckedClass(resultType.Elem) {
+				if !isCheckedClass(resultType.Elem) && resultType.Elem != ir.Void {
 					kept = &ir.FromUnion{X: box(element), To: resultType.Elem, AsIs: true}
 				} else {
 					kept = &ir.FromUnion{X: element, To: resultType.Elem} // the guard held for it
@@ -378,6 +414,20 @@ func (h *helperBuilder) find(base string) []ir.Stmt {
 		switch {
 		case index:
 			found = i
+		case h.key.findElem != nil:
+			matched := element
+			if isSubclassElement(h.key.array.Elem, h.key.findElem) {
+				matched = downcast(element, h.key.findElem.(*ir.Class))
+			} else if isCheckedClass(h.key.findElem) {
+				matched = &ir.FromUnion{X: element, To: h.key.findElem}
+			} else {
+				matched = &ir.FromUnion{X: box(element), To: h.key.findElem, AsIs: true}
+			}
+			if checked {
+				found = matched
+			} else {
+				found = box(matched)
+			}
 		case !checked:
 			found = box(element)
 		case h.widened():

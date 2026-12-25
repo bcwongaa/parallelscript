@@ -864,7 +864,7 @@ func (l *lowerer) looseValue(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr 
 		return x
 	case l.mayHaveChanged(node):
 		return &ir.FromUnion{X: box(x), To: t} // a dynamic value's checked conversion
-	case l.isPredicateNarrowed(node) && !cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(t):
+	case l.isPredicateNarrowed(node) && (!cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(t) || mayHoldMap(x.Type()) && !mayHoldMap(t)):
 		return &ir.FromUnion{X: box(x), To: t, AsIs: true}
 	}
 	return &ir.FromUnion{X: x, To: t}

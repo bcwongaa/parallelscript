@@ -3937,21 +3937,15 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 	}
 	if !deadX && !deadY && node.Kind == ast.KindConditionalExpression {
 		if base := l.irTypeOrNone(l.typeAt(node), node); base != nil {
-			if l.directContextualType(valueConsumer(node)) != ir.Value && !(l.takesOperandsUndefined(node, a, b) && l.placeType(node) == ir.Value) {
-				allowUndef := l.acceptsAllFalsy(node)
+			place := l.placeType(node)
+			ctx := l.directContextualType(valueConsumer(node))
+			if ctx != ir.Value && !(l.takesOperandsUndefined(node, a, b) && place == ir.Value) {
+				allowUndef := l.acceptsAllFalsy(node) || l.takesOperandsUndefined(node, a, b) ||
+					(place != nil && holdsMember(place, ir.Undefined)) ||
+					(ctx != nil && holdsMember(ctx, ir.Undefined))
 				x, y = l.checkFixedTupleBranch(x, a, base, allowUndef), l.checkFixedTupleBranch(y, b, base, allowUndef)
 				if x == nil || y == nil {
 					return nil, nil
-				}
-			}
-			if x.Type() != y.Type() {
-				wide := l.shortCircuitAndResult(node, x.Type(), base)
-				wide = l.shortCircuitAndResult(node, y.Type(), wide)
-				if wide != base {
-					if x, y = l.convert(x, wide, a), l.convert(y, wide, b); x == nil || y == nil {
-						return nil, nil
-					}
-					return x, y
 				}
 			}
 		}
@@ -3969,6 +3963,22 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 				return nil, nil
 			}
 			return x, y
+		}
+	}
+	if !deadX && !deadY && x.Type() != y.Type() && node.Kind == ast.KindConditionalExpression {
+		t := l.typeAt(node)
+		if contextual := l.contextualType(node); contextual != nil && contextual.Flags()&checker.TypeFlagsUnion != 0 && l.checker.IsTypeAssignableTo(t, contextual) && l.takesContextualUnion(x, y, contextual, node) {
+			t = contextual
+		}
+		if base := l.irTypeOrNone(t, node); base != nil {
+			wide := l.shortCircuitAndResult(node, x.Type(), base)
+			wide = l.shortCircuitAndResult(node, y.Type(), wide)
+			if wide != base {
+				if x, y = l.convert(x, wide, a), l.convert(y, wide, b); x == nil || y == nil {
+					return nil, nil
+				}
+				return x, y
+			}
 		}
 	}
 	if t := l.numericType(node); t != nil && !isNullish(x.Type()) && !isNullish(y.Type()) { // `c ? undefined : n` is a number | undefined
