@@ -218,6 +218,7 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 	if t == nil {
 		return nil, false
 	}
+	baseT := t
 	ctx := l.directContextualType(valueConsumer(node))
 	allowUndef := l.acceptsAllFalsy(node) || (ctx != nil && holdsMember(ctx, ir.Undefined))
 	thenStmts, thenExpr, thenOK := l.hoistedBranchValue(node, expr.WhenTrue, t, allowUndef)
@@ -230,6 +231,7 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 	t, _ = l.widenFromChild(node, expr.WhenTrue, thenExpr.Type(), t, false)
 	t, _ = l.widenFromChild(node, expr.WhenFalse, elseExpr.Type(), t, false)
 	chosen := l.newLocal("chosen", t)
+	l.recordWidenedLocal(chosen, baseT)
 	if l.isNewNullableArrayIR(thenExpr, nil, nil) && l.isNewNullableArrayIR(elseExpr, nil, nil) {
 		l.hoistedFresh[chosen] = true
 	}
@@ -363,6 +365,9 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	}
 	t = l.shortCircuitAndResult(node, thenExpr.Type(), t)
 	chosen := l.newLocal("chosen", t)
+	if reqT := l.irTypeOrNone(required, node); reqT != nil {
+		l.recordWidenedLocal(chosen, reqT)
+	}
 	if op == ast.KindAmpersandAmpersandToken {
 		if l.isNewNullableArrayIR(thenExpr, nil, nil) {
 			l.hoistedFresh[chosen] = true
@@ -537,9 +542,11 @@ func (l *lowerer) hoistRightOnly(node *ast.Node, stmts []ir.Stmt, keptLeft []ir.
 	if !ok {
 		return nil, false
 	}
+	baseT := t
 	t = l.shortCircuitAndResult(node, branchExpr.Type(), t)
 	t, _ = l.widenFromChild(node, right, branchExpr.Type(), t, false)
 	chosen := l.newLocal("chosen", t)
+	l.recordWidenedLocal(chosen, baseT)
 	if l.isNewNullableArrayIR(branchExpr, nil, nil) {
 		l.hoistedFresh[chosen] = true
 	}
@@ -618,11 +625,13 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 			t = n
 		}
 	}
+	baseT := t
 	t, _ = l.widenFromChild(node, expr.Right, stored.Type(), t, false)
 	if l.isWidenedRef(expr.Left) {
 		t, _ = l.widenFromChild(node, expr.Left, current.Type, t, expr.OperatorToken.Kind != ast.KindAmpersandAmpersandEqualsToken)
 	}
 	chosen := l.newLocal("chosen", t)
+	l.recordWidenedLocal(chosen, baseT)
 	assignStored := func(x ir.Expr) ir.Stmt {
 		switch {
 		case x.Type() == ir.Value && !isDynamic(t):

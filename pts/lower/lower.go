@@ -194,7 +194,7 @@ func programWith(ctx context.Context, program *frontend.Program, info *check.Inf
 		mapsInProgress: map[*checker.Type]bool{}, chainObjects: map[*ast.Node]chainObject{}, chainRests: map[*ast.Node]bool{}, instanceofInstances: map[instanceofKey]instanceofResult{}, instanceofLocals: map[instanceofLocal]bool{}, anyMentions: map[*checker.Type]bool{}, generics: map[*ast.Symbol]*genericFunc{}, tableMethodNames: map[string]bool{}, classReceivers: map[*ast.Node]bool{},
 		genericClasses: map[*ast.Symbol]*genericClass{}, classIdentities: map[string]classIdentity{}, classComputed: map[*genericClass]*classComputed{}, computingDecls: map[*ast.Node]*declarationTypes{}, genericStatics: map[*ast.Node]*genericFunc{}, classInstances: map[*ir.Class]*classInstance{}, membersStarted: map[*ir.Class]bool{},
 		tuples: map[string]*ir.Class{}, inKeys: map[string]bool{}, tuplesInProgress: map[*checker.Type]bool{}, bindings: map[*ir.Func][]*parameterBinding{}, paramLocals: map[*ir.Func][]*ir.Local{}, rests: map[*ir.Array]*ir.Rest{}, libObjectTypes: map[*ast.Symbol]bool{},
-		looseSymbols: map[*ast.Symbol]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, constInits: map[*ir.Local]ir.Expr{}, constDecls: map[*ir.Local]*ast.Node{}, hoistedFresh: map[*ir.Local]bool{}, widenedSymbols: map[*ast.Symbol]bool{}, widenedTupleSlots: map[tupleSlotKey]bool{}, widenedLocals: map[*ir.Local]bool{}, widenedFields: map[*ir.Field]bool{}, widenedPropSymbols: map[*ast.Symbol]bool{}, widenedGetters: map[*ir.Func]bool{}, staleNarrowings: map[*ir.FromUnion]bool{}, nonContainerFns: map[*ir.Func]bool{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
+		looseSymbols: map[*ast.Symbol]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, constInits: map[*ir.Local]ir.Expr{}, constDecls: map[*ir.Local]*ast.Node{}, hoistedFresh: map[*ir.Local]bool{}, widenedSymbols: map[*ast.Symbol]bool{}, widenedTupleSlots: map[tupleSlotKey]bool{}, widenedLocals: map[*ir.Local]bool{}, widenedFields: map[*ir.Field]bool{}, widenedPropSymbols: map[*ast.Symbol]bool{}, widenedGetters: map[*ir.Func]bool{}, widenedIR: map[ir.Expr]bool{}, staleNarrowings: map[*ir.FromUnion]bool{}, nonContainerFns: map[*ir.Func]bool{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
 		genericConstNodes: map[*ast.Node]*genericFunc{}, instanceCounts: map[recursionBudget]int{}, specialized: map[[3]int]bool{}, droppedFuncs: map[*ir.Func]bool{}, instanceAdapters: map[*ir.Func]*ir.Func{}, instanceKeys: map[string]string{}, receives: map[receiving]bool{}, deadTests: map[*substitution]*substitution{}, funcUses: map[*ir.Func]use{}}
 	l.injectedFailure, l.injectedFailureLeft = diagnostic.InjectedFailure(ctx, "lowering"), diagnostic.InjectedFailure(ctx, "after lowering")
 	defer diagnostic.Locate("lowering", func() (diagnostic.Diagnostic, []diagnostic.Diagnostic) {
@@ -206,7 +206,6 @@ func programWith(ctx context.Context, program *frontend.Program, info *check.Inf
 	l.globalBindings = l.globalModuleBindings(program.Modules)
 	l.collectUndefinedTests(program.Modules)
 	l.collectOutsideAssignments(program.Modules)
-	l.collectWidenedSymbols(program.Modules)
 	l.valueFlow.files = program.Modules
 	result := &ir.Program{}
 	for _, file := range program.Modules {
@@ -235,6 +234,7 @@ func programWith(ctx context.Context, program *frontend.Program, info *check.Inf
 		l.declareSuperclasses(file)
 	}
 	l.classList = l.orderedClasses(program.Modules)
+	l.collectWidenedSymbols(program.Modules)
 	for i, file := range program.Modules {
 		l.function = result.Modules[i].Init
 		l.declareFunctions(file.AsNode(), "")
@@ -271,6 +271,7 @@ lowering:
 	l.methodVariants(slices.Concat(result.Funcs, l.lowered)) // which interface calls may call (H17b)
 	result.Funcs = append(result.Funcs, l.lowered...)
 	l.copyUnheldFetchInits(result.Funcs)
+	l.checkWidenedUnions(result.Funcs)
 	l.prepareDynamicTypes(result.Funcs)
 	result.Classes = append(orderedByParent(slices.Concat(l.builtinClasses, l.classList, l.instanceClasses)), l.shapeList...)
 	result.Interfaces = l.interfaceList
@@ -438,6 +439,7 @@ type lowerer struct {
 	widenedFields        map[*ir.Field]bool          // union fields/properties assigned a widened short-circuit expression whose runtime type exceeds tsc's narrowed RHS type
 	widenedPropSymbols   map[*ast.Symbol]bool        // property symbols whose field was widened by an assignment from a widened short-circuit expression
 	widenedGetters       map[*ir.Func]bool           // accessor getters whose setter received a widened short-circuit expression
+	widenedIR            map[ir.Expr]bool            // IR expressions whose lowered type widened beyond tsc's simplified type (checked by checkWidenedUnions)
 	staleNarrowings      map[*ir.FromUnion]bool      // stale-narrowed FromUnion reads of unions that may hold arrays or tuples
 	nonContainerFns      map[*ir.Func]bool           // generated array/typed-array find/findLast helpers whose elements cannot hold arrays or tuples
 	decidingLooseness    int                         // isLoose is deciding: typeAt gives tsc's own types, the same in every instance
@@ -3776,7 +3778,11 @@ func (l *lowerer) conditional(node *ast.Node) ir.Expr {
 	if then == nil {
 		return nil
 	}
-	return &ir.Conditional{Cond: cond, Then: then, Else: otherwise}
+	res := &ir.Conditional{Cond: cond, Then: then, Else: otherwise}
+	if base := l.irTypeOrNone(l.typeAt(node), node); base != nil {
+		l.recordWidened(res, base)
+	}
+	return res
 }
 
 // discardedBranch lowers a branch of a discarded conditional, preserving dead-operand traps.
@@ -3841,7 +3847,9 @@ func (l *lowerer) logical(node *ast.Node, op ir.LogicalOp, left *ast.Node, right
 			base = ir.Undefined
 		}
 		result := l.shortCircuitAndResult(node, x.Type(), base)
-		return l.unionLogicalResult(node, op, x, y, result, right)
+		res := l.unionLogicalResult(node, op, x, y, result, right)
+		l.recordWidened(res, base)
+		return res
 	}
 	if loose || l.involvesUnion(node, left, right) || l.mayLowerAsDynamicLeft(left) || l.mayLowerAsDynamicRight(right) {
 		x, y := l.expression(left), l.expression(right)

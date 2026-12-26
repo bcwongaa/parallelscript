@@ -1422,6 +1422,7 @@ func (l *lowerer) nonNull(node *ast.Node) ir.Expr {
 	if t == nil {
 		return nil
 	}
+	baseT := t
 	if u, ok := x.Type().(*ir.Union); ok && (l.hasWidenedValue(inner) || l.isWidenedExpr(x)) {
 		if nonNullU := l.withoutNullish(u); nonNullU != nil && nonNullU != t && targetHoldsType(nonNullU, t) && l.orContextAccepts(node, nonNullU) {
 			t = nonNullU
@@ -1429,7 +1430,9 @@ func (l *lowerer) nonNull(node *ast.Node) ir.Expr {
 			return &ir.FromUnion{X: box(x), To: t, Checked: true, AsIs: true}
 		}
 	}
-	return &ir.FromUnion{X: x, To: t, Checked: true} // throws on null and undefined (docs/SPEC.md §3.5)
+	res := &ir.FromUnion{X: x, To: t, Checked: true} // throws on null and undefined (docs/SPEC.md §3.5)
+	l.recordWidened(res, baseT)
+	return res
 }
 
 // forOfBinding declares the local that the variable declaration of a for…of statement

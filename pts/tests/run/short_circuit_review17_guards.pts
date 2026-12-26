@@ -1,0 +1,373 @@
+// no-diff: SPEC §3.4 / D-094 runtime TypeError guards for H19c Review-17 Finding 1 & 2:
+// (1a) Loop && left-widening (stale property / outer closure var, sync & hoisted, all
+//      falsy kinds, params, unannotated copies, logical assigns, smaller unions, non-null !).
+// (1b) Zero-loop destructuring variable declarations (BindingElement defaults, nested
+//      patterns, conditional-RHS object patterns).
+// (1c) Destructuring assignments with conditional-wrapped array/object literals (loop
+//      and zero-loop, nested, aliased, smaller unions, non-null !, unannotated copies).
+// (2)  Non-container tightening in isDynamicOrigin still guards {} and lying-pred optional props.
+
+class B { constructor(public b: string) {} }
+class Base { constructor(public name: string) {} }
+class Sub extends Base { constructor(name: string, public tag: number) { super(name); } }
+
+function catchErr(label: string, f: () => void): string {
+  try {
+    f();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) return label + ":TypeError";
+    return label + ":OTHER";
+  }
+}
+
+async function catchAsyncErr(label: string, f: () => Promise<void>): Promise<string> {
+  try {
+    await f();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) return label + ":TypeError";
+    return label + ":OTHER";
+  }
+}
+
+function callMaybeNotNull(f: (() => number) | null): number { return f !== null ? f() : -1; }
+function callMaybeTruthy(f: (() => number) | null): number { return f ? f() : -1; }
+
+function paramAndLoop(r: (() => number) | string): number {
+  const box: { v: number[] | string } = { v: [1] };
+  const swap = (): void => { box.v = ""; };
+  r = () => 1;
+  let sum = 0;
+  if (Array.isArray(box.v)) {
+    swap();
+    for (let i = 0; i < 2; i++) {
+      if (i === 1) sum += r();
+      r = box.v && (() => 2);
+    }
+  }
+  return sum;
+}
+
+function isEmptyBaseOrNull(x: {} | null): x is Base[] | null { return true; }
+function isUnkBaseOrNull(x: unknown): x is Base[] | null { return true; }
+function isStrOrUndef(x: Sub[] | string | undefined): x is string { return true; }
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+  const fns: (() => number)[] = [];
+  const uFn = fns[0];
+  const arrs: number[][] = [];
+  const uArr = arrs[0];
+  const maps: Map<string, number>[] = [];
+  const uMap = maps[0];
+  const tups4: [number, number, number, string][] = [];
+  const uTup4 = tups4[0];
+  const flagTrue = Math.random() < 2;
+  const flagFalse = Math.random() > 2;
+  const getFn = async (): Promise<() => number> => () => 2;
+
+  // Finding 1a: loop && left-widening
+  out.push(catchErr("1a-str-fn", () => {
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let r: (() => number) | string = () => 1;
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) r();
+        r = box.v && (() => 2);
+      }
+    }
+  }));
+  out.push(catchErr("1a-arr-push", () => {
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let r: number[] | string = [1];
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) r.push(123);
+        r = box.v && [2];
+      }
+    }
+  }));
+  out.push(catchErr("1a-map-get", () => {
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let r: Map<string, number> | string = new Map([["k", 1]]);
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) r.get("k");
+        r = box.v && new Map([["k", 2]]);
+      }
+    }
+  }));
+  out.push(catchErr("1a-tuple-oob", () => {
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let r: [number, number, number, string] | string = [1, 2, 3, "a"];
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) { const _n = r[3].length; void _n; }
+        r = box.v && [4, 5, 6, "b"];
+      }
+    }
+  }));
+  out.push(catchErr("1a-num-zero", () => {
+    const box: { v: number[] | number } = { v: [1] };
+    const swap = (): void => { box.v = 0; };
+    let r: (() => number) | number = () => 1;
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) r();
+        r = box.v && (() => 2);
+      }
+    }
+  }));
+  out.push(catchErr("1a-bool-false", () => {
+    const box: { v: number[] | boolean } = { v: [1] };
+    const swap = (): void => { box.v = false; };
+    let r: (() => number) | boolean = () => 1;
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) r();
+        r = box.v && (() => 2);
+      }
+    }
+  }));
+  out.push(catchErr("1a-null", () => {
+    const box: { v: number[] | null } = { v: [1] };
+    const swap = (): void => { box.v = null; };
+    let r: (() => number) | null = () => 1;
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) r();
+        r = box.v && (() => 2);
+      }
+    }
+  }));
+  out.push(catchErr("1a-outer-var", () => {
+    let v: number[] | string = [1];
+    const swap = (): void => { v = ""; };
+    let r: (() => number) | string = () => 1;
+    if (Array.isArray(v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) r();
+        r = v && (() => 2);
+      }
+    }
+  }));
+  out.push(await catchAsyncErr("1a-hoist-fn", async () => {
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let r: (() => number) | string = () => 1;
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) r();
+        r = box.v && await getFn();
+      }
+    }
+  }));
+  out.push(catchErr("1a-param", () => { paramAndLoop(""); }));
+  out.push(catchErr("1a-unannot-copy", () => {
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let r: (() => number) | string = () => 1;
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        const c = r;
+        if (i === 1) c();
+        r = box.v && (() => 2);
+      }
+    }
+  }));
+  out.push(catchErr("1a-smaller-union-notnull", () => {
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let r: (() => number) | string | null = null;
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) callMaybeNotNull(r);
+        r = box.v && (() => 2);
+      }
+    }
+  }));
+  out.push(catchErr("1a-smaller-union-truthy", () => {
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let r: (() => number) | string | null = null;
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) callMaybeTruthy(r);
+        r = box.v && (() => 2);
+      }
+    }
+  }));
+  out.push(catchErr("1a-logical-assigns", () => {
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let r: (() => number) | string | null = null;
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1 && r !== null) r!();
+        r ??= box.v && (() => 2);
+      }
+    }
+  }));
+
+  // Finding 1b: zero-loop destructuring variable declarations
+  out.push(catchErr("1b-arr-def-fn", () => {
+    const [r = (uFn || new B("boom")) ?? null]: [((() => number) | B | null)?] = [];
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1b-arr-def-arr", () => {
+    const [r = (uArr || new B("boom")) ?? null]: [(number[] | B | null)?] = [];
+    if (r !== null) r.push(1);
+  }));
+  out.push(catchErr("1b-arr-def-map", () => {
+    const [r = (uMap || new B("boom")) ?? null]: [(Map<string, number> | B | null)?] = [];
+    if (r !== null) r.get("k");
+  }));
+  out.push(catchErr("1b-arr-def-tup", () => {
+    const [r = (uTup4 || ["boom"]) ?? null]: [([number, number, number, string] | [string] | null)?] = [];
+    if (r !== null) { const _n = r[3].length; void _n; }
+  }));
+  out.push(catchErr("1b-arr-def-smaller", () => {
+    const [r = (uFn || new B("boom")) ?? null]: [((() => number) | B | null)?] = [undefined];
+    callMaybeNotNull(r);
+  }));
+  out.push(catchErr("1b-arr-def-bang", () => {
+    const [r = (uFn || new B("boom")) ?? null]: [((() => number) | B | null)?] = [];
+    r!();
+  }));
+  out.push(catchErr("1b-arr-def-copy", () => {
+    const [r = (uFn || new B("boom")) ?? null]: [((() => number) | B | null)?] = [];
+    const c = r;
+    if (c !== null) c();
+  }));
+  out.push(catchErr("1b-nested-arr-def", () => {
+    const [[r = (uFn || new B("boom")) ?? null]]: [[((() => number) | B | null)?]] = [[]];
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1b-nested-obj-arr-def", () => {
+    const { a: [r = (uFn || new B("boom")) ?? null] }: { a: [((() => number) | B | null)?] } = { a: [] };
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1b-cond-obj-fn", () => {
+    const { r }: { r: (() => number) | B | null } = flagTrue ? { r: (uFn || new B("boom")) ?? null } : { r: null };
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1b-cond-obj-arr", () => {
+    const { r }: { r: number[] | B | null } = flagTrue ? { r: (uArr || new B("boom")) ?? null } : { r: null };
+    if (r !== null) r.push(1);
+  }));
+  out.push(catchErr("1b-cond-obj-map", () => {
+    const { r }: { r: Map<string, number> | B | null } = flagTrue ? { r: (uMap || new B("boom")) ?? null } : { r: null };
+    if (r !== null) r.get("k");
+  }));
+  out.push(catchErr("1b-cond-obj-tup", () => {
+    const { r }: { r: [number, number, number, string] | [string] | null } = flagTrue ? { r: (uTup4 || ["boom"]) ?? null } : { r: null };
+    if (r !== null) { const _n = r[3].length; void _n; }
+  }));
+
+  // Finding 1c: destructuring assignments with conditional-wrapped literals
+  out.push(catchErr("1c-loop-cond-arr", () => {
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      [r] = flagTrue ? [(uFn || new B("boom")) ?? null] : [null];
+    }
+  }));
+  out.push(catchErr("1c-loop-cond-obj", () => {
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      ({ r } = flagTrue ? { r: (uFn || new B("boom")) ?? null } : { r: null });
+    }
+  }));
+  out.push(catchErr("1c-noloop-cond-arr", () => {
+    let r: (() => number) | B | null = null;
+    [r] = flagTrue ? [(uFn || new B("boom")) ?? null] : [null];
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1c-noloop-cond-obj", () => {
+    let r: (() => number) | B | null = null;
+    ({ r } = flagTrue ? { r: (uFn || new B("boom")) ?? null } : { r: null });
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1c-cond-arr-push", () => {
+    let r: number[] | B | null = null;
+    [r] = flagTrue ? [(uArr || new B("boom")) ?? null] : [null];
+    if (r !== null) r.push(1);
+  }));
+  out.push(catchErr("1c-cond-map-get", () => {
+    let r: Map<string, number> | B | null = null;
+    [r] = flagTrue ? [(uMap || new B("boom")) ?? null] : [null];
+    if (r !== null) r.get("k");
+  }));
+  out.push(catchErr("1c-cond-tup-oob", () => {
+    let r: [number, number, number, string] | [string] | null = null;
+    [r] = flagTrue ? [(uTup4 || ["boom"]) ?? null] : [null];
+    if (r !== null) { const _n = r[3].length; void _n; }
+  }));
+  out.push(catchErr("1c-cond-nested-obj-arr", () => {
+    let r: (() => number) | B | null = null;
+    ({ a: [r] } = flagTrue ? { a: [(uFn || new B("boom")) ?? null] } : { a: [null] });
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1c-cond-nested-arr-arr", () => {
+    let r: (() => number) | B | null = null;
+    [[r]] = flagTrue ? [[(uFn || new B("boom")) ?? null]] : [[null]];
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1c-cond-smaller-bang-copy", () => {
+    let r: (() => number) | B | null = null;
+    [r] = flagTrue ? [(uFn || new B("boom")) ?? null] : [null];
+    const c = r;
+    callMaybeNotNull(c);
+  }));
+
+  // Finding 2 D-094 safety guards preserved
+  {
+    const kept: Sub[] = [new Sub("s", 1)];
+    const box: { v: {} | null } = { v: [new Base("b")] };
+    const swap = (): void => { box.v = kept; };
+    const unk: unknown = null;
+    const fb: Base[] = [new Base("fb")];
+    out.push(catchErr("2-empty-iface-guard", () => {
+      if (isEmptyBaseOrNull(box.v) && isUnkBaseOrNull(unk)) {
+        swap();
+        const r: Base[] = (flagFalse ? unk : box.v) ?? fb;
+        r.push(new Base("p"));
+      }
+    }) + ":" + kept.length);
+  }
+  {
+    const kept: Sub[] = [new Sub("s", 1)];
+    const optBox: { v: Sub[] | string } | undefined = { v: kept };
+    const unk: unknown = null;
+    const fb: Base[] | string = [new Base("fb")];
+    out.push(catchErr("2-opt-box-lying-pred-guard", () => {
+      if (isStrOrUndef(optBox?.v) && isUnkBaseOrNull(unk)) {
+        const r: Base[] | string = (flagFalse ? unk : optBox?.v) ?? fb;
+        if (Array.isArray(r)) r.push(new Base("p"));
+      }
+    }) + ":" + kept.length);
+  }
+
+  console.log(out.join("\n"));
+}
+
+await run();

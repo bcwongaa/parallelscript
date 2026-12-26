@@ -272,6 +272,9 @@ func (l *lowerer) bindName(name *ast.Node, value ir.Expr, node *ast.Node) ir.Stm
 		l.locals[symbol] = nil
 		return nil
 	}
+	if isUnion(local.Type) && (l.widenedIR[value] || l.isWidenedExpr(value)) {
+		l.widenedLocals[local] = true
+	}
 	return &ir.LocalDecl{At: l.pos(node), Local: local, Init: value}
 }
 
@@ -920,6 +923,19 @@ func (l *lowerer) assignPart(target *ast.Node, value ir.Expr, rule memberCopy) i
 	if value = l.convertMember(value, destination.valueType(), target, rule); value == nil {
 		return nil
 	}
+	if isUnion(destination.valueType()) && (l.widenedIR[value] || l.isWidenedExpr(value)) {
+		if destination.local != nil {
+			l.widenedLocals[destination.local] = true
+		}
+		if destination.field != nil {
+			l.widenedFields[destination.field] = true
+		}
+		if destination.accessors.getter != nil {
+			l.widenedGetters[destination.accessors.getter.Func] = true
+		}
+		l.markPropAndAncestors(target)
+		l.markTupleSlotWidened(target)
+	}
 	if destination.local != nil || destination.field != nil || destination.index != nil || destination.arrayLength {
 		return destination.store(value, false)
 	}
@@ -939,6 +955,9 @@ func (l *lowerer) assignShorthand(element *ast.Node, value ir.Expr, rule memberC
 	}
 	if value = l.convertMember(value, local.Type, element, rule); value == nil {
 		return nil
+	}
+	if isUnion(local.Type) && (l.widenedIR[value] || l.isWidenedExpr(value)) {
+		l.widenedLocals[local] = true
 	}
 	return place{local: local}.store(value, false)
 }

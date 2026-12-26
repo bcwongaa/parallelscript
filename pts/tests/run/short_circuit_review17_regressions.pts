@@ -1,0 +1,178 @@
+// Review-17 Finding 2 & Finding 3 regressions (Node-compared):
+// - Non-container classes (Foo, Date, RegExp), functions, and non-empty interfaces in isDynamicOrigin (2a)
+// - Primitive array elements, Record<string, primitive> properties/brackets, and optional chains ?. (2b)
+// - Non-null ! wrapping conditional / && / ?? of widened refs, sync & hoisted, annotated & unannotated (3a)
+// - Definitely-falsy "", 0, false on widened refs inside conditional on left of ||, sync & hoisted (3b)
+// - Widened falsy left of && (sync & hoisted) and nested (flag ? (flag && r) : null) || ... (3c)
+// - Valid reads of destructuring defaults, module-scope uArr && new A(1) copy, and loop box.v && new A(2) (3d)
+
+class A { constructor(public a: number) {} }
+class B { constructor(public b: string) {} }
+class Foo { x: number = 1; }
+interface Pt { x: number; y: number; }
+
+function fmtAB(r: A | B | null | undefined): string {
+  return !r ? "nil" : (r instanceof A ? "A:" + r.a : "B:" + r.b);
+}
+function fmtABNonNull(r: A | B): string {
+  return r instanceof A ? "A:" + r.a : "B:" + r.b;
+}
+function fmtABBool(r: A | B | boolean): string {
+  if (typeof r === "boolean") return "bool:" + r;
+  return r instanceof A ? "A:" + r.a : "B:" + r.b;
+}
+function fmtAOrUndef(r: A | undefined): string {
+  return r === undefined ? "undef" : "A:" + r.a;
+}
+function fmtAOrStr(r: A | string): string {
+  return typeof r === "string" ? "S:" + r.length : "A:" + r.a;
+}
+
+function isNumsOrStr(x: unknown): x is number[] | string {
+  return typeof x === "string" || (Array.isArray(x) && x.every((e) => typeof e === "number"));
+}
+function sum(v: number[] | string): number {
+  if (typeof v === "string") return v.length;
+  let s = 0;
+  for (const n of v) s += n;
+  return s;
+}
+
+// Module-scope Finding 3d: uArr && new A(1) unannotated copy
+const modArrs: number[][] = [];
+const modUArr = modArrs[0];
+const modAndR: A | undefined = modUArr && new A(1);
+const modAndCopy = modAndR;
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+  const as_: A[] = [];
+  const uA = as_[0];
+  const flag = Math.random() < 2;
+  const getS = async (): Promise<string> => "x";
+  const getNull = async (): Promise<null> => null;
+  const getA = async (n: number): Promise<A> => new A(n);
+
+  // Finding 2a: non-container classes, Date, RegExp, non-empty interface, function in isDynamicOrigin
+  {
+    const data: unknown = JSON.parse("[1, 2, 3.5]");
+    const tFoo: [unknown, Foo] = [JSON.parse("[1, 2, 3.5]"), new Foo()];
+    const tDate: [unknown, Date] = [JSON.parse("[1, 2, 3.5]"), new Date(0)];
+    const tRe: [unknown, RegExp] = [JSON.parse("[1, 2, 3.5]"), /a/];
+    const tPt: [unknown, Pt] = [JSON.parse("[1, 2, 3.5]"), { x: 1, y: 2 }];
+    const fn = (): number => 7;
+    const tFn: [unknown, () => number] = [JSON.parse("[1, 2, 3.5]"), fn];
+    const tHoist: [Foo, unknown] = [new Foo(), JSON.parse("[1, 2, 3.5]")];
+    const parts: number[] = [];
+    parts.push(sum(tFoo.find(isNumsOrStr) || "x"));
+    parts.push(sum(tDate.find(isNumsOrStr) || "x"));
+    parts.push(sum(tRe.find(isNumsOrStr) || "x"));
+    parts.push(sum(tPt.find(isNumsOrStr) || "x"));
+    parts.push(sum(tFn.find(isNumsOrStr) || "x"));
+    parts.push(sum(tHoist.findLast(isNumsOrStr) || await getS()));
+    if (isNumsOrStr(data)) {
+      const c1: number[] | string | Foo = (flag ? data : new Foo()) || "x";
+      const c2: number[] | string | (() => number) = (flag ? data : fn) || "x";
+      if (Array.isArray(c1) || typeof c1 === "string") parts.push(sum(c1));
+      if (Array.isArray(c2) || typeof c2 === "string") parts.push(sum(c2));
+    }
+    out.push("f2a:" + parts.join(","));
+  }
+
+  // Finding 2b: primitive array elements, Record<string, primitive>, optional chains in isDynamicOrigin
+  {
+    const data: unknown = JSON.parse("[1, 2, 3.5]");
+    const strs: string[] = ["hi"];
+    const nums: number[] = [9];
+    const recStr: Record<string, string> = { k: "hi" };
+    const optBox: { s: string } | undefined = Math.random() > 2 ? { s: "hi" } : undefined;
+    const optStrs: string[] | undefined = Math.random() > 2 ? ["hi"] : undefined;
+    const parts: number[] = [];
+    if (isNumsOrStr(data)) {
+      parts.push(sum((flag ? data : strs[0]) || "x"));
+      parts.push(sum((flag ? data : strs[0]) || await getS()));
+      const rNum: number[] | string | number = (flag ? data : nums[0]) || "x";
+      if (Array.isArray(rNum) || typeof rNum === "string") parts.push(sum(rNum));
+      const emptyStrs: string[] = [""];
+      parts.push(sum((emptyStrs[0] || data) || "x"));
+      parts.push(sum((flag ? data : recStr.k) || "x"));
+      parts.push(sum((flag ? data : recStr["k"]) || "x"));
+      parts.push(sum((flag ? data : optBox?.s) || "x"));
+      parts.push(sum((flag ? data : optStrs?.[0]) || "x"));
+      parts.push(sum((optBox?.s ?? data) || "x"));
+      parts.push(sum((optStrs?.[0] ?? data) || "x"));
+    }
+    out.push("f2b:" + parts.join(","));
+  }
+
+  // Finding 3a: non-null ! over conditional / && / ?? of widened refs (sync & hoisted, annot & unannot)
+  {
+    const r: A | B | null = (uA || new B("x")) ?? null;
+    const z1: A | B = (flag ? r : null)!;
+    const z2: A | B = (flag ? r : await getNull())!;
+    const z3: A | B = (!flag ? null : r)!;
+    const z4: A | B | boolean = (flag && r)!;
+    const z5: A | B = (r ?? null)!;
+    const z6: A | B = (r ?? await getNull())!;
+    const z7 = (r ?? null)!;
+    const z8 = (r ?? await getNull())!;
+    out.push("f3a:" + fmtABNonNull(z1) + "|" + fmtABNonNull(z2) + "|" + fmtABNonNull(z3) +
+      "|" + fmtABBool(z4) + "|" + fmtABNonNull(z5) + "|" + fmtABNonNull(z6) +
+      "|" + fmtABNonNull(z7) + "|" + fmtABNonNull(z8));
+  }
+
+  // Finding 3b: definitely-falsy "", 0, false on widened refs inside conditional on left of ||
+  {
+    let rStr: A | B | "" = "";
+    let rNum: A | B | 0 = 0;
+    let rBool: A | B | false = false;
+    if (flag) {
+      rStr = uA || new B("s");
+      rNum = uA || new B("n");
+      rBool = uA || new B("b");
+    }
+    const z1: A | B = (flag ? rStr : null) || new A(1);
+    const z2: A | B = (flag ? rNum : null) || new A(1);
+    const z3: A | B = (flag ? rBool : null) || new A(1);
+    const z4: A | B = (flag ? rStr : null) || await getA(1);
+    out.push("f3b:" + fmtABNonNull(z1) + "|" + fmtABNonNull(z2) + "|" + fmtABNonNull(z3) + "|" + fmtABNonNull(z4));
+  }
+
+  // Finding 3c: widened falsy left of && (sync & hoisted) and nested (flag ? (flag && r) : null) || ...
+  {
+    const rf: A | string | null = (uA || "") ?? null;
+    const c1 = rf && new A(1);
+    const c2 = rf && await getA(1);
+    const r: A | B | null = (uA || new B("x")) ?? null;
+    const z1: A | B = (flag ? (flag ? r : null) : null) || new A(1);
+    const z2: A | B = (flag ? (flag && r) : null) || new A(2);
+    const z3: A | B = (flag ? (flag && r) : null) || await getA(2);
+    out.push("f3c:" + typeof c1 + ":" + (c1 ? "T" : "F") + "|" + typeof c2 + ":" + (c2 ? "T" : "F") +
+      "|" + fmtABNonNull(z1) + "|" + fmtABNonNull(z2) + "|" + fmtABNonNull(z3));
+  }
+
+  // Finding 3d: valid reads of destructuring defaults, module && copy, loop box.v && new A(2)
+  {
+    const [da = (uA || new B("da")) ?? null]: [(A | B | null)?] = [];
+    const daCopy = da;
+    const { dobj = (uA || new B("do")) ?? null }: { dobj?: A | B | null } = {};
+    const doCopy = dobj;
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let lr: A | string = new A(1);
+    let loopRes = "";
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) loopRes = fmtAOrStr(lr);
+        lr = box.v && new A(2);
+      }
+    }
+    out.push("f3d:" + fmtAB(da) + "|" + fmtAB(daCopy) + "|" + fmtAB(dobj) + "|" + fmtAB(doCopy) +
+      "|" + fmtAOrUndef(modAndR) + "|" + fmtAOrUndef(modAndCopy) + "|" + loopRes);
+  }
+
+  console.log(out.join("\n"));
+}
+
+await run();
