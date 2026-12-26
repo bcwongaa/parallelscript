@@ -1,0 +1,227 @@
+// Review-15 Finding 2 & Finding 3 regressions plus hoistRightOnly parity:
+// - Widened locals after non-null / truthy / false narrowing into smaller union contexts
+// - Widened locals and properties on the left of ?? and || (sync & hoisted, annotated & unannotated)
+// - Non-discarded =, ??=, ||=, &&= (sync & hoisted), property assignments, class fields, tuple elements
+// - || with widened ?? null on the RHS inside an enclosing ?? (sync & hoisted)
+// - Two subclasses with a common base class widened into Sub1 | Sub2 while keeping Base context intact
+// - Non-null assertion ! wrapping a widened || on the left of ??
+// - Hoisted hoistRightOnly parity for null ??, undefined ||, never-falsy &&
+
+interface Named { name: string; }
+class Person { constructor(public name: string, public age: number) {} }
+class A { constructor(public a: number) {} }
+class B { constructor(public b: string) {} }
+class Base { constructor(public name: string) {} }
+class Sub1 extends Base { constructor(name: string, public a: number) { super(name); } }
+class Sub2 extends Base { constructor(name: string, public b: string) { super(name); } }
+interface Ok { ok: true; value: number; }
+interface Err { ok: false; err: string; }
+type Res = Ok | Err;
+
+function fmtAB(r: A | B | null | undefined): string {
+  return !r ? "nil" : (r instanceof A ? "A:" + r.a : "B:" + r.b);
+}
+function fmtABNonNull(r: A | B): string {
+  return r instanceof A ? "A:" + r.a : "B:" + r.b;
+}
+function fmtRes(r: Res | null | undefined): string {
+  return r ? (r.ok ? String(r.value) : r.err) : "nil";
+}
+function fmtSub12(r: Sub1 | Sub2 | null | undefined): string {
+  return !r ? "nil" : (r instanceof Sub1 ? "S1:" + r.a : "S2:" + r.b);
+}
+function isB(v: A | B | null): v is B { return v instanceof B; }
+
+class Holder {
+  r: A | B | null = null;
+}
+
+const as_: A[] = [];
+const uA = as_[0];
+const oks: Ok[] = [];
+const uOk = oks[0];
+const s1s: Sub1[] = [];
+const u1 = s1s[0];
+
+// Module-scope widened local & unannotated copy (w03)
+const modR: A | B | null = (uA || new B("mod")) ?? null;
+const modC1: A | B | null = modR;
+const modC2 = modR;
+
+// Module-scope unannotated ?? and || on widened local (w16)
+const modQ1 = modR ?? new A(1);
+const modQ2 = modR || new A(2);
+const modQ3 = modR && "yes";
+
+// Finding 2a: narrowed widened local into smaller union contexts (p21, c06, c07, c09, c14, c15)
+function testAndWidenedSync(flag: boolean): string {
+  const r: A | B | false | null = (flag && (uA || new B("x"))) ?? null;
+  return r === false ? "false" : fmtAB(r);
+}
+function testReturnAfterNonNull(): A | B {
+  const r: A | B | null = (uA || new B("ret")) ?? null;
+  if (r !== null) {
+    return r;
+  }
+  return new A(0);
+}
+function testNarrowedContexts(): string {
+  const r: A | B | null = (uA || new B("x")) ?? null;
+  const parts: string[] = [];
+  if (r !== null) {
+    parts.push(fmtABNonNull(r));
+  }
+  if (r) {
+    const nn: A | B = r;
+    parts.push(fmtABNonNull(nn));
+  }
+  const arr: (A | B)[] = r !== null ? [r] : [];
+  parts.push(arr.length + ":" + fmtABNonNull(arr[0]));
+  const tern: A | B = r !== null ? r : new A(1);
+  parts.push(fmtABNonNull(tern));
+  const ternUnannot = r !== null ? r : new A(1);
+  parts.push(fmtABNonNull(ternUnannot));
+  parts.push(fmtABNonNull(testReturnAfterNonNull()));
+  parts.push(testAndWidenedSync(true) + "/" + testAndWidenedSync(false));
+  return parts.join("|");
+}
+
+// Finding 2b: widened local on left of ?? and || (w04, w16, c01-c04, c10-c12)
+function testLeftOfShortCircuit(): string {
+  const r: A | B | null = (uA || new B("ok")) ?? null;
+  const q1: A | B = r ?? new A(1);
+  const q2: A | B = r || new A(2);
+  const uq: unknown = r ?? new A(3);
+  const readClosure = (): string => fmtAB(r ?? new A(9)) + ":" + fmtAB(r || new A(8));
+  let m: A | B | null = null;
+  m ??= (uA || new B("m")) ?? null;
+  const qm1: A | B = m ?? new A(1);
+  const qm2: A | B = m || new A(2);
+  const pr = isB(r) ? "pred:" + r.b : "no";
+  return [
+    fmtAB(r ?? new A(9)),
+    fmtAB(r || new A(9)),
+    fmtAB(q1),
+    fmtAB(q2),
+    uq instanceof B ? uq.b : "no",
+    readClosure(),
+    fmtAB(qm1),
+    fmtAB(qm2),
+    pr,
+  ].join("|");
+}
+
+// Finding 2c: non-discarded =, &&=, ||=, properties, class fields, tuple elements (w09, w10a, w13a, a03)
+function testAssignmentsAndPlaces(): string {
+  let r1: A | B | null = null;
+  const y1: A | B | null = (r1 = (uA || new B("eq")) ?? null);
+
+  let r2: A | B | null = new A(1);
+  r2 &&= (uA || new B("d")) ?? null;
+  let r3: A | B | null = new A(1);
+  const y3: A | B | null = (r3 &&= (uA || new B("u")) ?? null);
+
+  let r4: A | B | null = (uA || new B("keep")) ?? null;
+  const y4: A | B = (r4 ||= new A(9));
+  r4 ||= new A(8);
+
+  const box: { r: A | B | null } = { r: null };
+  box.r = (uA || new B("prop")) ?? null;
+  const box1: { r: A | B | null } = { r: null };
+  box1.r ||= (uA || new B("po")) ?? null;
+  const box2: { r: A | B | null } = { r: new A(1) };
+  box2.r &&= (uA || new B("pa")) ?? null;
+
+  const h = new Holder();
+  h.r = (uA || new B("cls")) ?? null;
+
+  const tup: [A | B | null] = [null];
+  tup[0] = (uA || new B("tup")) ?? null;
+
+  const ps: Person[] = [];
+  const uP = ps[0];
+  const rn: Named | string | null = (uP || "anon") ?? null;
+  const arrN: (Named | string | null)[] = [rn];
+  const objN: { v: Named | string | null } = { v: rn };
+
+  return [
+    fmtAB(r1), fmtAB(y1),
+    fmtAB(r2), r2 instanceof B ? r2.b : "no",
+    fmtAB(r3), fmtAB(y3),
+    fmtAB(r4), fmtABNonNull(y4),
+    fmtAB(box.r), box.r instanceof B ? box.r.b : "no",
+    fmtAB(box.r ?? new A(1)), fmtAB(box.r || new A(1)),
+    fmtAB(box1.r), box1.r instanceof B ? box1.r.b : "no",
+    fmtAB(box2.r), box2.r instanceof B ? box2.r.b : "no",
+    fmtAB(h.r), h.r instanceof B ? h.r.b : "no",
+    fmtAB(tup[0]), tup[0] instanceof B ? tup[0].b : "no",
+    String(arrN[0]), String(objN.v),
+  ].join("|");
+}
+
+// Finding 3a, 3b, 3c sync (p04, o04, p26, p27, u05, p24)
+function testFinding3Sync(): string {
+  const maybeOk: Ok | null = null;
+  const r1: Res = (maybeOk || ((uOk || { ok: false, err: "bad" }) ?? null)) ?? { ok: false, err: "fb2" };
+  const maybeA: A | null = null;
+  const r2: A | B = (maybeA || ((uA || new B("rhs")) ?? null)) ?? new B("fb");
+  const r3: Sub1 | Sub2 = u1 || new Sub2("n", "b1");
+  const r4: Sub1 | Sub2 | null = (u1 || new Sub2("n", "b2")) ?? null;
+  const r5: Base = u1 || new Sub2("base", "b3");
+  const r6: A | B | null = (uA || new B("bang"))! ?? null;
+  const r7: A | B = modR!;
+  return [fmtRes(r1), fmtAB(r2), fmtSub12(r3), fmtSub12(r4), r5.name, fmtAB(r6), fmtAB(r7)].join("|");
+}
+
+// Hoisted async counterparts (p22, c05, a01, w10f, p33, u03, h01-h04)
+async function testHoisted(): Promise<string> {
+  const getA = async (n: number): Promise<A> => new A(n);
+  const getB = async (s: string): Promise<B> => new B(s);
+  const getErr = async (s: string): Promise<Err> => ({ ok: false, err: s });
+  const getS2 = async (): Promise<Sub2> => new Sub2("n", "hb");
+
+  const pick = async (flag: boolean): Promise<string> => {
+    const r: A | B | false | null = (flag && (uA || await getB("hx"))) ?? null;
+    return r === false ? "false" : fmtAB(r);
+  };
+
+  const r: A | B | null = (uA || new B("x")) ?? null;
+  const q1: A | B = r ?? await getA(1);
+  const q2: A | B = r || await getA(2);
+
+  let ra: A | B | null = null;
+  const ya: A | B | null = (ra = (uA || await getB("ha")) ?? null);
+
+  let rb: A | B | null = new A(1);
+  const yb: A | B | null = (rb &&= (uA || await getB("hb")) ?? null);
+
+  const maybeOk: Ok | null = null;
+  const rOrRight: Res = (maybeOk || ((uOk || await getErr("hbad")) ?? null)) ?? { ok: false, err: "fb2" };
+
+  const rSub: Sub1 | Sub2 | null = (u1 || await getS2()) ?? null;
+
+  const nil: null = null;
+  const und: undefined = undefined;
+  const obj = { k: 1 };
+  const h1: Res = nil ?? (uOk || await getErr("h1"));
+  const h2: Res = und || (uOk || await getErr("h2"));
+  const h3: Res = obj && (uOk || await getErr("h3"));
+  const h4: Res | null = nil ?? ((uOk || await getErr("h4")) ?? null);
+
+  return [
+    await pick(true), await pick(false),
+    fmtAB(q1), fmtAB(q2),
+    fmtAB(ra), fmtAB(ya),
+    fmtAB(rb), fmtAB(yb),
+    fmtRes(rOrRight),
+    fmtSub12(rSub),
+    fmtRes(h1), fmtRes(h2), fmtRes(h3), fmtRes(h4),
+  ].join("|");
+}
+
+console.log("mod:" + [fmtAB(modC1), modC1 instanceof B ? modC1.b : "no", modC2 instanceof B ? modC2.b : "no", fmtAB(modQ1), fmtAB(modQ2), String(modQ3)].join("|"));
+console.log("f2a:" + testNarrowedContexts());
+console.log("f2b:" + testLeftOfShortCircuit());
+console.log("f2c:" + testAssignmentsAndPlaces());
+console.log("f3s:" + testFinding3Sync());
+console.log("hst:" + await testHoisted());

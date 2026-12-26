@@ -1422,6 +1422,13 @@ func (l *lowerer) nonNull(node *ast.Node) ir.Expr {
 	if t == nil {
 		return nil
 	}
+	if u, ok := x.Type().(*ir.Union); ok && l.hasWidenedValue(inner) {
+		if nonNullU := l.withoutNullish(u); nonNullU != nil && nonNullU != t && targetHoldsType(nonNullU, t) && l.orContextAccepts(node, nonNullU) {
+			t = nonNullU
+		} else if !isCheckedClass(t) && t != ir.Void && (nonNullU == nil || !targetHoldsType(t, nonNullU)) {
+			return &ir.FromUnion{X: box(x), To: t, Checked: true, AsIs: true}
+		}
+	}
 	return &ir.FromUnion{X: x, To: t, Checked: true} // throws on null and undefined (docs/SPEC.md §3.5)
 }
 

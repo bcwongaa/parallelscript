@@ -870,6 +870,8 @@ func (l *lowerer) looseValue(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr 
 		return x
 	case l.mayHaveChanged(node):
 		return &ir.FromUnion{X: box(x), To: t} // a dynamic value's checked conversion
+	case l.isWidenedExpr(x):
+		return &ir.FromUnion{X: box(x), To: t, AsIs: true}
 	case l.isPredicateNarrowed(node) && (!cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(t) || dropsMapMember(x.Type(), t)):
 		return &ir.FromUnion{X: box(x), To: t, AsIs: true}
 	}
@@ -897,6 +899,8 @@ func (l *lowerer) looseRead(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr {
 		return defined
 	case isCheckedClass(narrow) && isUnion(own) && isNarrowing(own.(*ir.Union), narrow):
 		return l.narrowedUnionRead(defined, narrow, node)
+	case l.isWidenedExpr(x) && narrow != ir.Void:
+		return &ir.FromUnion{X: box(x), To: narrow, AsIs: true}
 	}
 	return l.checkedConversion(x, narrow, node)
 }

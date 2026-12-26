@@ -1,0 +1,271 @@
+// no-diff: SPEC §3.4 / D-094 runtime TypeError guards for H19c Review-15 Finding 1:
+// reading a widened local, property, class field, tuple element, or loose local at a
+// narrowed non-class type (function, array, Map, Set, Record, tuple, interface, or
+// smaller union) must throw TypeError as-is rather than emitting an unchecked C cast
+// or silently copying a kept container.
+
+interface Named { name: string; }
+class Person { constructor(public name: string, public age: number) {} }
+class B { constructor(public b: string) {} }
+class Sub { constructor(public tag: number) {} }
+interface Ok { ok: true; value: number; }
+interface Err { ok: false; err: string; }
+type Res = Ok | Err;
+
+function catchErr(label: string, f: () => void): string {
+  try {
+    f();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) {
+      return label + ":TypeError";
+    }
+    return label + ":OTHER";
+  }
+}
+
+function callFn(f: () => number): number { return f(); }
+function callMaybeFn(f: (() => number) | null): number { return f ? f() : -1; }
+function callMaybeFnUndef(f: (() => number) | undefined): number { return f ? f() : -1; }
+function pushMaybe(a: number[] | null): number {
+  if (a !== null) {
+    a.push(123);
+    return a.length;
+  }
+  return -1;
+}
+function getMaybeMap(m: Map<string, number> | null): number {
+  return m ? (m.get("k") ?? -2) : -1;
+}
+function inspectUnkArr(out: unknown[] | Ok, kept: Sub[]): string {
+  if (Array.isArray(out)) {
+    out.push(999);
+    return "ALIAS:" + kept.length;
+  }
+  return "OK:" + out.value;
+}
+
+class FnBox {
+  r: (() => number) | B | null = null;
+}
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+
+  // 1. Function call / pass / smaller-union / plain-or / hoisted / nullish-assign
+  const fns: (() => number)[] = [];
+  const uFn = fns[0];
+  out.push(catchErr("fn-nullish", () => {
+    const r: (() => number) | B | null = (uFn || new B("boom")) ?? null;
+    if (r !== null) {
+      r();
+    }
+  }));
+  out.push(catchErr("fn-plain-or", () => {
+    const r: (() => number) | B = uFn || new B("boom");
+    r();
+  }));
+  out.push(catchErr("fn-pass", () => {
+    const r: (() => number) | B | null = (uFn || new B("boom")) ?? null;
+    if (r !== null) {
+      callFn(r);
+    }
+  }));
+  out.push(catchErr("fn-smaller-union", () => {
+    const r: (() => number) | B | null = (uFn || new B("boom")) ?? null;
+    callMaybeFn(r);
+  }));
+  out.push(catchErr("fn-nullish-assign", () => {
+    let r: (() => number) | B | null = null;
+    r ??= (uFn || new B("boom")) ?? null;
+    if (r !== null) {
+      r();
+    }
+  }));
+  out.push(catchErr("fn-and-assign-val", () => {
+    let r: (() => number) | B | null = () => 1;
+    const y: (() => number) | null = (r &&= (uFn || new B("boom")) ?? null);
+    if (y !== null) {
+      y();
+    }
+  }));
+  out.push(catchErr("fn-unannot-copy", () => {
+    const r: (() => number) | B | null = (uFn || new B("boom")) ?? null;
+    const c2 = r;
+    if (c2 !== null) {
+      c2();
+    }
+  }));
+  out.push(catchErr("fn-bang", () => {
+    const r: (() => number) | B | null = (uFn || new B("boom")) ?? null;
+    r!();
+  }));
+
+  // Hoisted async function call
+  const getB = async (): Promise<B> => new B("hboom");
+  try {
+    const r: (() => number) | B | null = (uFn || await getB()) ?? null;
+    if (r !== null) {
+      r();
+    }
+    out.push("fn-hoist:OK");
+  } catch (e) {
+    out.push(e instanceof TypeError ? "fn-hoist:TypeError" : "fn-hoist:OTHER");
+  }
+
+  // Happy path: valid function in widened local still calls cleanly
+  const validFns: (() => number)[] = [() => 42];
+  const uValidFn = validFns[0];
+  const rValidFn: (() => number) | B | null = (uValidFn || new B("unused")) ?? null;
+  out.push("fn-valid:" + (rValidFn !== null ? String(rValidFn()) : "nil"));
+
+  // 2. Array push / length / smaller-union / number / string
+  const arrs: number[][] = [];
+  const uArr = arrs[0];
+  out.push(catchErr("arr-push", () => {
+    const r: number[] | B | null = (uArr || new B("boom")) ?? null;
+    if (r !== null) {
+      r.push(123);
+    }
+  }));
+  out.push(catchErr("arr-read", () => {
+    const r: number[] | B | null = (uArr || new B("boom")) ?? null;
+    if (r !== null) {
+      const _n = r.length + r[0];
+      void _n;
+    }
+  }));
+  out.push(catchErr("arr-smaller-union", () => {
+    const r: number[] | B | null = (uArr || new B("boom")) ?? null;
+    pushMaybe(r);
+  }));
+  out.push(catchErr("arr-num", () => {
+    const r: number[] | number = uArr || 42;
+    const _n = r.length;
+    void _n;
+  }));
+  out.push(catchErr("arr-str", () => {
+    const r: number[] | string | null = (uArr || "boom") ?? null;
+    if (r !== null) {
+      r.push(1);
+    }
+  }));
+
+  // 3. Map, Set, Record (plus stale prop & string)
+  const maps: Map<string, number>[] = [];
+  const uMap = maps[0];
+  out.push(catchErr("map-get", () => {
+    const r: Map<string, number> | B | null = (uMap || new B("boom")) ?? null;
+    if (r !== null) {
+      r.get("k");
+    }
+  }));
+  out.push(catchErr("map-smaller-union", () => {
+    const r: Map<string, number> | B | null = (uMap || new B("boom")) ?? null;
+    getMaybeMap(r);
+  }));
+  out.push(catchErr("map-str", () => {
+    const r: Map<string, number> | string | null = (uMap || "boom") ?? null;
+    if (r !== null) {
+      r.get("k");
+    }
+  }));
+  const sets: Set<number>[] = [];
+  const uSet = sets[0];
+  out.push(catchErr("set-has", () => {
+    const r: Set<number> | B = uSet || new B("boom");
+    r.has(1);
+  }));
+  const recs: Record<string, number>[] = [];
+  const uRec = recs[0];
+  out.push(catchErr("rec-get", () => {
+    const r: Record<string, number> | B | null = (uRec || new B("boom")) ?? null;
+    if (r !== null) {
+      const _v = r["k"];
+      void _v;
+    }
+  }));
+
+  // 4. Tuples (wrong tuple layout & number)
+  const tups4: [number, number, number, string][] = [];
+  const uTup4 = tups4[0];
+  out.push(catchErr("tup-oob", () => {
+    const r: [number, number, number, string] | [string] | null = (uTup4 || ["boom"]) ?? null;
+    if (r !== null) {
+      const _n = r[3].length;
+      void _n;
+    }
+  }));
+  const tups2: [number, number][] = [];
+  const uTup2 = tups2[0];
+  out.push(catchErr("tup-num", () => {
+    const r: [number, number] | number = uTup2 || 42;
+    const _n = r[0];
+    void _n;
+  }));
+
+  // 5. Properties, class fields, tuple elements, and loose widened locals
+  out.push(catchErr("prop-fn", () => {
+    const box: { r: (() => number) | B | null } = { r: null };
+    box.r = (uFn || new B("boom")) ?? null;
+    if (box.r !== null) {
+      box.r();
+    }
+  }));
+  out.push(catchErr("class-field-fn", () => {
+    const box = new FnBox();
+    box.r = (uFn || new B("boom")) ?? null;
+    if (box.r !== null) {
+      box.r();
+    }
+  }));
+  out.push(catchErr("tuple-elem-fn", () => {
+    const t: [(() => number) | B | null] = [null];
+    t[0] = (uFn || new B("boom")) ?? null;
+    if (t[0] !== null) {
+      t[0]();
+    }
+  }));
+  out.push(catchErr("loose-widened-fn", () => {
+    const src: ((() => number) | B | null)[] = [];
+    let r = src[0];
+    r = (uFn || new B("boom")) ?? null;
+    if (r !== null) {
+      callMaybeFnUndef(r);
+    }
+  }));
+
+  // 6. Unannotated array/object literal storing widened local of incompatible primitive/string
+  const ps: Person[] = [];
+  const uP = ps[0];
+  out.push(catchErr("unannot-arr-num", () => {
+    const r: Named | number | null = (uP || 42) ?? null;
+    const arr = [r];
+    const _s = arr[0].name;
+    void _s;
+  }));
+  out.push(catchErr("unannot-obj-str", () => {
+    const r: Named | string | null = (uP || "anon") ?? null;
+    const obj = { v: r };
+    const _s = obj.v.name;
+    void _s;
+  }));
+
+  // 7. D-094: widened local holding stale Sub[] must not silently copy into unknown[] | Ok
+  out.push(catchErr("d094-sub-arr", () => {
+    const kept: Sub[] = [new Sub(1)];
+    const box: { v: Sub[] | Ok } = { v: { ok: true, value: 1 } };
+    const flip = (): void => { box.v = kept; };
+    if ("value" in box.v) {
+      flip();
+      const r: unknown[] | Ok | null = (box.v || { ok: true, value: 2 }) ?? null;
+      if (r !== null) {
+        inspectUnkArr(r, kept);
+      }
+    }
+  }));
+
+  console.log(out.join("\n"));
+}
+
+await run();

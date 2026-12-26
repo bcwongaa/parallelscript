@@ -1,0 +1,6 @@
+mod:B:mod|mod|mod|B:mod|B:mod|yes
+f2a:B:x|B:x|1:B:x|B:x|B:x|B:ret|B:x/false
+f2b:B:ok|B:ok|B:ok|B:ok|ok|B:ok:B:ok|B:m|B:m|pred:ok
+f2c:B:eq|B:eq|B:d|d|B:u|B:u|B:keep|B:keep|B:prop|prop|B:prop|B:prop|B:po|po|B:pa|pa|B:cls|cls|B:tup|tup|anon|anon
+f3s:bad|B:rhs|S2:b1|S2:b2|base|B:bang|B:mod
+hst:B:hx|false|B:x|B:x|B:ha|B:ha|B:hb|B:hb|hbad|S2:hb|h1|h2|h3|h4

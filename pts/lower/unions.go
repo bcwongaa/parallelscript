@@ -166,7 +166,7 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 	}
 	t := l.typeAt(node)
 	if t.Flags()&checker.TypeFlagsNever != 0 {
-		if l.mayBeStale(node) || node.Kind == ast.KindIdentifier && (l.isLoose(l.readSymbol(node)) || l.isWidenedLocal(node)) {
+		if l.mayBeStale(node) || node.Kind == ast.KindIdentifier && l.isLoose(l.readSymbol(node)) || l.isWidenedRef(node) {
 			return box(x) // never for the instance's type arguments (`T & number` for a string T), as above
 		}
 		return x // code that can't run for the instance (isDeadRead), where any value goes as it is
@@ -190,15 +190,26 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 		}
 		return box(x)
 	}
-	if ref, ok := x.(*ir.LocalRef); ok && l.widenedLocals[ref.Local] && narrow != nil && isNarrowing(union, narrow) {
+	if l.isWidenedExpr(x) && narrow != nil && isNarrowing(union, narrow) {
 		if l.testsAnyValue(node) {
 			if isShortCircuitLeft(node) {
 				return x
 			}
 			return box(x)
 		}
-		if ctx := l.directContextualType(valueConsumer(node)); ctx != nil && (ctx == ir.Value || targetHoldsType(ctx, union)) {
-			return x
+		if ctx := l.directContextualType(valueConsumer(node)); ctx != nil {
+			if ctx == ir.Value || targetHoldsType(ctx, union) {
+				return x
+			}
+			if ctx != ir.Void && ctx != narrow && targetHoldsType(ctx, narrow) {
+				return &ir.FromUnion{X: box(x), To: ctx, AsIs: true}
+			}
+		} else if c := valueConsumer(node); c.Parent != nil && c.Parent.Kind == ast.KindNonNullExpression {
+			if nonNullU := l.withoutNullish(union); nonNullU != nil {
+				if outerCtx := l.orContextualType(c.Parent); outerCtx != nil && (outerCtx == ir.Value || targetHoldsType(outerCtx, nonNullU)) {
+					return x
+				}
+			}
 		}
 	}
 	if narrow != nil && isNarrowing(union, narrow) {
@@ -230,12 +241,14 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 // narrowedUnionRead is x, a value of a union read at node, as narrow, the member or smaller
 // union tsc narrowed it to there.
 func (l *lowerer) narrowedUnionRead(x ir.Expr, narrow ir.Type, node *ast.Node) ir.Expr {
-	if !isCheckedClass(narrow) && (l.mayHaveChanged(node) || l.isPredicateNarrowed(node) && narrow != ir.Void && (!cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(narrow) || dropsMapMember(x.Type(), narrow))) {
+	widened := l.isWidenedExpr(x)
+	if !isCheckedClass(narrow) && (l.mayHaveChanged(node) || widened && narrow != ir.Void || l.isPredicateNarrowed(node) && narrow != ir.Void && (!cannotHoldArrayOrTuple(x.Type()) && cannotHoldArrayOrTuple(narrow) || dropsMapMember(x.Type(), narrow))) {
 		// Its value is checked as a dynamic value is (D-089, D-140): a tuple's or an object
-		// type's too, whose narrowed read isn't (H11b review round 1). A union narrowed to a
-		// non-container type by a user type predicate or assertion function is checked as-is
-		// so a lying guard throws TypeError rather than smuggling a kept container (SPEC §3.4).
-		read := &ir.FromUnion{X: box(x), To: narrow, AsIs: !l.mayHaveChanged(node)}
+		// type's too, whose narrowed read isn't (H11b review round 1). A widened local/property
+		// or a union narrowed to a non-container type by a user type predicate or assertion
+		// function is checked as-is so a lying guard or widened fallback throws TypeError rather
+		// than emitting an unchecked C cast or smuggling a kept container (SPEC §3.4).
+		read := &ir.FromUnion{X: box(x), To: narrow, AsIs: widened || !l.mayHaveChanged(node)}
 		if l.mayHaveChanged(node) && !cannotHoldArrayOrTuple(x.Type()) && l.fixedTuplePrimitiveSlotType(node) == nil {
 			l.staleNarrowings[read] = true
 		}
@@ -415,6 +428,12 @@ func (l *lowerer) mayLowerAsDynamicLeft(left *ast.Node) bool {
 	if k, ok := l.kept[inner]; ok && isDynamic(k.Type()) {
 		return true
 	}
+	if l.isWidenedRef(inner) {
+		return true
+	}
+	if inner.Kind == ast.KindNonNullExpression {
+		return l.mayLowerAsDynamicLeft(inner.Expression())
+	}
 	if inner.Kind == ast.KindBinaryExpression {
 		b := inner.AsBinaryExpression()
 		switch b.OperatorToken.Kind {
@@ -452,6 +471,12 @@ func (l *lowerer) mayLowerAsDynamicRight(right *ast.Node) bool {
 	inner := rightValue(right)
 	if k, ok := l.kept[inner]; ok && isDynamic(k.Type()) {
 		return true
+	}
+	if l.isWidenedRef(inner) {
+		return true
+	}
+	if inner.Kind == ast.KindNonNullExpression {
+		return l.mayLowerAsDynamicRight(inner.Expression())
 	}
 	switch inner.Kind {
 	case ast.KindBinaryExpression:
@@ -581,6 +606,13 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 	case ast.KindVariableDeclaration:
 		if parent.Initializer() != consumer {
 			return nil
+		}
+		if parent.Type() == nil && parent.Name().Kind == ast.KindIdentifier {
+			if sym := l.checker.GetSymbolAtLocation(parent.Name()); sym != nil {
+				if loc := l.locals[sym]; loc != nil && l.widenedLocals[loc] {
+					return loc.Type
+				}
+			}
 		}
 	case ast.KindParameter:
 		if parent.Initializer() != consumer {
@@ -2043,7 +2075,7 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		return nil
 	}
 	coalesced := &ir.Bind{Local: tmp, Value: x, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: y, Else: value}}
-	skipNarrow := (widened || hasWidenedShortCircuit(expr.Left) || hasWidenedShortCircuit(expr.Right)) && l.orContextAccepts(node, result)
+	skipNarrow := (widened || l.hasWidenedValue(expr.Left) || l.hasWidenedValue(expr.Right)) && l.orContextAccepts(node, result)
 	if t != required && !l.takesUndefined(node) && !skipNarrow {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != result {
 			if isUnion(coalesced.Type()) || !l.isDynamicSource(expr.Left) {
@@ -2079,30 +2111,76 @@ func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.
 		result, _ = l.widenFromChild(node, right, y.Type(), result, false)
 	}
 	if op == ir.Or {
-		result, _ = l.widenFromChild(node, node.AsBinaryExpression().Left, x.Type(), result, false)
+		result, _ = l.widenFromChild(node, node.AsBinaryExpression().Left, x.Type(), result, true)
+		result, _ = l.widenFromChild(node, right, y.Type(), result, false)
 		result = l.widenOrResult(node, result, y.Type())
 	}
 	result = l.shortCircuitAndResult(node, y.Type(), result)
 	return l.unionLogicalResult(node, op, x, y, result, right)
 }
 
-// hasWidenedShortCircuit reports whether node is a `||` or `??` subtree (possibly wrapped
-// in parens/satisfies/comma, `&&` right, or conditional branches) whose IR type may have
-// widened past tsc's simplified type via orContextualType.
-func hasWidenedShortCircuit(node *ast.Node) bool {
+// hasWidenedValue reports whether node is a `||`/`??` subtree, widened local/property
+// reference, or expression wrapping one (parens/satisfies/comma, `!`, `&&` right,
+// conditional branch, or assignment) whose IR type may have widened past tsc's simplified
+// type via orContextualType.
+func (l *lowerer) hasWidenedValue(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
 	inner := rightValue(node)
+	if l.isWidenedRef(inner) {
+		return true
+	}
 	switch inner.Kind {
+	case ast.KindNonNullExpression:
+		return l.hasWidenedValue(inner.Expression())
 	case ast.KindBinaryExpression:
 		b := inner.AsBinaryExpression()
 		switch b.OperatorToken.Kind {
 		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 			return true
 		case ast.KindAmpersandAmpersandToken:
-			return hasWidenedShortCircuit(b.Right)
+			return l.hasWidenedValue(b.Right)
+		case ast.KindEqualsToken, ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
+			return l.hasWidenedValue(b.Right) || l.isWidenedRef(b.Left)
 		}
 	case ast.KindConditionalExpression:
 		cond := inner.AsConditionalExpression()
-		return hasWidenedShortCircuit(cond.WhenTrue) || hasWidenedShortCircuit(cond.WhenFalse)
+		return l.hasWidenedValue(cond.WhenTrue) || l.hasWidenedValue(cond.WhenFalse)
+	}
+	return false
+}
+
+// flowsIntoNullishOrFallback reports whether node's value flows directly (through right
+// operands of `||`/`??`/`&&`/`,` or branches of `?:`) into the left operand of an enclosing
+// `??` or `||`, which consumes null and undefined.
+func flowsIntoNullishOrFallback(node *ast.Node) bool {
+	consumer := valueConsumer(node)
+	for consumer.Parent != nil {
+		switch parent := consumer.Parent; parent.Kind {
+		case ast.KindBinaryExpression:
+			b := parent.AsBinaryExpression()
+			switch b.OperatorToken.Kind {
+			case ast.KindQuestionQuestionToken, ast.KindBarBarToken:
+				if b.Left == consumer {
+					return true
+				}
+				consumer = valueConsumer(parent)
+				continue
+			case ast.KindAmpersandAmpersandToken, ast.KindCommaToken:
+				if b.Right == consumer {
+					consumer = valueConsumer(parent)
+					continue
+				}
+			}
+		case ast.KindConditionalExpression:
+			cond := parent.AsConditionalExpression()
+			if cond.WhenTrue == consumer || cond.WhenFalse == consumer {
+				consumer = valueConsumer(parent)
+				continue
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -2118,18 +2196,15 @@ func (l *lowerer) orContextAccepts(node *ast.Node, t ir.Type) bool {
 		return true
 	}
 	accepted := ctx
-	if consumer := valueConsumer(node); consumer.Parent != nil && consumer.Parent.Kind == ast.KindBinaryExpression {
-		b := consumer.Parent.AsBinaryExpression()
-		if b.Left == consumer && (b.OperatorToken.Kind == ast.KindQuestionQuestionToken || b.OperatorToken.Kind == ast.KindBarBarToken) {
-			var extra []ir.Type
-			if holdsMember(t, ir.Null) && !holdsMember(accepted, ir.Null) {
-				extra = append(extra, ir.Null)
-			}
-			if holdsMember(t, ir.Undefined) && !holdsMember(accepted, ir.Undefined) {
-				extra = append(extra, ir.Undefined)
-			}
-			accepted = l.unionWith(accepted, extra)
+	if flowsIntoNullishOrFallback(node) {
+		var extra []ir.Type
+		if holdsMember(t, ir.Null) && !holdsMember(accepted, ir.Null) {
+			extra = append(extra, ir.Null)
 		}
+		if holdsMember(t, ir.Undefined) && !holdsMember(accepted, ir.Undefined) {
+			extra = append(extra, ir.Undefined)
+		}
+		accepted = l.unionWith(accepted, extra)
 	}
 	return targetHoldsType(accepted, t)
 }
@@ -2140,6 +2215,70 @@ func (l *lowerer) isWidenedLocal(node *ast.Node) bool {
 	}
 	sym := l.readSymbol(node)
 	return sym != nil && l.widenedLocals[l.locals[sym]]
+}
+
+// isWidenedRef reports whether AST node reads a local or property that was initialized or
+// assigned a widened short-circuit value exceeding tsc's narrowed type for it.
+func (l *lowerer) isWidenedRef(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	inner := ast.SkipParentheses(node)
+	switch inner.Kind {
+	case ast.KindIdentifier:
+		return l.isWidenedLocal(inner)
+	case ast.KindPropertyAccessExpression:
+		if sym := l.memberSymbol(inner); sym != nil && l.widenedPropSymbols[sym] {
+			return true
+		}
+	case ast.KindElementAccessExpression:
+		if len(l.widenedFields) > 0 {
+			access := inner.AsElementAccessExpression()
+			if index := ast.SkipParentheses(access.ArgumentExpression); index.Kind == ast.KindNumericLiteral {
+				if shape := l.tupleShapeOf(access.Expression); shape != nil {
+					if field := shape.Field(index.Text()); field != nil && l.widenedFields[field] {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isWidenedExpr reports whether IR expression x reads or stores a widened union local,
+// field, or accessor property.
+func (l *lowerer) isWidenedExpr(x ir.Expr) bool {
+	switch e := x.(type) {
+	case *ir.LocalRef:
+		return l.widenedLocals[e.Local]
+	case *ir.FieldRef:
+		return l.widenedFields[e.Field]
+	case *ir.Assign:
+		return l.widenedLocals[e.Local]
+	case *ir.SetField:
+		return l.widenedFields[e.Field]
+	case *ir.Call:
+		return l.widenedGetters[e.Func]
+	case *ir.Bind:
+		return l.isWidenedExpr(e.In)
+	case *ir.Sequence:
+		return l.isWidenedExpr(e.Y)
+	}
+	return false
+}
+
+func (l *lowerer) isWidenedPlace(target place, left *ast.Node) bool {
+	if target.local != nil && l.widenedLocals[target.local] {
+		return true
+	}
+	if target.field != nil && l.widenedFields[target.field] {
+		return true
+	}
+	if target.accessors.getter != nil && l.widenedGetters[target.accessors.getter.Func] {
+		return true
+	}
+	return l.isWidenedRef(left)
 }
 
 // markIfWidened marks a union-typed local when its initializer or assigned RHS widened
@@ -2154,12 +2293,216 @@ func (l *lowerer) markIfWidened(local *ir.Local, rhs *ast.Node, valType ir.Type)
 	}
 }
 
+// markPlaceWidened marks a union-typed assignment place (local, field, or property) when
+// its assigned RHS widened past tsc's simplified type for that RHS.
+func (l *lowerer) markPlaceWidened(target place, left, rhs *ast.Node, valType ir.Type) {
+	if !isUnion(target.valueType()) || !isDynamic(valType) {
+		return
+	}
+	tsType := l.irTypeOrNone(l.typeAt(rhs), rhs)
+	if tsType == nil || targetHoldsType(tsType, valType) {
+		return
+	}
+	if target.local != nil {
+		l.widenedLocals[target.local] = true
+	}
+	if target.field != nil {
+		l.widenedFields[target.field] = true
+	}
+	if target.accessors.getter != nil {
+		l.widenedGetters[target.accessors.getter.Func] = true
+	}
+	if target.stored != nil {
+		l.widenedLocals[target.stored] = true
+	}
+	if left != nil {
+		if inner := ast.SkipParentheses(left); inner.Kind == ast.KindPropertyAccessExpression {
+			if sym := l.memberSymbol(inner); sym != nil {
+				l.widenedPropSymbols[sym] = true
+			}
+		}
+	}
+}
+
+// symbolMayBeWidened reports whether symbol's declaration is a union-typed variable whose
+// initializer may widen past tsc's simplified type (usable before module statements lower).
+func (l *lowerer) symbolMayBeWidened(sym *ast.Symbol, seen map[*ast.Symbol]bool) bool {
+	if sym == nil || seen[sym] {
+		return false
+	}
+	if loc := l.locals[sym]; loc != nil && l.widenedLocals[loc] {
+		return true
+	}
+	decl := sym.ValueDeclaration
+	if decl == nil || decl.Kind != ast.KindVariableDeclaration || decl.Initializer() == nil {
+		return false
+	}
+	seen[sym] = true
+	init := rightValue(decl.Initializer())
+	if decl.Type() != nil {
+		symIR := l.irTypeOrNone(l.typeOfSymbol(sym), decl.Name())
+		u, ok := symIR.(*ir.Union)
+		if !ok {
+			return false
+		}
+		if initTS := l.irTypeOrNone(l.typeAt(decl.Initializer()), decl.Initializer()); initTS != nil && isNarrowing(u, initTS) {
+			return l.exprMayBeWidened(init, seen)
+		}
+		return false
+	}
+	return l.exprMayBeWidened(init, seen)
+}
+
+func (l *lowerer) exprMayBeWidened(node *ast.Node, seen map[*ast.Symbol]bool) bool {
+	if node == nil {
+		return false
+	}
+	inner := rightValue(node)
+	switch inner.Kind {
+	case ast.KindIdentifier:
+		return l.symbolMayBeWidened(l.target(inner), seen)
+	case ast.KindPropertyAccessExpression:
+		if sym := l.memberSymbol(inner); sym != nil && l.widenedPropSymbols[sym] {
+			return true
+		}
+	case ast.KindNonNullExpression:
+		return l.exprMayBeWidened(inner.Expression(), seen)
+	case ast.KindBinaryExpression:
+		b := inner.AsBinaryExpression()
+		switch b.OperatorToken.Kind {
+		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+			return true
+		case ast.KindAmpersandAmpersandToken:
+			return l.exprMayBeWidened(b.Right, seen)
+		case ast.KindEqualsToken, ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
+			return l.exprMayBeWidened(b.Right, seen) || l.exprMayBeWidened(b.Left, seen)
+		}
+	case ast.KindConditionalExpression:
+		cond := inner.AsConditionalExpression()
+		return l.exprMayBeWidened(cond.WhenTrue, seen) || l.exprMayBeWidened(cond.WhenFalse, seen)
+	}
+	return false
+}
+
+// widenedRefUnion returns the union IR type of node if node is a widened identifier or
+// property reference, or nil otherwise.
+func (l *lowerer) widenedRefUnion(node *ast.Node) *ir.Union {
+	if node == nil {
+		return nil
+	}
+	inner := rightValue(node)
+	switch inner.Kind {
+	case ast.KindIdentifier:
+		sym := l.target(inner)
+		if sym == nil || !l.symbolMayBeWidened(sym, map[*ast.Symbol]bool{}) {
+			return nil
+		}
+		if loc := l.locals[sym]; loc != nil {
+			if u, ok := loc.Type.(*ir.Union); ok {
+				return u
+			}
+		}
+		if u, ok := l.irTypeOrNone(l.typeOfSymbol(sym), inner).(*ir.Union); ok {
+			return u
+		}
+	case ast.KindPropertyAccessExpression:
+		if sym := l.memberSymbol(inner); sym != nil && l.widenedPropSymbols[sym] {
+			if declared, _ := l.readTypes(inner); declared != nil {
+				if l.subst != nil {
+					declared = l.instantiate(declared)
+				}
+				if u, ok := l.irTypeOrNone(declared, inner).(*ir.Union); ok {
+					return u
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// widenedBindingType returns the widened union type for an unannotated variable declared
+// from a widened ref (e.g. `const c2 = r`, `const q1 = r ?? new A(1)`, `const q2 = r || new A(2)`,
+// `const q = r !== null ? r : new A(1)`), or nil when baseType should be kept.
+func (l *lowerer) widenedBindingType(symbol *ast.Symbol, node *ast.Node, baseType ir.Type) ir.Type {
+	if symbol == nil || node == nil || node.Parent == nil || node.Parent.Kind != ast.KindVariableDeclaration {
+		return nil
+	}
+	decl := node.Parent
+	if decl.Name() != node || decl.Type() != nil || decl.Initializer() == nil {
+		return nil
+	}
+	init := rightValue(decl.Initializer())
+	if u := l.widenedRefUnion(init); u != nil && isNarrowing(u, baseType) {
+		return u
+	}
+	combineWith := func(u *ir.Union, other *ast.Node, stripNullish bool) ir.Type {
+		otherIR := l.irTypeOrNone(l.typeAt(other), other)
+		if otherIR == nil {
+			return nil
+		}
+		var members []ir.Type
+		for _, m := range u.Members {
+			if stripNullish && (m == ir.Null || m == ir.Undefined) {
+				continue
+			}
+			members = append(members, m)
+		}
+		if ou, ok := otherIR.(*ir.Union); ok {
+			members = append(members, ou.Members...)
+		} else {
+			members = append(members, otherIR)
+		}
+		if len(members) < 2 {
+			return nil
+		}
+		wide := l.unionOf(members)
+		if isNarrowing(wide, baseType) {
+			return wide
+		}
+		return nil
+	}
+	switch init.Kind {
+	case ast.KindBinaryExpression:
+		b := init.AsBinaryExpression()
+		if b.OperatorToken.Kind == ast.KindQuestionQuestionToken || b.OperatorToken.Kind == ast.KindBarBarToken {
+			if u := l.widenedRefUnion(b.Left); u != nil {
+				return combineWith(u, b.Right, true)
+			}
+		}
+	case ast.KindConditionalExpression:
+		cond := init.AsConditionalExpression()
+		stripNullish := !holdsMember(baseType, ir.Null) && !holdsMember(baseType, ir.Undefined)
+		if u := l.widenedRefUnion(cond.WhenTrue); u != nil {
+			return combineWith(u, cond.WhenFalse, stripNullish)
+		}
+		if u := l.widenedRefUnion(cond.WhenFalse); u != nil {
+			return combineWith(u, cond.WhenTrue, stripNullish)
+		}
+	}
+	return nil
+}
+
+// isWidenedBinding reports whether a newly created binding local (of IR type t) should
+// start marked in widenedLocals (either widened past tsc's inferred type by
+// widenedBindingType or a module-scope union binding initialized from a widened expression).
+func (l *lowerer) isWidenedBinding(symbol *ast.Symbol, node *ast.Node, t ir.Type) bool {
+	u, ok := t.(*ir.Union)
+	if !ok || symbol == nil {
+		return false
+	}
+	if base := l.irTypeOrNone(l.typeOfSymbol(symbol), node); base != nil && isNarrowing(u, base) {
+		return true
+	}
+	return l.symbolMayBeWidened(symbol, map[*ast.Symbol]bool{})
+}
+
 // widenFromChild widens base (tsc's IR type for node) when child is a `||`/`??` subtree
-// whose lowered IR type childType widened beyond base toward node's enclosing context.
-// Only members of childType that the enclosing context accepts are admitted (ignoring
-// nullish members on the left of `??` when stripNullish is true).
+// or widened local/property reference whose lowered IR type childType widened beyond base
+// toward node's enclosing context. Only members of childType that the enclosing context
+// accepts are admitted (ignoring nullish members on the left of `??` or `||` when
+// stripNullish is true).
 func (l *lowerer) widenFromChild(node, child *ast.Node, childType, base ir.Type, stripNullish bool) (ir.Type, bool) {
-	if base == ir.Value || !hasWidenedShortCircuit(child) {
+	if base == ir.Value || !l.hasWidenedValue(child) {
 		return base, false
 	}
 	fitsTarget := func(target, t ir.Type, ignoreNullish bool) bool {
@@ -2197,10 +2540,11 @@ func (l *lowerer) widenFromChild(node, child *ast.Node, childType, base ir.Type,
 	}
 	target := ctx
 	var extra []ir.Type
-	if holdsMember(base, ir.Null) && !holdsMember(target, ir.Null) {
+	leftOfFallback := flowsIntoNullishOrFallback(node)
+	if (holdsMember(base, ir.Null) || leftOfFallback && holdsMember(childType, ir.Null)) && !holdsMember(target, ir.Null) {
 		extra = append(extra, ir.Null)
 	}
-	if holdsMember(base, ir.Undefined) && !holdsMember(target, ir.Undefined) {
+	if (holdsMember(base, ir.Undefined) || leftOfFallback && holdsMember(childType, ir.Undefined)) && !holdsMember(target, ir.Undefined) {
 		extra = append(extra, ir.Undefined)
 	}
 	target = l.unionWith(target, extra)
@@ -2251,6 +2595,9 @@ func (l *lowerer) orContextualType(node *ast.Node) ir.Type {
 					continue
 				}
 			}
+		case ast.KindNonNullExpression:
+			consumer = valueConsumer(parent)
+			continue
 		case ast.KindConditionalExpression:
 			cond := parent.AsConditionalExpression()
 			if cond.WhenTrue == consumer || cond.WhenFalse == consumer {
@@ -2317,19 +2664,24 @@ func (l *lowerer) commonOrContextualObject(node *ast.Node, a, b ir.Type) ir.Type
 	if iface, ok := b.(*ir.Interface); ok && unprovided(a, iface) == "" {
 		return iface
 	}
+	var common *ir.Class
 	if ac, ok1 := a.(*ir.Class); ok1 {
 		if bc, ok2 := b.(*ir.Class); ok2 {
 			for ancestor := ac; ancestor != nil; ancestor = ancestor.Parent {
 				if bc.IsSubclassOf(ancestor) {
-					return ancestor
+					common = ancestor
+					break
 				}
 			}
 		}
 	}
+	ctx := l.orContextualType(node)
+	if common != nil && (ctx == nil || targetHoldsType(ctx, common)) {
+		return common
+	}
 	if widened := l.commonObjectFromChecker(node, l.contextualType(node), a, b); widened != nil {
 		return widened
 	}
-	ctx := l.orContextualType(node)
 	if ctxIface, ok := ctx.(*ir.Interface); ok && unprovided(a, ctxIface) == "" && unprovided(b, ctxIface) == "" {
 		return ctxIface
 	}
@@ -2351,6 +2703,9 @@ func (l *lowerer) commonOrContextualObject(node *ast.Node, a, b ir.Type) ir.Type
 		if targetHoldsType(ctxU, a) && targetHoldsType(ctxU, b) {
 			return ctxU
 		}
+	}
+	if common != nil {
+		return common
 	}
 	return nil
 }
@@ -2492,7 +2847,7 @@ func (l *lowerer) withoutUndefined(u *ir.Union) ir.Type {
 
 // nullishAssignment builds `x ??= value` for the place target (read once): x unless it
 // is null or undefined, else x = value, which is evaluated only then.
-func (l *lowerer) nullishAssignment(target place, valueNode *ast.Node) ir.Expr {
+func (l *lowerer) nullishAssignment(target place, leftNode, valueNode *ast.Node) ir.Expr {
 	current, t := target.read(), target.valueType()
 	if isObject(t) || isFunction(t) || isMap(t) { // never null or undefined but for an unset class field (D-141)
 		value := l.expression(valueNode)
@@ -2511,7 +2866,7 @@ func (l *lowerer) nullishAssignment(target place, valueNode *ast.Node) ir.Expr {
 	if value == nil {
 		return nil
 	}
-	l.markIfWidened(target.local, valueNode, value.Type())
+	l.markPlaceWidened(target, leftNode, valueNode, value.Type())
 	if value = l.convert(value, t, valueNode); value == nil {
 		return nil
 	}
@@ -2545,14 +2900,27 @@ func (l *lowerer) assignedValue(target place, x ir.Expr, node *ast.Node) ir.Expr
 	if p == nil {
 		return nil
 	}
-	switch t := l.assignedValueType(p, node); t {
+	t := l.assignedValueType(p, node)
+	switch t {
 	case nil:
 		return nil
 	case x.Type():
 		return x
-	default:
-		return l.checkedConversion(x, t, node)
 	}
+	if b := node.AsBinaryExpression(); isUnion(x.Type()) && (l.isWidenedPlace(target, b.Left) || l.hasWidenedValue(b.Right)) {
+		if ctx := l.directContextualType(valueConsumer(node)); ctx != nil {
+			if ctx == ir.Value || targetHoldsType(ctx, x.Type()) {
+				return x
+			}
+			if ctx != ir.Void && ctx != t && targetHoldsType(ctx, t) {
+				return &ir.FromUnion{X: box(x), To: ctx, AsIs: true}
+			}
+		}
+		if !isCheckedClass(t) && t != ir.Void {
+			return &ir.FromUnion{X: box(x), To: t, AsIs: true}
+		}
+	}
+	return l.checkedConversion(x, t, node)
 }
 
 // assignedValueType is the type of the value of node, `x ??= value`, `||=`, `&&=` or `=`,

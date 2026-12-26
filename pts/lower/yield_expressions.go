@@ -351,7 +351,8 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 		t, _ = l.widenFromChild(node, expr.Right, thenExpr.Type(), t, false)
 	}
 	if op == ast.KindBarBarToken {
-		t, _ = l.widenFromChild(node, expr.Left, left.Type(), t, false)
+		t, _ = l.widenFromChild(node, expr.Left, left.Type(), t, true)
+		t, _ = l.widenFromChild(node, expr.Right, thenExpr.Type(), t, false)
 		t = l.widenOrResult(node, t, thenExpr.Type())
 	}
 	if op == ast.KindQuestionQuestionToken {
@@ -381,7 +382,7 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	value := chosen
 	var narrowed *ir.Local
 	var conv ir.Expr
-	skipNarrow := op == ast.KindQuestionQuestionToken && (widened || hasWidenedShortCircuit(expr.Left) || hasWidenedShortCircuit(expr.Right)) && l.orContextAccepts(node, t)
+	skipNarrow := op == ast.KindQuestionQuestionToken && (widened || l.hasWidenedValue(expr.Left) || l.hasWidenedValue(expr.Right)) && l.orContextAccepts(node, t)
 	if wide != required && !l.takesUndefined(node) && !skipNarrow {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != t {
 			narrowed = l.newLocal("chosen", requiredType)
@@ -537,6 +538,7 @@ func (l *lowerer) hoistRightOnly(node *ast.Node, stmts []ir.Stmt, keptLeft []ir.
 		return nil, false
 	}
 	t = l.shortCircuitAndResult(node, branchExpr.Type(), t)
+	t, _ = l.widenFromChild(node, right, branchExpr.Type(), t, false)
 	chosen := l.newLocal("chosen", t)
 	if l.isNewNullableArrayIR(branchExpr, nil, nil) {
 		l.hoistedFresh[chosen] = true
@@ -616,11 +618,17 @@ func (l *lowerer) hoistLogicalAssignment(node *ast.Node) ([]ir.Stmt, bool) {
 			t = n
 		}
 	}
+	t, _ = l.widenFromChild(node, expr.Right, stored.Type(), t, false)
+	if l.isWidenedRef(expr.Left) {
+		t, _ = l.widenFromChild(node, expr.Left, current.Type, t, expr.OperatorToken.Kind != ast.KindAmpersandAmpersandEqualsToken)
+	}
 	chosen := l.newLocal("chosen", t)
 	assignStored := func(x ir.Expr) ir.Stmt {
 		switch {
 		case x.Type() == ir.Value && !isDynamic(t):
 			x = l.checkedConversion(x, t, node)
+		case isDynamic(x.Type()) && x.Type() != t && (l.hasWidenedValue(expr.Right) || l.isWidenedRef(expr.Left)) && !isCheckedClass(t) && t != ir.Void:
+			x = &ir.FromUnion{X: box(x), To: t, AsIs: true}
 		case isDynamic(x.Type()) && !isDynamic(t):
 			x = fromUnion(x, t)
 		default:
