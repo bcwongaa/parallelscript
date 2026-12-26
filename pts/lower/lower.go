@@ -194,7 +194,7 @@ func programWith(ctx context.Context, program *frontend.Program, info *check.Inf
 		mapsInProgress: map[*checker.Type]bool{}, chainObjects: map[*ast.Node]chainObject{}, chainRests: map[*ast.Node]bool{}, instanceofInstances: map[instanceofKey]instanceofResult{}, instanceofLocals: map[instanceofLocal]bool{}, anyMentions: map[*checker.Type]bool{}, generics: map[*ast.Symbol]*genericFunc{}, tableMethodNames: map[string]bool{}, classReceivers: map[*ast.Node]bool{},
 		genericClasses: map[*ast.Symbol]*genericClass{}, classIdentities: map[string]classIdentity{}, classComputed: map[*genericClass]*classComputed{}, computingDecls: map[*ast.Node]*declarationTypes{}, genericStatics: map[*ast.Node]*genericFunc{}, classInstances: map[*ir.Class]*classInstance{}, membersStarted: map[*ir.Class]bool{},
 		tuples: map[string]*ir.Class{}, inKeys: map[string]bool{}, tuplesInProgress: map[*checker.Type]bool{}, bindings: map[*ir.Func][]*parameterBinding{}, paramLocals: map[*ir.Func][]*ir.Local{}, rests: map[*ir.Array]*ir.Rest{}, libObjectTypes: map[*ast.Symbol]bool{},
-		looseSymbols: map[*ast.Symbol]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, constInits: map[*ir.Local]ir.Expr{}, constDecls: map[*ir.Local]*ast.Node{}, hoistedFresh: map[*ir.Local]bool{}, staleNarrowings: map[*ir.FromUnion]bool{}, nonContainerFns: map[*ir.Func]bool{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
+		looseSymbols: map[*ast.Symbol]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, constInits: map[*ir.Local]ir.Expr{}, constDecls: map[*ir.Local]*ast.Node{}, hoistedFresh: map[*ir.Local]bool{}, widenedLocals: map[*ir.Local]bool{}, staleNarrowings: map[*ir.FromUnion]bool{}, nonContainerFns: map[*ir.Func]bool{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
 		genericConstNodes: map[*ast.Node]*genericFunc{}, instanceCounts: map[recursionBudget]int{}, specialized: map[[3]int]bool{}, droppedFuncs: map[*ir.Func]bool{}, instanceAdapters: map[*ir.Func]*ir.Func{}, instanceKeys: map[string]string{}, receives: map[receiving]bool{}, deadTests: map[*substitution]*substitution{}, funcUses: map[*ir.Func]use{}}
 	l.injectedFailure, l.injectedFailureLeft = diagnostic.InjectedFailure(ctx, "lowering"), diagnostic.InjectedFailure(ctx, "after lowering")
 	defer diagnostic.Locate("lowering", func() (diagnostic.Diagnostic, []diagnostic.Diagnostic) {
@@ -431,6 +431,7 @@ type lowerer struct {
 	constInits           map[*ir.Local]ir.Expr       // lowered initializers of non-exported const declarations (D-094 freshness)
 	constDecls           map[*ir.Local]*ast.Node     // VariableDeclaration nodes of constInits locals
 	hoistedFresh         map[*ir.Local]bool          // hoisted compiler temps whose value is always a fresh array/tuple or non-container
+	widenedLocals        map[*ir.Local]bool          // union locals initialized/assigned from a widened short-circuit expression whose runtime type exceeds tsc's narrowed initializer type
 	staleNarrowings      map[*ir.FromUnion]bool      // stale-narrowed FromUnion reads of unions that may hold arrays or tuples
 	nonContainerFns      map[*ir.Func]bool           // generated array/typed-array find/findLast helpers whose elements cannot hold arrays or tuples
 	decidingLooseness    int                         // isLoose is deciding: typeAt gives tsc's own types, the same in every instance
@@ -880,6 +881,7 @@ func (l *lowerer) variableDeclaration(node *ast.Node) ir.Stmt {
 			l.locals[symbol] = nil
 			return nil
 		}
+		l.markIfWidened(local, initializer, init.Type())
 		if init = l.convert(init, local.Type, initializer); init == nil {
 			l.locals[symbol] = nil
 			return nil
@@ -3229,6 +3231,7 @@ func (l *lowerer) assignment(node *ast.Node) ir.Expr {
 			return nil
 		}
 		value = l.storedFunctionValue(expr.Left, expr.Right, value) // `m.cfg.onRows = addAll` for a C<any, …> place's m (H10b)
+		l.markIfWidened(target.local, expr.Right, value.Type())
 		if value = l.convert(value, target.valueType(), expr.Right); value == nil {
 			return nil
 		}
@@ -3310,6 +3313,7 @@ func (l *lowerer) compoundAssignment(node *ast.Node) ir.Expr {
 			if value == nil {
 				return nil
 			}
+			l.markIfWidened(target.local, expr.Right, value.Type())
 			if value = l.convert(value, t, expr.Right); value == nil {
 				return nil
 			}
@@ -3973,6 +3977,8 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 		if base := l.irTypeOrNone(t, node); base != nil {
 			wide := l.shortCircuitAndResult(node, x.Type(), base)
 			wide = l.shortCircuitAndResult(node, y.Type(), wide)
+			wide, _ = l.widenFromChild(node, a, x.Type(), wide, false)
+			wide, _ = l.widenFromChild(node, b, y.Type(), wide, false)
 			if wide != base {
 				if x, y = l.convert(x, wide, a), l.convert(y, wide, b); x == nil || y == nil {
 					return nil, nil

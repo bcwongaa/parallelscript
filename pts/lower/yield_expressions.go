@@ -227,6 +227,8 @@ func (l *lowerer) hoistConditional(node *ast.Node) ([]ir.Stmt, bool) {
 	}
 	t = l.shortCircuitAndResult(node, thenExpr.Type(), t)
 	t = l.shortCircuitAndResult(node, elseExpr.Type(), t)
+	t, _ = l.widenFromChild(node, expr.WhenTrue, thenExpr.Type(), t, false)
+	t, _ = l.widenFromChild(node, expr.WhenFalse, elseExpr.Type(), t, false)
 	chosen := l.newLocal("chosen", t)
 	if l.isNewNullableArrayIR(thenExpr, nil, nil) && l.isNewNullableArrayIR(elseExpr, nil, nil) {
 		l.hoistedFresh[chosen] = true
@@ -343,11 +345,20 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	if test == nil || !ok {
 		return nil, false
 	}
+	var widened bool
 	if op == ast.KindAmpersandAmpersandToken {
 		t = l.shortCircuitAndResult(node, left.Type(), t)
+		t, _ = l.widenFromChild(node, expr.Right, thenExpr.Type(), t, false)
 	}
 	if op == ast.KindBarBarToken {
+		t, _ = l.widenFromChild(node, expr.Left, left.Type(), t, false)
 		t = l.widenOrResult(node, t, thenExpr.Type())
+	}
+	if op == ast.KindQuestionQuestionToken {
+		var wL, wR bool
+		t, wL = l.widenFromChild(node, expr.Left, left.Type(), t, true)
+		t, wR = l.widenFromChild(node, expr.Right, thenExpr.Type(), t, false)
+		widened = wL || wR
 	}
 	t = l.shortCircuitAndResult(node, thenExpr.Type(), t)
 	chosen := l.newLocal("chosen", t)
@@ -370,7 +381,8 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	value := chosen
 	var narrowed *ir.Local
 	var conv ir.Expr
-	if wide != required && !l.takesUndefined(node) {
+	skipNarrow := op == ast.KindQuestionQuestionToken && (widened || hasWidenedShortCircuit(expr.Left) || hasWidenedShortCircuit(expr.Right)) && l.orContextAccepts(node, t)
+	if wide != required && !l.takesUndefined(node) && !skipNarrow {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != t {
 			narrowed = l.newLocal("chosen", requiredType)
 			if l.hoistedFresh[chosen] {

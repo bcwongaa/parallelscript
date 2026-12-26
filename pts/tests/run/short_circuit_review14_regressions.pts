@@ -1,0 +1,225 @@
+// Regression tests for H19c Review-14 Finding 1: widened `(u || rhs)` inside enclosing
+// `??`, `||`, `&&`, and `?:` (sync and hoisted, loose locals and stale-narrowed references,
+// discriminated unions, two-class/two-interface unions, `unknown`, and `(u || null) ?? "fb"`).
+// Must match Node verbatim.
+// expect:
+// loose-nullish:bad|anon|anon|B:x|b:hi|bad|bad|bad|bad|bad|fallback|fb|bad
+// stale-nullish:bad|bad|b:hi|hi|anon|anon|bad|bad|B:x|fb
+// hoisted-and-nested:bad|anon|bad|bad|bad|bad|anon|bad|bad|B:x|B:x
+
+interface R14Named { name: string; }
+class R14Person { constructor(public name: string, public age: number) {} }
+class R14A { constructor(public a: number) {} }
+class R14B { constructor(public b: string) {} }
+interface R14I1 { a: number; }
+interface R14I2 { b: string; }
+class R14C1 implements R14I1 { constructor(public a: number) {} }
+class R14C2 implements R14I2 { constructor(public b: string) {} }
+interface R14Ok { ok: true; value: number; }
+interface R14Err { ok: false; err: string; }
+type R14Res = R14Ok | R14Err;
+
+function fmtRes(r: R14Res | null | undefined): string {
+  return r ? (r.ok ? String(r.value) : r.err) : "nil";
+}
+function fmtNamedStr(n: R14Named | string | null): string {
+  return n === null ? "nil" : (typeof n === "string" ? n : n.name);
+}
+
+async function testLooseLocalsNullish(): Promise<string> {
+  const oks: R14Ok[] = [];
+  const uOk = oks[0];
+  const people: R14Person[] = [];
+  const uP = people[0];
+  const as_: R14A[] = [];
+  const uA = as_[0];
+  const c1s: R14C1[] = [];
+  const uC1 = c1s[0];
+  const objs: { a: number }[] = [];
+  const uObj = objs[0];
+
+  const v02: R14Res | null = (uOk || { ok: false, err: "bad" }) ?? null;
+  const v03: R14Named | string | null = (uP || "anon") ?? null;
+  const v04: unknown = (uP || "anon") ?? null;
+  const v05: R14A | R14B | null = (uA || new R14B("x")) ?? null;
+  const v06: R14I1 | R14I2 | null = (uC1 || new R14C2("hi")) ?? null;
+  const v09: R14Res = (uOk || { ok: false, err: "bad" }) ?? { ok: false, err: "fb2" };
+  const fAsync = async (): Promise<R14Res | null> => (uOk || { ok: false, err: "bad" }) ?? null;
+  const v10 = await fAsync();
+  const destrSrc: { r?: R14Res | null } = {};
+  const { r: b05 = (uOk || { ok: false, err: "bad" }) ?? null } = destrSrc;
+  let b06: R14Res | null = null;
+  b06 ??= (uOk || { ok: false, err: "bad" }) ?? null;
+  const b12: { a: number } | string | null = (uObj || "fallback") ?? null;
+  const x01: R14Named | string | null = (uP || null) ?? "fb";
+  const x05: R14Res | undefined = (uOk || { ok: false, err: "bad" }) ?? undefined;
+  const chainRes: R14Res = ((uOk || { ok: false, err: "bad" }) ?? null) || { ok: false, err: "fb3" };
+
+  return [
+    fmtRes(v02),
+    fmtNamedStr(v03),
+    String(v04),
+    v05 instanceof R14B ? "B:" + v05.b : "other",
+    v06 instanceof R14C2 ? "b:" + v06.b : "other",
+    fmtRes(v09),
+    fmtRes(v10),
+    fmtRes(b05),
+    fmtRes(b06),
+    fmtRes(chainRes),
+    typeof b12 === "string" ? b12 : "other",
+    fmtNamedStr(x01),
+    fmtRes(x05),
+  ].join("|");
+}
+
+async function testStalePropsAndVars(): Promise<string> {
+  const out: string[] = [];
+  {
+    const box: { u: R14Res | null } = { u: { ok: true, value: 7 } };
+    const clear = (): void => { box.u = null; };
+    if (box.u !== null && box.u.ok) {
+      clear();
+      const r: R14Res | null = (box.u || { ok: false, err: "bad" }) ?? null;
+      out.push(fmtRes(r));
+    }
+  }
+  {
+    let u: R14Res | null = { ok: true, value: 7 };
+    const clear = (): void => { u = null; };
+    if (u !== null && u.ok) {
+      clear();
+      const r: R14Res | null = (u || { ok: false, err: "bad" }) ?? null;
+      out.push(fmtRes(r));
+    }
+  }
+  {
+    const box: { u: R14I1 | R14I2 | null } = { u: new R14C1(1) };
+    const clear = (): void => { box.u = null; };
+    if (box.u instanceof R14C1) {
+      clear();
+      const r: R14I1 | R14I2 | null = (box.u || new R14C2("hi")) ?? null;
+      out.push(r instanceof R14C2 ? "b:" + r.b : "other");
+    }
+  }
+  {
+    const box: { u: R14I1 | R14C2 | null } = { u: new R14C1(1) };
+    const clear = (): void => { box.u = null; };
+    if (box.u instanceof R14C1) {
+      clear();
+      const r: R14I1 | R14C2 | null = (box.u || new R14C2("hi")) ?? null;
+      out.push(r instanceof R14C2 ? r.b : "other");
+    }
+  }
+  {
+    const box: { u: R14Person | null } = { u: new R14Person("ada", 30) };
+    const clear = (): void => { box.u = null; };
+    if (box.u instanceof R14Person) {
+      clear();
+      const n: R14Named | string | null = (box.u || "anon") ?? null;
+      out.push(fmtNamedStr(n));
+    }
+  }
+  {
+    const box: { u: R14Person | null } = { u: new R14Person("ada", 30) };
+    const clear = (): void => { box.u = null; };
+    if (box.u instanceof R14Person) {
+      clear();
+      const n: unknown = (box.u || "anon") ?? null;
+      out.push(String(n));
+    }
+  }
+  {
+    const box: { u: R14Res | null } = { u: { ok: true, value: 7 } };
+    const clear = (): void => { box.u = null; };
+    if (box.u !== null && box.u.ok) {
+      clear();
+      const r: R14Res = (box.u || { ok: false, err: "bad" }) ?? { ok: false, err: "fb2" };
+      out.push(fmtRes(r));
+    }
+  }
+  {
+    const box: { u: R14Res | null } = { u: { ok: true, value: 7 } };
+    const clearAsync = async (): Promise<void> => { box.u = null; };
+    if (box.u !== null && box.u.ok) {
+      await clearAsync();
+      const r: R14Res | null = (box.u || { ok: false, err: "bad" }) ?? null;
+      out.push(fmtRes(r));
+    }
+  }
+  {
+    const box: { u: R14A | R14B | null } = { u: new R14A(1) };
+    const clear = (): void => { box.u = null; };
+    if (box.u instanceof R14A) {
+      clear();
+      const r: R14A | R14B | null = (box.u || new R14B("x")) ?? null;
+      out.push(r instanceof R14B ? "B:" + r.b : "other");
+    }
+  }
+  {
+    const box: { u: R14Person | null } = { u: new R14Person("ada", 30) };
+    const clear = (): void => { box.u = null; };
+    if (box.u instanceof R14Person) {
+      clear();
+      const n: R14Named | string | null = (box.u || null) ?? "fb";
+      out.push(fmtNamedStr(n));
+    }
+  }
+  return out.join("|");
+}
+
+async function testHoistedAndNested(flag: boolean): Promise<string> {
+  const getErr = async (): Promise<R14Err> => ({ ok: false, err: "bad" });
+  const getNil = async (): Promise<null> => null;
+  const getStr = async (): Promise<string> => "anon";
+
+  const oks: R14Ok[] = [];
+  const uOk = oks[0];
+  const people: R14Person[] = [];
+  const uP = people[0];
+
+  const v08: R14Res | null = (uOk || await getErr()) ?? await getNil();
+  const b08: R14Named | string | null = (uP || await getStr()) ?? await getNil();
+  const b09: R14Res | null = (uOk || { ok: false, err: "bad" }) ?? await getNil();
+
+  const box: { u: R14Res | null } = { u: { ok: true, value: 7 } };
+  const clear = (): void => { box.u = null; };
+  let c11: R14Res | null = null;
+  if (box.u !== null && box.u.ok) {
+    clear();
+    c11 = (box.u || await getErr()) ?? await getNil();
+  }
+
+  // Enclosing || (same RHS type as narrowed left), &&, sync ?:, hoisted ?:
+  const encOr: R14Res = (uOk || { ok: false, err: "bad" }) || { ok: true, value: 99 };
+  const encAnd: R14Res | false = flag && (uOk || { ok: false, err: "bad" });
+  const encCondSync: R14Named | string | null = flag ? (uP || "anon") : null;
+  const encCondHoist: R14Res | null = flag ? (uOk || await getErr()) : null;
+  const encOrHoist: R14Res = (uOk || await getErr()) || { ok: true, value: 99 };
+
+  // Compound assignments (??= / ||=) into union locals with widened two-class RHS
+  const fmtAB = (r: R14A | R14B | null): string => !r ? "nil" : (r instanceof R14A ? "A:" + r.a : "B:" + r.b);
+  const as_: R14A[] = [];
+  const uA = as_[0];
+  let ab1: R14A | R14B | null = null;
+  ab1 ??= (uA || new R14B("x")) ?? null;
+  let ab2: R14A | R14B | null = null;
+  ab2 ||= (uA || new R14B("x")) ?? null;
+
+  return [
+    fmtRes(v08),
+    fmtNamedStr(b08),
+    fmtRes(b09),
+    fmtRes(c11),
+    fmtRes(encOr),
+    encAnd === false ? "false" : fmtRes(encAnd),
+    fmtNamedStr(encCondSync),
+    fmtRes(encCondHoist),
+    fmtRes(encOrHoist),
+    fmtAB(ab1),
+    fmtAB(ab2),
+  ].join("|");
+}
+
+console.log("loose-nullish:" + await testLooseLocalsNullish());
+console.log("stale-nullish:" + await testStalePropsAndVars());
+console.log("hoisted-and-nested:" + await testHoistedAndNested(true));

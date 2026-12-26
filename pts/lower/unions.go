@@ -166,7 +166,7 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 	}
 	t := l.typeAt(node)
 	if t.Flags()&checker.TypeFlagsNever != 0 {
-		if l.mayBeStale(node) || node.Kind == ast.KindIdentifier && l.isLoose(l.readSymbol(node)) {
+		if l.mayBeStale(node) || node.Kind == ast.KindIdentifier && (l.isLoose(l.readSymbol(node)) || l.isWidenedLocal(node)) {
 			return box(x) // never for the instance's type arguments (`T & number` for a string T), as above
 		}
 		return x // code that can't run for the instance (isDeadRead), where any value goes as it is
@@ -189,6 +189,17 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 			return x
 		}
 		return box(x)
+	}
+	if ref, ok := x.(*ir.LocalRef); ok && l.widenedLocals[ref.Local] && narrow != nil && isNarrowing(union, narrow) {
+		if l.testsAnyValue(node) {
+			if isShortCircuitLeft(node) {
+				return x
+			}
+			return box(x)
+		}
+		if ctx := l.directContextualType(valueConsumer(node)); ctx != nil && (ctx == ir.Value || targetHoldsType(ctx, union)) {
+			return x
+		}
 	}
 	if narrow != nil && isNarrowing(union, narrow) {
 		if node.Kind == ast.KindIdentifier && l.isLoose(l.readSymbol(node)) {
@@ -1567,20 +1578,6 @@ func hasRecordType(t ir.Type) bool {
 	return false
 }
 
-func hasDynamicArray(t ir.Type) bool {
-	if isDynamicArray(t) {
-		return true
-	}
-	if u, ok := t.(*ir.Union); ok {
-		for _, m := range u.Members {
-			if isDynamicArray(m) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // isPredicateArgument reports whether argument is the argument of call that the called
 // signature's type predicate narrows (`v` of `isCi(v): v is Ci`, `assertNum(v)`).
 func (l *lowerer) isPredicateArgument(call, argument *ast.Node) bool {
@@ -2021,6 +2018,9 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		return nil
 	}
 	result = l.shortCircuitAndResult(node, y.Type(), result)
+	result, widenedLeft := l.widenFromChild(node, expr.Left, x.Type(), result, true)
+	result, widenedRight := l.widenFromChild(node, expr.Right, y.Type(), result, false)
+	widened := widenedLeft || widenedRight
 	if y = l.convert(y, result, expr.Right); y == nil {
 		return nil
 	}
@@ -2043,7 +2043,8 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		return nil
 	}
 	coalesced := &ir.Bind{Local: tmp, Value: x, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: y, Else: value}}
-	if t != required && !l.takesUndefined(node) {
+	skipNarrow := (widened || hasWidenedShortCircuit(expr.Left) || hasWidenedShortCircuit(expr.Right)) && l.orContextAccepts(node, result)
+	if t != required && !l.takesUndefined(node) && !skipNarrow {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != result {
 			if isUnion(coalesced.Type()) || !l.isDynamicSource(expr.Left) {
 				return l.checkedProgramConversion(coalesced, requiredType, node)
@@ -2075,12 +2076,138 @@ func (l *lowerer) unionLogical(node *ast.Node, op ir.LogicalOp, x ir.Expr, y ir.
 			}
 		}
 		result = l.shortCircuitAndResult(node, x.Type(), result)
+		result, _ = l.widenFromChild(node, right, y.Type(), result, false)
 	}
 	if op == ir.Or {
+		result, _ = l.widenFromChild(node, node.AsBinaryExpression().Left, x.Type(), result, false)
 		result = l.widenOrResult(node, result, y.Type())
 	}
 	result = l.shortCircuitAndResult(node, y.Type(), result)
 	return l.unionLogicalResult(node, op, x, y, result, right)
+}
+
+// hasWidenedShortCircuit reports whether node is a `||` or `??` subtree (possibly wrapped
+// in parens/satisfies/comma, `&&` right, or conditional branches) whose IR type may have
+// widened past tsc's simplified type via orContextualType.
+func hasWidenedShortCircuit(node *ast.Node) bool {
+	inner := rightValue(node)
+	switch inner.Kind {
+	case ast.KindBinaryExpression:
+		b := inner.AsBinaryExpression()
+		switch b.OperatorToken.Kind {
+		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+			return true
+		case ast.KindAmpersandAmpersandToken:
+			return hasWidenedShortCircuit(b.Right)
+		}
+	case ast.KindConditionalExpression:
+		cond := inner.AsConditionalExpression()
+		return hasWidenedShortCircuit(cond.WhenTrue) || hasWidenedShortCircuit(cond.WhenFalse)
+	}
+	return false
+}
+
+// orContextAccepts reports whether node's enclosing context (orContextualType) accepts
+// every value of type t without narrowing back to tsc's simplified type.
+func (l *lowerer) orContextAccepts(node *ast.Node, t ir.Type) bool {
+	ctx := l.orContextualType(node)
+	if ctx == nil {
+		return false
+	}
+	if ctx == ir.Value {
+		return true
+	}
+	accepted := ctx
+	if consumer := valueConsumer(node); consumer.Parent != nil && consumer.Parent.Kind == ast.KindBinaryExpression {
+		b := consumer.Parent.AsBinaryExpression()
+		if b.Left == consumer && (b.OperatorToken.Kind == ast.KindQuestionQuestionToken || b.OperatorToken.Kind == ast.KindBarBarToken) {
+			var extra []ir.Type
+			if holdsMember(t, ir.Null) && !holdsMember(accepted, ir.Null) {
+				extra = append(extra, ir.Null)
+			}
+			if holdsMember(t, ir.Undefined) && !holdsMember(accepted, ir.Undefined) {
+				extra = append(extra, ir.Undefined)
+			}
+			accepted = l.unionWith(accepted, extra)
+		}
+	}
+	return targetHoldsType(accepted, t)
+}
+
+func (l *lowerer) isWidenedLocal(node *ast.Node) bool {
+	if node == nil || node.Kind != ast.KindIdentifier {
+		return false
+	}
+	sym := l.readSymbol(node)
+	return sym != nil && l.widenedLocals[l.locals[sym]]
+}
+
+// markIfWidened marks a union-typed local when its initializer or assigned RHS widened
+// past tsc's simplified type for that RHS (e.g. `const r: A | B | null = (u || new B()) ?? null`),
+// so later reads into union-accepting or test contexts do not enforce tsc's stale narrowing.
+func (l *lowerer) markIfWidened(local *ir.Local, rhs *ast.Node, valType ir.Type) {
+	if local == nil || !isUnion(local.Type) || !isDynamic(valType) {
+		return
+	}
+	if tsType := l.irTypeOrNone(l.typeAt(rhs), rhs); tsType != nil && !targetHoldsType(tsType, valType) {
+		l.widenedLocals[local] = true
+	}
+}
+
+// widenFromChild widens base (tsc's IR type for node) when child is a `||`/`??` subtree
+// whose lowered IR type childType widened beyond base toward node's enclosing context.
+// Only members of childType that the enclosing context accepts are admitted (ignoring
+// nullish members on the left of `??` when stripNullish is true).
+func (l *lowerer) widenFromChild(node, child *ast.Node, childType, base ir.Type, stripNullish bool) (ir.Type, bool) {
+	if base == ir.Value || !hasWidenedShortCircuit(child) {
+		return base, false
+	}
+	fitsTarget := func(target, t ir.Type, ignoreNullish bool) bool {
+		if target == ir.Value {
+			return true
+		}
+		if t == ir.Value {
+			return false
+		}
+		if u, ok := t.(*ir.Union); ok {
+			for _, m := range u.Members {
+				if ignoreNullish && (m == ir.Null || m == ir.Undefined) {
+					continue
+				}
+				if !holdsMember(target, m) {
+					return false
+				}
+			}
+			return true
+		}
+		if ignoreNullish && (t == ir.Null || t == ir.Undefined) {
+			return true
+		}
+		return holdsMember(target, t)
+	}
+	ctx := l.orContextualType(node)
+	if ctx == nil {
+		return base, false
+	}
+	if ctx == ir.Value {
+		if fitsTarget(base, childType, stripNullish) {
+			return base, false
+		}
+		return ir.Value, true
+	}
+	target := ctx
+	var extra []ir.Type
+	if holdsMember(base, ir.Null) && !holdsMember(target, ir.Null) {
+		extra = append(extra, ir.Null)
+	}
+	if holdsMember(base, ir.Undefined) && !holdsMember(target, ir.Undefined) {
+		extra = append(extra, ir.Undefined)
+	}
+	target = l.unionWith(target, extra)
+	if target != base && fitsTarget(target, childType, stripNullish) && targetHoldsType(target, base) {
+		return target, true
+	}
+	return base, false
 }
 
 // widenOrResult widens result in `left || right` when tsc simplified the whole expression
@@ -2384,6 +2511,7 @@ func (l *lowerer) nullishAssignment(target place, valueNode *ast.Node) ir.Expr {
 	if value == nil {
 		return nil
 	}
+	l.markIfWidened(target.local, valueNode, value.Type())
 	if value = l.convert(value, t, valueNode); value == nil {
 		return nil
 	}

@@ -264,7 +264,7 @@ func (l *lowerer) mayBeStale(node *ast.Node) bool {
 // compared its value with others (testsValues: an exhausted switch on an enum or a class's
 // literal field, `code === expected` for an enum `expected`).
 func (l *lowerer) mayHoldUntestedValue(node *ast.Node, declared, narrowed *checker.Type) bool {
-	return l.mayBeStale(node) || node.Kind == ast.KindIdentifier && l.isLoose(l.readSymbol(node)) ||
+	return l.mayBeStale(node) || node.Kind == ast.KindIdentifier && (l.isLoose(l.readSymbol(node)) || l.isWidenedLocal(node)) ||
 		!l.noValueOfItsIRTypePasses(node, declared, narrowed) || l.testsValues(node)
 }
 
