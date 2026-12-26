@@ -1058,6 +1058,15 @@ func (l *lowerer) shapeProperty(node *ast.Node) (ir.Expr, *ir.Field) {
 // time, converted to p's type with a check.
 func (l *lowerer) valueProperty(node *ast.Node, object ir.Expr) ir.Expr {
 	l.wantDynamicMember(node)
+	if l.isWidenedRef(node) {
+		if u := l.widenedRefUnion(node); u != nil {
+			read := l.checkedConversion(&ir.CallBuiltin{Builtin: ir.DynamicGet, Args: []ir.Expr{box(object), l.dynamicKey(node)}}, u, node)
+			if read == nil {
+				return nil
+			}
+			return l.narrowed(node, read)
+		}
+	}
 	t := l.irType(l.typeAt(node), node)
 	if t == nil {
 		return nil

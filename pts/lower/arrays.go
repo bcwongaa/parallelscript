@@ -1422,7 +1422,7 @@ func (l *lowerer) nonNull(node *ast.Node) ir.Expr {
 	if t == nil {
 		return nil
 	}
-	if u, ok := x.Type().(*ir.Union); ok && l.hasWidenedValue(inner) {
+	if u, ok := x.Type().(*ir.Union); ok && (l.hasWidenedValue(inner) || l.isWidenedExpr(x)) {
 		if nonNullU := l.withoutNullish(u); nonNullU != nil && nonNullU != t && targetHoldsType(nonNullU, t) && l.orContextAccepts(node, nonNullU) {
 			t = nonNullU
 		} else if !isCheckedClass(t) && t != ir.Void && (nonNullU == nil || !targetHoldsType(t, nonNullU)) {
@@ -1448,6 +1448,9 @@ func (l *lowerer) forOfBinding(declaration *ast.Node, elemType ir.Type) (element
 		return nil, nil, false
 	}
 	element = l.newLocal(name.Text(), t)
+	if l.isWidenedBinding(symbol, name, t) {
+		l.widenedLocals[element] = true
+	}
 	l.locals[symbol] = element
 	return element, nil, true
 }

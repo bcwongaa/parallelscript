@@ -1,0 +1,182 @@
+// Review-16 Finding 3 & Finding 4 regressions (Node-compared):
+// - Non-null ! and tuple .find/.findLast on dynamic-origin values (Finding 3)
+// - Widened local inside conditional / && on left of ?? / ||, sync & hoisted (Finding 4a)
+// - Virtual/overridden getters, static getters, arr[0] = ..., rec["k"] = ..., box["r"] (Finding 4b)
+// - Unannotated copies from !, =, &&, module-scope box.r, and tup[0] (Finding 4c)
+// - Loop-backedge valid reads and loop dead-code never branch (Finding 4d)
+
+class A { constructor(public a: number) {} }
+class B { constructor(public b: string) {} }
+class C { constructor(public c: boolean) {} }
+
+function fmtAB(r: A | B | null | undefined): string {
+  return !r ? "nil" : (r instanceof A ? "A:" + r.a : "B:" + r.b);
+}
+function fmtABC(r: A | B | C | null | undefined): string {
+  if (!r) return "nil";
+  if (r instanceof A) return "A:" + r.a;
+  if (r instanceof B) return "B:" + r.b;
+  return "C:" + r.c;
+}
+function fmtABNonNull(r: A | B): string {
+  return r instanceof A ? "A:" + r.a : "B:" + r.b;
+}
+
+function isNumsOrStr(x: unknown): x is number[] | string {
+  return typeof x === "string" || (Array.isArray(x) && x.every((e) => typeof e === "number"));
+}
+function sum(v: number[] | string): number {
+  if (typeof v === "string") return v.length;
+  let s = 0;
+  for (const n of v) s += n;
+  return s;
+}
+
+class Holder {
+  u: unknown = JSON.parse("[1, 2, 3.5]");
+}
+
+class BaseStore {
+  protected _r: A | B | null = null;
+  get r(): A | B | null { return this._r; }
+  set r(v: A | B | null) { this._r = v; }
+}
+class SubStore extends BaseStore {
+  override get r(): A | B | null { return this._r; }
+  override set r(v: A | B | null) { this._r = v; }
+}
+class SStore {
+  private static _r: A | B | null = null;
+  static get r(): A | B | null { return SStore._r; }
+  static set r(v: A | B | null) { SStore._r = v; }
+}
+
+const as_: A[] = [];
+const uA = as_[0];
+const flag = Math.random() < 2;
+
+// Module-scope unannotated copies (Finding 4c)
+const modR: A | B | null = (uA || new B("x")) ?? null;
+const modCBang = modR!;
+let modR2: A | B | null = null;
+const modCEq = (modR2 = (uA || new B("eq")) ?? null);
+const modBox: { r: A | B | null } = { r: null };
+modBox.r = (uA || new B("prop")) ?? null;
+const modCProp = modBox.r;
+const modTup: [A | B | null] = [null];
+modTup[0] = (uA || new B("tup")) ?? null;
+const modCTup = modTup[0];
+const modCAnd = flag && modR;
+const modR3: A | C | null = (uA || new C(true)) ?? null;
+const modCondBoth = !flag ? modR : modR3;
+const modNullishBoth = (!flag ? modR : null) ?? modR3;
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+  const getS = async (): Promise<string> => "x";
+  const getA = async (n: number): Promise<A> => new A(n);
+
+  // Finding 3a: non-null ! unwrapping on dynamic-origin values
+  {
+    const data: unknown = JSON.parse("[1, 2, 3.5]");
+    const items: unknown[] = [JSON.parse("[1, 2, 3.5]")];
+    const rec: Record<string, unknown> = { k: JSON.parse("[1, 2, 3.5]") };
+    const h = new Holder();
+    const parts: number[] = [];
+    if (isNumsOrStr(data)) {
+      const r1: number[] | string = data! || "x";
+      const r2: number[] | string = data! || await getS();
+      parts.push(sum(r1), sum(r2));
+    }
+    const r3: number[] | string = items.find(isNumsOrStr)! || "x";
+    const r4: number[] | string = items.findLast(isNumsOrStr)! || await getS();
+    parts.push(sum(r3), sum(r4));
+    if (isNumsOrStr(items[0])) {
+      const r5: number[] | string = items[0]! || "x";
+      parts.push(sum(r5));
+    }
+    if (isNumsOrStr(rec.k)) {
+      const r6: number[] | string = rec.k! || "x";
+      parts.push(sum(r6));
+    }
+    if (isNumsOrStr(h.u)) {
+      const r7: number[] | string = h.u! || "x";
+      parts.push(sum(r7));
+    }
+    out.push("f3a:" + parts.join(","));
+  }
+
+  // Finding 3b: tuple .find / .findLast (mutable and readonly)
+  {
+    const t1: [unknown, unknown] = [JSON.parse("[1, 2, 3.5]"), "hi"];
+    const t2: [unknown, string] = [JSON.parse("[1, 2, 3.5]"), "hi"];
+    const t3: readonly [unknown, string] = [JSON.parse("[1, 2, 3.5]"), "hi"];
+    const t4: [string, ...unknown[]] = ["hi", JSON.parse("[1, 2, 3.5]")];
+    const r1: number[] | string = t1.find(isNumsOrStr) || "x";
+    const r2: number[] | string = t2.find(isNumsOrStr) || "x";
+    const r3: number[] | string = t2.findLast(isNumsOrStr) || await getS();
+    const r4: number[] | string = t3.find(isNumsOrStr) || "x";
+    const r5: number[] | string = t4.findLast(isNumsOrStr) || "x";
+    out.push("f3b:" + sum(r1) + "," + sum(r2) + "," + sum(r3) + "," + sum(r4) + "," + sum(r5));
+  }
+
+  // Finding 4a: conditional / && wrapping widened local on left of ?? / || (sync & hoisted)
+  {
+    const r: A | B | null = (uA || new B("x")) ?? null;
+    const z1: A | B = (flag ? r : null) ?? new A(1);
+    const z2: A | B = (flag && r) || new A(2);
+    const z3: A | B = (!flag ? null : r) || new A(3);
+    const z4: A | B = (flag ? r : null) ?? await getA(1);
+    const z5: A | B = (flag && r) || await getA(2);
+    out.push("f4a:" + fmtABNonNull(z1) + "|" + fmtABNonNull(z2) + "|" + fmtABNonNull(z3) + "|" + fmtABNonNull(z4) + "|" + fmtABNonNull(z5));
+  }
+
+  // Finding 4b: virtual getter/setter, static getter/setter, arr/rec assign, bracket box["r"]
+  {
+    const s: BaseStore = new SubStore();
+    s.r = (uA || new B("virt")) ?? null;
+    SStore.r = (uA || new B("st")) ?? null;
+    const arr: (A | B | null)[] = [null];
+    const y: A | B | null = (arr[0] = (uA || new B("arr")) ?? null);
+    const rec: Record<string, A | B | null> = { k: null };
+    const z: A | B | null = (rec["k"] = (uA || new B("rec")) ?? null);
+    const box: { r: A | B | null } = { r: null };
+    box["r"] = (uA || new B("brk")) ?? null;
+    const brk1 = fmtAB(box["r"]);
+    box["r"] = (uA || new B("brk")) ?? null;
+    const brk2 = fmtAB(box["r"] ?? new A(1));
+    box["r"] = (uA || new B("brk")) ?? null;
+    const brk3 = fmtAB(box["r"] || new A(2));
+    box["r"] = (uA || new B("brk")) ?? null;
+    const brk4 = fmtAB(box["r"] ?? await getA(1));
+    box["r"] = (uA || new B("brk")) ?? null;
+    const brk5 = fmtAB(box["r"] || await getA(2));
+    out.push("f4b:" + fmtAB(s.r) + "|" + fmtAB(s.r ?? new A(2)) + "|" + fmtAB(SStore.r) +
+      "|" + fmtAB(arr[0]) + "|" + fmtAB(y) + "|" + fmtAB(rec["k"]) + "|" + fmtAB(z) +
+      "|" + brk1 + "|" + brk2 + "|" + brk3 + "|" + brk4 + "|" + brk5);
+  }
+
+  // Finding 4c: unannotated copies
+  out.push("f4c:" + fmtAB(modCBang) + "|" + fmtAB(modCEq) + "|" + fmtAB(modR2) +
+    "|" + fmtAB(modCProp) + "|" + fmtAB(modCTup) + "|" + (modCAnd === false ? "false" : fmtAB(modCAnd)) +
+    "|" + fmtABC(modCondBoth) + "|" + fmtABC(modNullishBoth));
+
+  // Finding 4d: loop-backedge valid reads & dead-code never in loop
+  {
+    let lr: A | B | null = null;
+    const parts: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      if (i === 1) {
+        parts.push(fmtAB(lr));
+        if (lr !== null) parts.push(fmtABNonNull(lr));
+        if (lr !== null && !(lr instanceof A)) parts.push("t:" + typeof lr);
+      }
+      lr = (uA || new B("loop")) ?? null;
+    }
+    out.push("f4d:" + parts.join("|"));
+  }
+
+  console.log(out.join("\n"));
+}
+
+await run();

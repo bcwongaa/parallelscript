@@ -1,0 +1,6 @@
+f3a:6.5,6.5,6.5,6.5,6.5,6.5,6.5
+f3b:6.5,6.5,2,6.5,6.5
+f4a:B:x|B:x|B:x|B:x|B:x
+f4b:B:virt|B:virt|B:st|B:arr|B:arr|B:rec|B:rec|B:brk|B:brk|B:brk|B:brk|B:brk
+f4c:B:x|B:eq|B:eq|B:prop|B:tup|B:x|C:true|C:true
+f4d:B:loop|B:loop|t:object

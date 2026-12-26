@@ -194,7 +194,7 @@ func programWith(ctx context.Context, program *frontend.Program, info *check.Inf
 		mapsInProgress: map[*checker.Type]bool{}, chainObjects: map[*ast.Node]chainObject{}, chainRests: map[*ast.Node]bool{}, instanceofInstances: map[instanceofKey]instanceofResult{}, instanceofLocals: map[instanceofLocal]bool{}, anyMentions: map[*checker.Type]bool{}, generics: map[*ast.Symbol]*genericFunc{}, tableMethodNames: map[string]bool{}, classReceivers: map[*ast.Node]bool{},
 		genericClasses: map[*ast.Symbol]*genericClass{}, classIdentities: map[string]classIdentity{}, classComputed: map[*genericClass]*classComputed{}, computingDecls: map[*ast.Node]*declarationTypes{}, genericStatics: map[*ast.Node]*genericFunc{}, classInstances: map[*ir.Class]*classInstance{}, membersStarted: map[*ir.Class]bool{},
 		tuples: map[string]*ir.Class{}, inKeys: map[string]bool{}, tuplesInProgress: map[*checker.Type]bool{}, bindings: map[*ir.Func][]*parameterBinding{}, paramLocals: map[*ir.Func][]*ir.Local{}, rests: map[*ir.Array]*ir.Rest{}, libObjectTypes: map[*ast.Symbol]bool{},
-		looseSymbols: map[*ast.Symbol]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, constInits: map[*ir.Local]ir.Expr{}, constDecls: map[*ir.Local]*ast.Node{}, hoistedFresh: map[*ir.Local]bool{}, widenedLocals: map[*ir.Local]bool{}, widenedFields: map[*ir.Field]bool{}, widenedPropSymbols: map[*ast.Symbol]bool{}, widenedGetters: map[*ir.Func]bool{}, staleNarrowings: map[*ir.FromUnion]bool{}, nonContainerFns: map[*ir.Func]bool{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
+		looseSymbols: map[*ast.Symbol]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, constInits: map[*ir.Local]ir.Expr{}, constDecls: map[*ir.Local]*ast.Node{}, hoistedFresh: map[*ir.Local]bool{}, widenedSymbols: map[*ast.Symbol]bool{}, widenedTupleSlots: map[tupleSlotKey]bool{}, widenedLocals: map[*ir.Local]bool{}, widenedFields: map[*ir.Field]bool{}, widenedPropSymbols: map[*ast.Symbol]bool{}, widenedGetters: map[*ir.Func]bool{}, staleNarrowings: map[*ir.FromUnion]bool{}, nonContainerFns: map[*ir.Func]bool{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
 		genericConstNodes: map[*ast.Node]*genericFunc{}, instanceCounts: map[recursionBudget]int{}, specialized: map[[3]int]bool{}, droppedFuncs: map[*ir.Func]bool{}, instanceAdapters: map[*ir.Func]*ir.Func{}, instanceKeys: map[string]string{}, receives: map[receiving]bool{}, deadTests: map[*substitution]*substitution{}, funcUses: map[*ir.Func]use{}}
 	l.injectedFailure, l.injectedFailureLeft = diagnostic.InjectedFailure(ctx, "lowering"), diagnostic.InjectedFailure(ctx, "after lowering")
 	defer diagnostic.Locate("lowering", func() (diagnostic.Diagnostic, []diagnostic.Diagnostic) {
@@ -206,6 +206,7 @@ func programWith(ctx context.Context, program *frontend.Program, info *check.Inf
 	l.globalBindings = l.globalModuleBindings(program.Modules)
 	l.collectUndefinedTests(program.Modules)
 	l.collectOutsideAssignments(program.Modules)
+	l.collectWidenedSymbols(program.Modules)
 	l.valueFlow.files = program.Modules
 	result := &ir.Program{}
 	for _, file := range program.Modules {
@@ -431,6 +432,8 @@ type lowerer struct {
 	constInits           map[*ir.Local]ir.Expr       // lowered initializers of non-exported const declarations (D-094 freshness)
 	constDecls           map[*ir.Local]*ast.Node     // VariableDeclaration nodes of constInits locals
 	hoistedFresh         map[*ir.Local]bool          // hoisted compiler temps whose value is always a fresh array/tuple or non-container
+	widenedSymbols       map[*ast.Symbol]bool        // variable/parameter symbols pre-scanned as initialized or assigned a potentially widened short-circuit expression
+	widenedTupleSlots    map[tupleSlotKey]bool       // tuple variable + element index slots pre-scanned as assigned a potentially widened short-circuit expression
 	widenedLocals        map[*ir.Local]bool          // union locals initialized/assigned from a widened short-circuit expression whose runtime type exceeds tsc's narrowed initializer type
 	widenedFields        map[*ir.Field]bool          // union fields/properties assigned a widened short-circuit expression whose runtime type exceeds tsc's narrowed RHS type
 	widenedPropSymbols   map[*ast.Symbol]bool        // property symbols whose field was widened by an assignment from a widened short-circuit expression
@@ -1315,7 +1318,11 @@ func (l *lowerer) parameter(node *ast.Node) []*ir.Local {
 	var local *ir.Local // what the body sees
 	if name.Kind == ast.KindIdentifier {
 		local = l.newLocal(name.Text(), t)
-		l.locals[parameterSymbol(node)] = local
+		sym := parameterSymbol(node)
+		l.locals[sym] = local
+		if isUnion(t) && l.widenedSymbols[sym] {
+			l.widenedLocals[local] = true
+		}
 		l.paramLocals[l.function] = append(l.paramLocals[l.function], local)
 	} else {
 		local = l.newLocal("destructured", t) // a pattern, which the body starts by destructuring
@@ -2648,6 +2655,15 @@ func (l *lowerer) keyedElementRead(node *ast.Node) ir.Expr {
 	if t == nil || value == nil {
 		return nil
 	}
+	if l.isWidenedRef(node) {
+		if u := l.widenedRefUnion(node); u != nil {
+			read := l.checkedConversion(value, u, node)
+			if read == nil {
+				return nil
+			}
+			return l.narrowed(node, read)
+		}
+	}
 	if l.isNarrowedProperty(node) && l.testsAnyValue(node) {
 		return value
 	}
@@ -3228,7 +3244,7 @@ func (l *lowerer) assignment(node *ast.Node) ir.Expr {
 	}
 	if left := ast.SkipParentheses(expr.Left); left.Kind == ast.KindPropertyAccessExpression {
 		if accessors, ok := l.staticAccessors[l.memberSymbol(left)]; ok && accessors.setter != nil {
-			return l.staticSetterCall(accessors.setter, expr.Right)
+			return l.staticSetterCall(accessors.setter, accessors.getter, left, expr.Right)
 		}
 	}
 	if l.storesCopyingFunction(expr.Left, expr.Right) {
@@ -3287,15 +3303,22 @@ func (l *lowerer) assignmentValue(target place, stored ir.Expr, node *ast.Node) 
 
 // staticSetterCall lowers `C.p = value` for a static property p with a setter: the
 // setter called with the value, which is the assignment's value.
-func (l *lowerer) staticSetterCall(setter *ir.Func, valueNode *ast.Node) ir.Expr {
+func (l *lowerer) staticSetterCall(setter, getter *ir.Func, left, valueNode *ast.Node) ir.Expr {
 	value := l.expression(valueNode)
 	if value == nil {
 		return nil
+	}
+	if getter != nil && isUnion(setter.Params[0].Type) && isDynamic(value.Type()) {
+		if tsType := l.irTypeOrNone(l.typeAt(valueNode), valueNode); tsType != nil && !targetHoldsType(tsType, value.Type()) {
+			l.widenedGetters[getter] = true
+			l.markPropAndAncestors(left)
+		}
 	}
 	if value = l.convert(value, setter.Params[0].Type, valueNode); value == nil {
 		return nil
 	}
 	stored := l.newLocal("value", value.Type())
+	l.markIfWidened(stored, valueNode, value.Type())
 	ref := &ir.LocalRef{Local: stored}
 	return &ir.Bind{Local: stored, Value: value, In: &ir.Sequence{X: &ir.Call{Func: setter, Args: []ir.Expr{ref}}, Y: ref}}
 }

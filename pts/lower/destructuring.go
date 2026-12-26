@@ -252,6 +252,9 @@ func (l *lowerer) bindName(name *ast.Node, value ir.Expr, node *ast.Node) ir.Stm
 	if !declared {
 		if t := l.bindingType(symbol, name); t != nil {
 			local = l.newLocal(name.Text(), t)
+			if l.isWidenedBinding(symbol, name, t) {
+				l.widenedLocals[local] = true
+			}
 		}
 		l.locals[symbol] = local
 	}

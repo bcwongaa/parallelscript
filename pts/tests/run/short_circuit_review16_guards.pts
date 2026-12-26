@@ -1,0 +1,312 @@
+// no-diff: SPEC §3.4 / D-094 runtime TypeError guards for H19c Review-16 Findings 1 & 2:
+// (1) Widened locals & parameters assigned inside loops (for/while/do-while/for-of, sync &
+//     hoisted, =/??=/||=/&&=/?:, unannotated copies, non-null !) must be pre-marked before
+//     lowering loop reads so narrowed reads never emit unchecked C pointer casts.
+// (2) Mixed conditional/||/??/&&/tuple expressions combining unknown with a typed kept
+//     container (Sub[], Map<string, Sub>) must keep as-is conversion and never copy kept.
+
+class B { constructor(public b: string) {} }
+class Person { constructor(public name: string, public age: number) {} }
+interface Named { name: string; }
+class Base { constructor(public name: string) {} }
+class Sub extends Base { constructor(name: string, public tag: number) { super(name); } }
+
+function catchErr(label: string, f: () => void): string {
+  try {
+    f();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) return label + ":TypeError";
+    return label + ":OTHER";
+  }
+}
+
+async function catchAsyncErr(label: string, f: () => Promise<void>): Promise<string> {
+  try {
+    await f();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) return label + ":TypeError";
+    return label + ":OTHER";
+  }
+}
+
+function callMaybeFn(f: (() => number) | null): number { return f ? f() : -1; }
+function pushMaybeArr(a: number[] | null): number { if (a) { a.push(1); return a.length; } return -1; }
+function getMaybeMap(m: Map<string, number> | null): number { return m ? (m.get("k") ?? -2) : -1; }
+
+const modFns: (() => number)[] = [];
+const modUFn = modFns[0];
+
+function paramLoopFn(r: (() => number) | B | null): number {
+  r = null;
+  let sum = 0;
+  for (let i = 0; i < 2; i++) {
+    if (i === 1 && r !== null) sum += r();
+    r = (modUFn || new B("param")) ?? null;
+  }
+  return sum;
+}
+
+function isBaseOrNull(x: Sub[] | Base[] | null): x is Base[] | null { return true; }
+function isUnkBaseOrNull(x: unknown): x is Base[] | null { return true; }
+function isMapBaseOrNull(x: Map<string, Sub> | Map<string, Base> | null): x is Map<string, Base> | null { return true; }
+function isUnkMapBaseOrNull(x: unknown): x is Map<string, Base> | null { return true; }
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+  const fns: (() => number)[] = [];
+  const uFn = fns[0];
+  const arrs: number[][] = [];
+  const uArr = arrs[0];
+  const maps: Map<string, number>[] = [];
+  const uMap = maps[0];
+  const sets: Set<number>[] = [];
+  const uSet = sets[0];
+  const recs: Record<string, number>[] = [];
+  const uRec = recs[0];
+  const tups4: [number, number, number, string][] = [];
+  const uTup4 = tups4[0];
+  const ps: Person[] = [];
+  const uP = ps[0];
+  const getB = async (): Promise<B> => new B("hb");
+
+  // Finding 1: loop-backedge memory safety across loops, operators, params, copies, !
+  out.push(catchErr("loop-for-fn", () => {
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      r = (uFn || new B("boom")) ?? null;
+    }
+  }));
+  out.push(await catchAsyncErr("loop-hoist-fn", async () => {
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      r = (uFn || await getB()) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-smaller-union-fn", () => {
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1) callMaybeFn(r);
+      r = (uFn || new B("boom")) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-nullish-assign-fn", () => {
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      r ??= (uFn || new B("boom")) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-or-assign-fn", () => {
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      r ||= (uFn || new B("boom")) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-and-assign-fn", () => {
+    let r: (() => number) | B | null = () => 1;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      r &&= (uFn || new B("boom")) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-unannot-copy-fn", () => {
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      const c = r;
+      if (i === 1 && c !== null) c();
+      r = (uFn || new B("boom")) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-bang-fn", () => {
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1) r!();
+      r = (uFn || new B("boom")) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-param-fn", () => {
+    paramLoopFn(null);
+  }));
+  out.push(catchErr("loop-cond-assign-fn", () => {
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      r = i === 0 ? ((uFn || new B("boom")) ?? null) : null;
+    }
+  }));
+  out.push(catchErr("loop-arr-push", () => {
+    let r: number[] | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r.push(123);
+      r = (uArr || new B("boom")) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-smaller-union-arr", () => {
+    let r: number[] | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1) pushMaybeArr(r);
+      r = (uArr || new B("boom")) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-while-map", () => {
+    let r: Map<string, number> | B | null = null;
+    let i = 0;
+    while (i < 2) {
+      if (i === 1 && r !== null) r.get("k");
+      r = (uMap || new B("boom")) ?? null;
+      i++;
+    }
+  }));
+  out.push(catchErr("loop-smaller-union-map", () => {
+    let r: Map<string, number> | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1) getMaybeMap(r);
+      r = (uMap || new B("boom")) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-dowhile-set", () => {
+    let r: Set<number> | B | null = null;
+    let i = 0;
+    do {
+      if (i === 1 && r !== null) r.has(1);
+      r = (uSet || new B("boom")) ?? null;
+      i++;
+    } while (i < 2);
+  }));
+  out.push(catchErr("loop-forof-rec", () => {
+    let r: Record<string, number> | B | null = null;
+    for (const i of [0, 1]) {
+      if (i === 1 && r !== null) {
+        const _v = r["k"];
+        void _v;
+      }
+      r = (uRec || new B("boom")) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-plain-or-arr-num", () => {
+    let r: number[] | number = [1];
+    for (let i = 0; i < 2; i++) {
+      if (i === 1) {
+        const _n = r.length;
+        void _n;
+      }
+      r = uArr || 42;
+    }
+  }));
+  out.push(catchErr("loop-unannot-arr-lit-num", () => {
+    let r: Named | number | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) {
+        const a = [r];
+        const _s = a[0].name;
+        void _s;
+      }
+      r = (uP || 42) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-tuple-oob", () => {
+    let r: [number, number, number, string] | [string] | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) {
+        const _n = r[3].length;
+        void _n;
+      }
+      r = (uTup4 || ["boom"]) ?? null;
+    }
+  }));
+  out.push(catchErr("loop-any-rhs-fn", () => {
+    const anyB: any = new B("boom");
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      r = uFn || anyB;
+    }
+  }));
+  out.push(await catchAsyncErr("loop-hoist-any-rhs-fn", async () => {
+    const getAny = async (): Promise<any> => new B("boom");
+    let r: (() => number) | B | null = null;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      r = uFn || await getAny();
+    }
+  }));
+
+  // Finding 2: mixed unknown + stale typed kept container must keep AsIs = true
+  const flagFalse = Math.random() > 2;
+  const getBaseFb = async (): Promise<Base[]> => [new Base("fb")];
+  const getMapFb = async (): Promise<Map<string, Base>> => new Map();
+  {
+    const kept: Sub[] = [new Sub("s", 1)];
+    const box: { arr: Sub[] | Base[] | null } = { arr: [new Base("b")] };
+    const swap = (): void => { box.arr = kept; };
+    const unk: unknown = null;
+    const fb: Base[] = [new Base("fb")];
+    if (isBaseOrNull(box.arr) && isUnkBaseOrNull(unk)) {
+      swap();
+      out.push(catchErr("mix-cond-arr-sync", () => {
+        const r: Base[] = (flagFalse ? unk : box.arr) ?? fb;
+        r.push(new Base("p"));
+      }) + ":" + kept.length);
+      out.push((await catchAsyncErr("mix-cond-arr-hoist", async () => {
+        const r: Base[] = (flagFalse ? unk : box.arr) ?? await getBaseFb();
+        r.push(new Base("p"));
+      })) + ":" + kept.length);
+      out.push(catchErr("mix-or-arr-sync", () => {
+        const r: Base[] = (box.arr || unk) ?? fb;
+        r.push(new Base("p"));
+      }) + ":" + kept.length);
+      out.push((await catchAsyncErr("mix-or-arr-hoist", async () => {
+        const r: Base[] = (box.arr || unk) ?? await getBaseFb();
+        r.push(new Base("p"));
+      })) + ":" + kept.length);
+      out.push(catchErr("mix-nullish-arr-sync", () => {
+        const r: Base[] = (box.arr ?? unk) ?? fb;
+        r.push(new Base("p"));
+      }) + ":" + kept.length);
+      out.push((await catchAsyncErr("mix-nullish-arr-hoist", async () => {
+        const r: Base[] = (box.arr ?? unk) ?? await getBaseFb();
+        r.push(new Base("p"));
+      })) + ":" + kept.length);
+    }
+  }
+  {
+    const kept = new Map<string, Sub>([["a", new Sub("s", 1)]]);
+    const box: { m: Map<string, Sub> | Map<string, Base> | null } = { m: new Map([["a", new Base("b")]]) };
+    const swap = (): void => { box.m = kept; };
+    const unk: unknown = null;
+    const fb = new Map<string, Base>();
+    if (isMapBaseOrNull(box.m) && isUnkMapBaseOrNull(unk)) {
+      swap();
+      out.push(catchErr("mix-cond-map-sync", () => {
+        const r: Map<string, Base> = (flagFalse ? unk : box.m) ?? fb;
+        r.set("x", new Base("p"));
+      }) + ":" + kept.size);
+      out.push(catchErr("mix-or-map-sync", () => {
+        const r: Map<string, Base> = (box.m || unk) ?? fb;
+        r.set("x", new Base("p"));
+      }) + ":" + kept.size);
+      out.push((await catchAsyncErr("mix-cond-map-hoist", async () => {
+        const r: Map<string, Base> = (flagFalse ? unk : box.m) ?? await getMapFb();
+        r.set("x", new Base("p"));
+      })) + ":" + kept.size);
+    }
+  }
+  {
+    const kept: Sub[] = [new Sub("s", 1)];
+    const tup: [Sub[], ...unknown[]] = [kept, "x"];
+    const fb: Base[] = [new Base("fb")];
+    out.push(catchErr("mix-rest-tuple-find", () => {
+      const r: Base[] = tup.find(isUnkBaseOrNull) ?? fb;
+      r.push(new Base("p"));
+    }) + ":" + kept.length);
+  }
+
+  console.log(out.join("\n"));
+}
+
+await run();
