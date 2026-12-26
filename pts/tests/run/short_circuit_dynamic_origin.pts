@@ -1,0 +1,169 @@
+// Regression for dynamic-origin values (unknown/any variables, unknown[]/any[] elements,
+// Record<string, unknown>, Map<string, unknown>, unknown/any fields & tuple elements, and
+// instanceof-narrowed generic class members) narrowed to container unions and used on the
+// kept side of sync and hoisted || / ??: checked copying (D-192, H10a R4-F1) must run
+// instead of failing with as-is TypeError.
+
+class Box<T> {
+  items: T[] = [];
+  constructor(v: T) {
+    this.items.push(v);
+  }
+}
+
+function isNumsOrStr(x: unknown): x is number[] | string {
+  return typeof x === "string" || (Array.isArray(x) && x.every((e) => typeof e === "number"));
+}
+function isRecOrStr(x: unknown): x is Record<string, number> | string {
+  return typeof x === "string" || (typeof x === "object" && x !== null);
+}
+function isMapOrStr(x: unknown): x is Map<string, number> | string {
+  return typeof x === "string" || x instanceof Map;
+}
+function isSetOrStr(x: unknown): x is Set<number> | string {
+  return typeof x === "string" || x instanceof Set;
+}
+
+function sum(v: number[] | string): number {
+  if (typeof v === "string") return v.length;
+  let s = 0;
+  for (const n of v) s += n;
+  return s;
+}
+
+class Holder {
+  u: unknown = JSON.parse("[1, 2, 3.5]");
+  a: any = JSON.parse("[1, 2, 3.5]");
+}
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+  const getS = async (): Promise<string> => "x";
+  const getA = async (): Promise<any[]> => [];
+
+  const data: unknown = JSON.parse("[1, 2, 3.5]");
+  if (isNumsOrStr(data)) {
+    const r1: number[] | string = data || "x";
+    const r2: number[] | string = data || await getS();
+    let c = 0;
+    const r3: number[] | string = (c++, data) || "x";
+    out.push("data:" + sum(r1) + "," + sum(r2) + "," + sum(r3) + "," + c);
+  }
+
+  const items: unknown[] = [JSON.parse("[1, 2, 3.5]")];
+  const roItems: readonly unknown[] = items;
+  if (isNumsOrStr(items[0])) {
+    const r1: number[] | string = items[0] || "x";
+    const r2: number[] | string = items[0] || await getS();
+    out.push("items:" + sum(r1) + "," + sum(r2));
+  }
+  if (isNumsOrStr(roItems[0])) {
+    const r1: number[] | string = roItems[0] || "x";
+    out.push("roItems:" + sum(r1));
+  }
+  const found: number[] | string = items.find(isNumsOrStr) || "x";
+  const foundLast: number[] | string = items.findLast(isNumsOrStr) || await getS();
+  out.push("find:" + sum(found) + "," + sum(foundLast));
+
+  const rec: Record<string, unknown> = { k: JSON.parse("[1, 2, 3.5]") };
+  if (isNumsOrStr(rec.k)) {
+    const r1: number[] | string = rec.k || "x";
+    const r2: number[] | string = rec["k"] || await getS();
+    out.push("rec:" + sum(r1) + "," + sum(r2));
+  }
+
+  const h = new Holder();
+  if (isNumsOrStr(h.u)) {
+    const r1: number[] | string = h.u || "x";
+    const r2: number[] | string = h.u || await getS();
+    out.push("hu:" + sum(r1) + "," + sum(r2));
+  }
+  if (isNumsOrStr(h.a)) {
+    const r1: number[] | string = h.a || "x";
+    out.push("ha:" + sum(r1));
+  }
+
+  const tup: [unknown, string] = [JSON.parse("[1, 2, 3.5]"), "ok"];
+  if (isNumsOrStr(tup[0])) {
+    const r1: number[] | string = tup[0] || "x";
+    const r2: number[] | string = tup[0] || await getS();
+    out.push("tup:" + sum(r1) + "," + sum(r2));
+  }
+
+  const m = new Map<string, unknown>([["k", JSON.parse("[1, 2, 3.5]")]]);
+  const mv = m.get("k");
+  if (isNumsOrStr(mv)) {
+    const r1: number[] | string = mv || "x";
+    const r2: number[] | string = mv || await getS();
+    out.push("mapval:" + sum(r1) + "," + sum(r2));
+  }
+
+  const ru: unknown = JSON.parse('{"a": 7}');
+  if (isRecOrStr(ru)) {
+    const r1: Record<string, number> | string = ru || "x";
+    const r2: Record<string, number> | string = ru || await getS();
+    out.push("jrec:" + (typeof r1 === "string" ? r1 : r1["a"]) + "," + (typeof r2 === "string" ? r2 : r2["a"]));
+  }
+
+  const mu: unknown = new Map<string, any>([["a", 9]]);
+  if (isMapOrStr(mu)) {
+    const r1: Map<string, number> | string = mu || "x";
+    const r2: Map<string, number> | string = mu || await getS();
+    out.push("jmap:" + (typeof r1 === "string" ? r1 : r1.get("a")) + "," + (typeof r2 === "string" ? r2 : r2.get("a")));
+  }
+
+  const su: unknown = new Set<any>([4, 5]);
+  if (isSetOrStr(su)) {
+    const r1: Set<number> | string = su || "x";
+    const r2: Set<number> | string = su || await getS();
+    out.push("jset:" + (typeof r1 === "string" ? r1 : r1.size) + "," + (typeof r2 === "string" ? r2 : r2.size));
+  }
+
+  const bx: unknown = new Box<number>(5);
+  if (bx instanceof Box) {
+    const r1 = bx.items ?? [];
+    const r2 = bx.items ?? await getA();
+    out.push("box:" + r1.length + "," + r2.length);
+  }
+
+  const condFlag = Math.random() < 2;
+  const text: unknown = JSON.parse('"abc"');
+  if (isNumsOrStr(data) && isNumsOrStr(text)) {
+    const r1: number[] | string = (condFlag ? data : text) || "x";
+    const r2: number[] | string = (!condFlag ? data : text) || await getS();
+    out.push("cond:" + sum(r1) + "," + sum(r2));
+  }
+
+  // Mixed map + array targets: narrowed dynamic origin for one member must not trigger as-is via the other
+  function isNums(x: unknown): x is number[] {
+    return Array.isArray(x) && x.every((e) => typeof e === "number");
+  }
+  function isRec(x: unknown): x is Record<string, number> {
+    return typeof x === "object" && x !== null && !Array.isArray(x);
+  }
+  if (isNums(data)) {
+    const r1: Map<string, number> | number[] = data || new Map<string, number>();
+    const r2: Record<string, number> | number[] = data || ({ a: 1 } as Record<string, number>);
+    out.push("mixed-arr:" + (Array.isArray(r1) ? sum(r1) : -1) + "," + (Array.isArray(r2) ? sum(r2) : -1));
+  }
+  if (isRec(ru)) {
+    const r1: Record<string, number> | number[] = ru || [1];
+    out.push("mixed-rec:" + (Array.isArray(r1) ? -1 : r1["a"]));
+  }
+
+  // Optional chains over dynamic-origin containers
+  const optH: Holder | null = condFlag ? h : null;
+  if (isNumsOrStr(optH?.u)) {
+    const r1: number[] | string = optH?.u || "x";
+    out.push("opt-hu:" + sum(r1));
+  }
+  const optItems: unknown[] | null = condFlag ? items : null;
+  if (isNumsOrStr(optItems?.[0])) {
+    const r1: number[] | string = optItems?.[0] || "x";
+    out.push("opt-items:" + sum(r1));
+  }
+
+  console.log(out.join("\n"));
+}
+
+await run();

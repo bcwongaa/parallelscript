@@ -1515,7 +1515,11 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 			}
 			checked := l.checkedProgramConversion(x, target, wholeNode)
 			if fu, ok := checked.(*ir.FromUnion); ok {
-				if !needsCopy && (mayHoldMap(target) ||
+				dynOrigin := l.isDynamicOrigin(leftNode)
+				dynMayCopy := dynOrigin && (narrowed == ir.Value ||
+					mayHoldMap(target) && narrowed != nil && mayHoldMap(narrowed) ||
+					!cannotHoldArrayOrTuple(target) && narrowed != nil && narrowed != ir.Void && !cannotHoldArrayOrTuple(narrowed))
+				if !needsCopy && !dynMayCopy && (mayHoldMap(target) ||
 					!cannotHoldArrayOrTuple(target) && !l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode))) {
 					fu.AsIs = true
 				}
@@ -1525,6 +1529,149 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 		return l.checkedConversion(x, target, wholeNode)
 	}
 	return l.convert(x, target, leftNode)
+}
+
+// isDynamicOrigin reports whether node reads a value whose un-narrowed declared or
+// container element type is any or unknown (or a storedDynamic value such as a member of
+// an instanceof-narrowed generic class), where runtime values may legitimately be dynamic
+// JSON or erased arrays, maps, or records that require checked copying into a typed target
+// (D-192, H10a R4-F1) rather than as-is conversion.
+func (l *lowerer) isDynamicOrigin(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	node = rightValue(node)
+	if node == nil {
+		return false
+	}
+	if l.isDynamicSource(node) || l.storedDynamic(node) {
+		return true
+	}
+	isAnyOrUnknown := func(t *checker.Type) bool {
+		if t == nil {
+			return false
+		}
+		if l.subst != nil {
+			t = l.instantiate(t)
+		}
+		return t.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0
+	}
+	if declared, _ := l.readTypes(node); declared != nil {
+		return isAnyOrUnknown(declared)
+	}
+	var hasDynamicElem func(t *checker.Type) bool
+	hasDynamicElem = func(t *checker.Type) bool {
+		if t == nil {
+			return false
+		}
+		if t.Flags()&checker.TypeFlagsUnion != 0 {
+			for _, m := range t.Types() {
+				if hasDynamicElem(m) {
+					return true
+				}
+			}
+			return false
+		}
+		if l.checker.IsArrayType(t) {
+			return isAnyOrUnknown(l.checker.GetElementTypeOfArrayType(t))
+		}
+		if checker.IsTupleType(t) {
+			for _, elem := range l.checker.GetTypeArguments(t) {
+				if isAnyOrUnknown(elem) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, info := range l.checker.GetIndexInfosOfType(t) {
+			if isAnyOrUnknown(info.ValueType()) {
+				return true
+			}
+		}
+		return false
+	}
+	switch node.Kind {
+	case ast.KindElementAccessExpression:
+		if ast.IsOptionalChain(node) {
+			key := node.AsElementAccessExpression().ArgumentExpression
+			if ast.IsStringOrNumericLiteralLike(key) {
+				if sym := l.checker.GetSymbolAtLocation(key); sym != nil && sym.Flags&ast.SymbolFlagsProperty != 0 {
+					return isAnyOrUnknown(l.checker.GetTypeOfSymbol(sym))
+				}
+			}
+		}
+		return hasDynamicElem(l.checker.GetNonNullableType(l.typeAt(node.Expression())))
+	case ast.KindPropertyAccessExpression:
+		if ast.IsOptionalChain(node) {
+			if sym := l.checker.GetSymbolAtLocation(node.Name()); sym != nil && sym.Flags&(ast.SymbolFlagsProperty|ast.SymbolFlagsGetAccessor) != 0 {
+				return isAnyOrUnknown(l.checker.GetTypeOfSymbol(sym))
+			}
+		}
+		var hasDynamicIndex func(t *checker.Type) bool
+		hasDynamicIndex = func(t *checker.Type) bool {
+			if t == nil {
+				return false
+			}
+			if t.Flags()&checker.TypeFlagsUnion != 0 {
+				for _, m := range t.Types() {
+					if hasDynamicIndex(m) {
+						return true
+					}
+				}
+				return false
+			}
+			for _, info := range l.checker.GetIndexInfosOfType(t) {
+				if isAnyOrUnknown(info.ValueType()) {
+					return true
+				}
+			}
+			return false
+		}
+		return hasDynamicIndex(l.checker.GetNonNullableType(l.typeAt(node.Expression())))
+	case ast.KindCallExpression:
+		call := node.AsCallExpression()
+		callee := ast.SkipParentheses(call.Expression)
+		if callee.Kind == ast.KindPropertyAccessExpression {
+			recvType := l.checker.GetNonNullableType(l.typeAt(callee.Expression()))
+			method := callee.Name().Text()
+			var hasDynamicRecv func(t *checker.Type) bool
+			hasDynamicRecv = func(t *checker.Type) bool {
+				if t == nil {
+					return false
+				}
+				if t.Flags()&checker.TypeFlagsUnion != 0 {
+					for _, m := range t.Types() {
+						if hasDynamicRecv(m) {
+							return true
+						}
+					}
+					return false
+				}
+				if l.checker.IsArrayType(t) && (method == "find" || method == "findLast" || method == "pop" || method == "shift" || method == "at") {
+					return isAnyOrUnknown(l.checker.GetElementTypeOfArrayType(t))
+				}
+				if kind, ok := l.libCollection(t); ok && (kind == "Map" || kind == "ReadonlyMap") && method == "get" {
+					if args := l.checker.GetTypeArguments(t); len(args) >= 2 {
+						return isAnyOrUnknown(args[1])
+					}
+				}
+				return false
+			}
+			return hasDynamicRecv(recvType)
+		}
+	case ast.KindConditionalExpression:
+		cond := node.AsConditionalExpression()
+		return l.isDynamicOrigin(cond.WhenTrue) || l.isDynamicOrigin(cond.WhenFalse)
+	case ast.KindBinaryExpression:
+		b := node.AsBinaryExpression()
+		switch b.OperatorToken.Kind {
+		case ast.KindBarBarToken, ast.KindQuestionQuestionToken, ast.KindAmpersandAmpersandToken:
+			return l.isDynamicOrigin(b.Left) || l.isDynamicOrigin(b.Right)
+		case ast.KindEqualsToken, ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
+			return l.isDynamicOrigin(b.Left)
+		}
+	}
+	return false
 }
 
 func dropsMapMember(from, to ir.Type) bool {

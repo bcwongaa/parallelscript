@@ -1,0 +1,128 @@
+// no-diff: SPEC §3.4 / D-094 runtime TypeError guards alongside dynamic-origin copying:
+// (1) unknown / unknown[] / Record<string, unknown> narrowed by a lying predicate to a
+//     non-array or non-map type must STILL reject kept Sub[] / Map<string, Sub> as-is.
+// (2) typed union containers holding Sub[] alongside Other[] / number[] / null must STILL
+//     reject stale Sub[] as-is even when narrowed to an array type.
+
+class Base { constructor(public a: number) {} }
+class Sub extends Base { constructor(a: number, public b: string) { super(a); } }
+class Other { constructor(public z: string) {} }
+
+function lieStr(x: unknown): x is string | null { return true; }
+function isOtherOrNull(x: Sub[] | Other[] | null): x is Other[] | null { return true; }
+function isNumOrNull(x: Sub[] | number[] | null): x is number[] | null { return true; }
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+  const getUnk = async (): Promise<unknown[]> => [9];
+  const getMap = async (): Promise<Map<string, Base>> => new Map();
+  const getOther = async (): Promise<Other[]> => [new Other("fb")];
+  const getNum = async (): Promise<number[]> => [9];
+
+  // 1. Lying predicate narrowing unknown -> string | null holding kept Sub[]
+  {
+    const kept: Sub[] = [new Sub(1, "a")];
+    const unk: unknown = kept;
+    const unkFb: unknown[] = [];
+    if (lieStr(unk)) {
+      try {
+        const r: unknown[] | string = unk ?? unkFb;
+        if (Array.isArray(r)) r.push(new Base(9));
+        out.push("lie-unk-arr-sync:NO_THROW:" + kept.length);
+      } catch (e: any) {
+        out.push("lie-unk-arr-sync:" + e.name + ":" + kept.length);
+      }
+      try {
+        const r: unknown[] | string = unk ?? await getUnk();
+        if (Array.isArray(r)) r.push(new Base(9));
+        out.push("lie-unk-arr-hoist:NO_THROW:" + kept.length);
+      } catch (e: any) {
+        out.push("lie-unk-arr-hoist:" + e.name + ":" + kept.length);
+      }
+    }
+  }
+
+  // 2. Lying predicate narrowing unknown -> string | null holding kept Map<string, Sub>
+  {
+    const kept = new Map<string, Sub>([["a", new Sub(1, "a")]]);
+    const unk: unknown = kept;
+    const mapFb = new Map<string, Base>();
+    if (lieStr(unk)) {
+      try {
+        const r: Map<string, Base> | string = unk ?? mapFb;
+        if (r instanceof Map) r.set("b", new Base(2));
+        out.push("lie-unk-map-sync:NO_THROW:" + kept.size);
+      } catch (e: any) {
+        out.push("lie-unk-map-sync:" + e.name + ":" + kept.size);
+      }
+      try {
+        const r: Map<string, Base> | string = unk ?? await getMap();
+        if (r instanceof Map) r.set("b", new Base(2));
+        out.push("lie-unk-map-hoist:NO_THROW:" + kept.size);
+      } catch (e: any) {
+        out.push("lie-unk-map-hoist:" + e.name + ":" + kept.size);
+      }
+    }
+  }
+
+  // 3. Stale unknown[] element narrowed to string holding kept Sub[]
+  {
+    const kept: Sub[] = [new Sub(1, "a")];
+    const items: unknown[] = ["ok"];
+    const swap = (): void => { items[0] = kept; };
+    const unkFb: unknown[] = [];
+    if (typeof items[0] === "string") {
+      swap();
+      try {
+        const r: unknown[] | string = items[0] ?? unkFb;
+        if (Array.isArray(r)) r.push(new Base(9));
+        out.push("stale-unk-elem:NO_THROW:" + kept.length);
+      } catch (e: any) {
+        out.push("stale-unk-elem:" + e.name + ":" + kept.length);
+      }
+    }
+  }
+
+  // 4. Rest-tuple typed union narrowed to Other[] or number[], swapped to empty or non-empty Sub[]
+  {
+    const kept: Sub[] = [];
+    const initO: Other[] = [new Other("o")];
+    const t: [Sub[] | Other[] | null, ...Sub[][]] = [initO, kept];
+    if (isOtherOrNull(t[0])) {
+      t.shift();
+      try {
+        const r: Other[] = t[0] ?? await getOther();
+        r.push(new Other("x"));
+        out.push("rest-empty-other:NO_THROW:" + kept.length);
+      } catch (e: any) {
+        out.push("rest-empty-other:" + e.name + ":" + kept.length);
+      }
+    }
+  }
+  {
+    const kept: Sub[] = [new Sub(1, "a")];
+    const initN: number[] = [1];
+    const t: [Sub[] | number[] | null, ...Sub[][]] = [initN, kept];
+    if (isNumOrNull(t[0])) {
+      t.shift();
+      try {
+        const r: number[] = t[0] ?? await getNum();
+        r.push(99);
+        out.push("rest-num:NO_THROW:" + kept.length);
+      } catch (e: any) {
+        out.push("rest-num:" + e.name + ":" + kept.length);
+      }
+      try {
+        const r: unknown[] = t[0] ?? await getUnk();
+        r.push(new Base(99));
+        out.push("rest-num-unk:NO_THROW:" + kept.length);
+      } catch (e: any) {
+        out.push("rest-num-unk:" + e.name + ":" + kept.length);
+      }
+    }
+  }
+
+  console.log(out.join("\n"));
+}
+
+await run();
