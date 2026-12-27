@@ -396,6 +396,8 @@ func (l *lowerer) objectLiteral(node *ast.Node) ir.Expr {
 		return l.spreadObjectLiteral(properties, shape, node)
 	}
 	accessors := len(l.literalAccessors(literal)) > 0
+	destr := isDestructuringSource(node) && !accessors && !slices.ContainsFunc(shape.Fields, func(f *ir.Field) bool { return f.Method })
+	var widenedFields map[string]ir.Type
 	fields := make([]*ir.Field, len(properties))
 	values := make([]ir.Expr, len(properties))
 	for i, property := range properties {
@@ -438,12 +440,55 @@ func (l *lowerer) objectLiteral(node *ast.Node) ir.Expr {
 		} else if fields[i] == nil {
 			fields[i] = shape.Field(l.checker.GetSymbolAtLocation(property.Name()).Name)
 		}
+		if destr && !fields[i].Method && isUnion(value.Type()) && value.Type() != fields[i].Type && targetHoldsType(value.Type(), fields[i].Type) {
+			if widenedFields == nil {
+				widenedFields = map[string]ir.Type{}
+			}
+			widenedFields[fields[i].Name] = value.Type()
+			values[i] = value
+			continue
+		}
 		if values[i] = l.propertyValue(value, fields[i], property); values[i] == nil {
 			return nil
 		}
 	}
+	if len(widenedFields) > 0 {
+		shape = l.shapeWithFieldTypes(shape, widenedFields)
+		l.madeLiterals[node] = shape
+		for i, field := range fields {
+			fields[i] = shape.Field(field.Name)
+		}
+	}
 	fields, values = l.withLeftOut(literal, shape, fields, values)
 	return &ir.NewObject{Shape: shape, Order: shape.Order(fields), Values: values}
+}
+
+// shapeWithFieldTypes returns a plain shape like base with the named fields widened to
+// overrides (used for destructuring-source object literals whose property value widened).
+func (l *lowerer) shapeWithFieldTypes(base *ir.Class, overrides map[string]ir.Type) *ir.Class {
+	fields := make([]*ir.Field, len(base.Fields))
+	for i, f := range base.Fields {
+		ft := f.Type
+		if wt, ok := overrides[f.Name]; ok {
+			ft = wt
+		}
+		fields[i] = &ir.Field{Name: f.Name, Type: ft, Optional: f.Optional, Method: f.Method, Kind: f.Kind, Property: f.Property}
+	}
+	key := membersKey(fields, nil)
+	if existing, ok := l.shapesByKey[key]; ok {
+		return existing
+	}
+	shape := &ir.Class{Shape: true, Name: "object" + strconv.Itoa(len(l.shapeList)+1), Fields: fields}
+	for _, f := range fields {
+		f.Class = shape
+	}
+	l.shapesByKey[key] = shape
+	l.shapeList = append(l.shapeList, shape)
+	l.onQuietUndo(func() {
+		delete(l.shapesByKey, key)
+		l.shapeList = l.shapeList[:len(l.shapeList)-1]
+	})
+	return shape
 }
 
 // literalShape is the shape of the objects a literal of type t makes: an iterator

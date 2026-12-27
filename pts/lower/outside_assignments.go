@@ -519,6 +519,8 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 			return l.isWidenedPropNode(inner)
 		case ast.KindElementAccessExpression:
 			return l.isWidenedTupleSlot(inner) || l.isWidenedPropNode(inner)
+		case ast.KindSpreadElement:
+			return exprWidens(inner.Expression())
 		case ast.KindNonNullExpression:
 			return exprWidens(inner.Expression())
 		case ast.KindAwaitExpression:
@@ -565,24 +567,93 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 		}
 		return []*ast.Node{inner}
 	}
-	arrayBranchesElem := func(branches []*ast.Node, i int) (elems []*ast.Node, anyWidens bool) {
-		for _, br := range branches {
-			if br.Kind == ast.KindArrayLiteralExpression {
-				nodes := br.AsArrayLiteralExpression().Elements.Nodes
-				if i < len(nodes) && nodes[i].Kind != ast.KindOmittedExpression {
-					elems = append(elems, nodes[i])
-					if exprWidens(nodes[i]) {
+	type arraySliceBranch struct {
+		nodes     []*ast.Node
+		offset    int
+		hasSpread bool
+	}
+	sliceElem := func(slices []arraySliceBranch, i int) (elems []*ast.Node, anyWidens bool) {
+		for _, sb := range slices {
+			spreadBeforeOrAt := sb.hasSpread
+			if !spreadBeforeOrAt {
+				limit := sb.offset + i
+				if limit >= len(sb.nodes) {
+					limit = len(sb.nodes) - 1
+				}
+				for k := 0; k <= limit; k++ {
+					if sb.nodes[k].Kind == ast.KindSpreadElement {
+						spreadBeforeOrAt = true
+						break
+					}
+				}
+			}
+			if spreadBeforeOrAt {
+				for _, n := range sb.nodes {
+					if n.Kind == ast.KindOmittedExpression {
+						continue
+					}
+					target := n
+					if n.Kind == ast.KindSpreadElement {
+						target = n.Expression()
+					}
+					elems = append(elems, target)
+					if exprWidens(target) {
 						anyWidens = true
 					}
+				}
+			} else if idx := sb.offset + i; idx < len(sb.nodes) && sb.nodes[idx].Kind != ast.KindOmittedExpression {
+				elems = append(elems, sb.nodes[idx])
+				if exprWidens(sb.nodes[idx]) {
+					anyWidens = true
 				}
 			}
 		}
 		return elems, anyWidens
 	}
-	objectBranchesProp := func(branches []*ast.Node, key string) (vals []*ast.Node, anyWidens bool) {
-		if key == "" {
-			return nil, false
+	sliceRest := func(slices []arraySliceBranch, i int, inspectAll bool) (nextSlices []arraySliceBranch, elems []*ast.Node, anyWidens bool) {
+		for _, sb := range slices {
+			hasSpread := sb.hasSpread
+			if !hasSpread {
+				for _, n := range sb.nodes {
+					if n.Kind == ast.KindSpreadElement {
+						hasSpread = true
+						break
+					}
+				}
+			}
+			if hasSpread {
+				nextSlices = append(nextSlices, arraySliceBranch{nodes: sb.nodes, offset: 0, hasSpread: true})
+				for _, n := range sb.nodes {
+					if n.Kind == ast.KindOmittedExpression {
+						continue
+					}
+					target := n
+					if n.Kind == ast.KindSpreadElement {
+						target = n.Expression()
+					}
+					elems = append(elems, target)
+					if exprWidens(target) {
+						anyWidens = true
+					}
+				}
+			} else if start := sb.offset + i; start < len(sb.nodes) {
+				nextSlices = append(nextSlices, arraySliceBranch{nodes: sb.nodes, offset: start, hasSpread: false})
+				if inspectAll {
+					for _, n := range sb.nodes[start:] {
+						if n.Kind == ast.KindOmittedExpression {
+							continue
+						}
+						elems = append(elems, n)
+						if exprWidens(n) {
+							anyWidens = true
+						}
+					}
+				}
+			}
 		}
+		return nextSlices, elems, anyWidens
+	}
+	objectBranchesProp := func(branches []*ast.Node, key string) (vals []*ast.Node, anyWidens bool) {
 		for _, br := range branches {
 			if br.Kind != ast.KindObjectLiteralExpression {
 				continue
@@ -590,26 +661,42 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 			for _, p := range br.AsObjectLiteralExpression().Properties.Nodes {
 				switch p.Kind {
 				case ast.KindPropertyAssignment:
-					if name := p.Name(); (ast.IsIdentifier(name) || ast.IsStringOrNumericLiteralLike(name)) && name.Text() == key {
-						vals = append(vals, p.Initializer())
-						if exprWidens(p.Initializer()) {
-							anyWidens = true
+					if key != "" {
+						if name := p.Name(); (ast.IsIdentifier(name) || ast.IsStringOrNumericLiteralLike(name)) && name.Text() == key {
+							vals = append(vals, p.Initializer())
+							if exprWidens(p.Initializer()) {
+								anyWidens = true
+							}
 						}
 					}
 				case ast.KindShorthandPropertyAssignment:
-					if p.Name().Text() == key {
+					if key != "" && p.Name().Text() == key {
 						vals = append(vals, p.Name())
 						if exprWidens(p.Name()) {
 							anyWidens = true
 						}
+					}
+				case ast.KindSpreadAssignment:
+					vals = append(vals, p.Expression())
+					if exprWidens(p.Expression()) {
+						anyWidens = true
 					}
 				}
 			}
 		}
 		return vals, anyWidens
 	}
-	var markBindingPattern func(pattern *ast.Node, rhsNodes []*ast.Node, widened bool) bool
-	markBindingPattern = func(pattern *ast.Node, rhsNodes []*ast.Node, widened bool) bool {
+	collectArraySlices := func(branches []*ast.Node, incoming []arraySliceBranch) []arraySliceBranch {
+		out := append([]arraySliceBranch(nil), incoming...)
+		for _, br := range branches {
+			if br.Kind == ast.KindArrayLiteralExpression {
+				out = append(out, arraySliceBranch{nodes: br.AsArrayLiteralExpression().Elements.Nodes, offset: 0})
+			}
+		}
+		return out
+	}
+	var markBindingPattern func(pattern *ast.Node, rhsNodes []*ast.Node, slices []arraySliceBranch, widened bool) bool
+	markBindingPattern = func(pattern *ast.Node, rhsNodes []*ast.Node, slices []arraySliceBranch, widened bool) bool {
 		if pattern == nil {
 			return false
 		}
@@ -618,6 +705,7 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 		for _, r := range rhsNodes {
 			branches = append(branches, rhsBranches(r)...)
 		}
+		arrSlices := collectArraySlices(branches, slices)
 		switch pattern.Kind {
 		case ast.KindIdentifier:
 			if !widened {
@@ -633,12 +721,20 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 				if elem.Kind == ast.KindOmittedExpression || elem.Name() == nil {
 					continue
 				}
-				childRHS, anyW := arrayBranchesElem(branches, i)
+				be := elem.AsBindingElement()
+				var childRHS []*ast.Node
+				var nextSlices []arraySliceBranch
+				var anyW bool
+				if be.DotDotDotToken != nil {
+					nextSlices, childRHS, anyW = sliceRest(arrSlices, i, elem.Name().Kind == ast.KindIdentifier)
+				} else {
+					childRHS, anyW = sliceElem(arrSlices, i)
+				}
 				elemWidened := widened || anyW || exprWidens(elem.Initializer())
 				if elem.Initializer() != nil {
 					childRHS = append(childRHS, elem.Initializer())
 				}
-				if markBindingPattern(elem.Name(), childRHS, elemWidened) {
+				if markBindingPattern(elem.Name(), childRHS, nextSlices, elemWidened) {
 					changed = true
 				}
 			}
@@ -648,28 +744,57 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 					continue
 				}
 				be := elem.AsBindingElement()
-				key := ""
-				if be.PropertyName != nil {
-					if ast.IsIdentifier(be.PropertyName) || ast.IsStringOrNumericLiteralLike(be.PropertyName) {
-						key = be.PropertyName.Text()
+				var childRHS []*ast.Node
+				var anyW bool
+				if be.DotDotDotToken != nil {
+					for _, br := range branches {
+						if br.Kind != ast.KindObjectLiteralExpression {
+							continue
+						}
+						for _, p := range br.AsObjectLiteralExpression().Properties.Nodes {
+							switch p.Kind {
+							case ast.KindPropertyAssignment:
+								childRHS = append(childRHS, p.Initializer())
+								if exprWidens(p.Initializer()) {
+									anyW = true
+								}
+							case ast.KindShorthandPropertyAssignment:
+								childRHS = append(childRHS, p.Name())
+								if exprWidens(p.Name()) {
+									anyW = true
+								}
+							case ast.KindSpreadAssignment:
+								childRHS = append(childRHS, p.Expression())
+								if exprWidens(p.Expression()) {
+									anyW = true
+								}
+							}
+						}
 					}
-				} else if elem.Name().Kind == ast.KindIdentifier {
-					key = elem.Name().Text()
+				} else {
+					key := ""
+					if be.PropertyName != nil {
+						if ast.IsIdentifier(be.PropertyName) || ast.IsStringOrNumericLiteralLike(be.PropertyName) {
+							key = be.PropertyName.Text()
+						}
+					} else if elem.Name().Kind == ast.KindIdentifier {
+						key = elem.Name().Text()
+					}
+					childRHS, anyW = objectBranchesProp(branches, key)
 				}
-				childRHS, anyW := objectBranchesProp(branches, key)
 				elemWidened := widened || anyW || exprWidens(elem.Initializer())
 				if elem.Initializer() != nil {
 					childRHS = append(childRHS, elem.Initializer())
 				}
-				if markBindingPattern(elem.Name(), childRHS, elemWidened) {
+				if markBindingPattern(elem.Name(), childRHS, nil, elemWidened) {
 					changed = true
 				}
 			}
 		}
 		return changed
 	}
-	var markAssignTarget func(left *ast.Node, rhsNodes []*ast.Node, widened bool) bool
-	markAssignTarget = func(left *ast.Node, rhsNodes []*ast.Node, widened bool) bool {
+	var markAssignTarget func(left *ast.Node, rhsNodes []*ast.Node, slices []arraySliceBranch, widened bool) bool
+	markAssignTarget = func(left *ast.Node, rhsNodes []*ast.Node, slices []arraySliceBranch, widened bool) bool {
 		left = ast.SkipParentheses(left)
 		if left == nil {
 			return false
@@ -679,6 +804,7 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 		for _, r := range rhsNodes {
 			branches = append(branches, rhsBranches(r)...)
 		}
+		arrSlices := collectArraySlices(branches, slices)
 		switch left.Kind {
 		case ast.KindIdentifier:
 			if !widened {
@@ -713,19 +839,25 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 					continue
 				}
 				target := elem
-				childRHS, anyW := arrayBranchesElem(branches, i)
-				elemWidened := widened || anyW
+				var childRHS []*ast.Node
+				var nextSlices []arraySliceBranch
+				var anyW bool
 				if elem.Kind == ast.KindSpreadElement {
-					target = elem.Expression()
-				} else if ast.IsBinaryExpression(elem) && elem.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
-					eb := elem.AsBinaryExpression()
-					target = eb.Left
-					if exprWidens(eb.Right) {
-						elemWidened = true
+					target = ast.SkipParentheses(elem.Expression())
+					nextSlices, childRHS, anyW = sliceRest(arrSlices, i, target != nil && target.Kind != ast.KindArrayLiteralExpression)
+				} else {
+					childRHS, anyW = sliceElem(arrSlices, i)
+					if ast.IsBinaryExpression(elem) && elem.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
+						eb := elem.AsBinaryExpression()
+						target = eb.Left
+						if exprWidens(eb.Right) {
+							anyW = true
+						}
+						childRHS = append(childRHS, eb.Right)
 					}
-					childRHS = append(childRHS, eb.Right)
 				}
-				if markAssignTarget(target, childRHS, elemWidened) {
+				elemWidened := widened || anyW
+				if markAssignTarget(target, childRHS, nextSlices, elemWidened) {
 					changed = true
 				}
 			}
@@ -758,7 +890,7 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 						}
 						childRHS = append(childRHS, eb.Right)
 					}
-					if markAssignTarget(target, childRHS, propWidened) {
+					if markAssignTarget(target, childRHS, nil, propWidened) {
 						changed = true
 					}
 				}
@@ -783,7 +915,7 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 				}
 				l.widenedSymbols[sym] = true
 				changed = true
-			} else if markBindingPattern(decl.Name(), []*ast.Node{decl.Initializer()}, exprWidens(decl.Initializer())) {
+			} else if markBindingPattern(decl.Name(), []*ast.Node{decl.Initializer()}, nil, exprWidens(decl.Initializer())) {
 				changed = true
 			}
 		}
@@ -801,12 +933,12 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 				}
 				l.widenedSymbols[sym] = true
 				changed = true
-			} else if markBindingPattern(param.Name(), []*ast.Node{param.Initializer()}, exprWidens(param.Initializer())) {
+			} else if markBindingPattern(param.Name(), []*ast.Node{param.Initializer()}, nil, exprWidens(param.Initializer())) {
 				changed = true
 			}
 		}
 		for _, be := range bindingElems {
-			if be.Name() != nil && markBindingPattern(be.Name(), []*ast.Node{be.Initializer()}, exprWidens(be.Initializer())) {
+			if be.Name() != nil && markBindingPattern(be.Name(), []*ast.Node{be.Initializer()}, nil, exprWidens(be.Initializer())) {
 				changed = true
 			}
 		}
@@ -826,7 +958,7 @@ func (l *lowerer) collectWidenedSymbols(files []*ast.SourceFile) {
 		}
 		for _, node := range assigns {
 			b := node.AsBinaryExpression()
-			if markAssignTarget(b.Left, []*ast.Node{b.Right}, exprWidens(b.Right)) {
+			if markAssignTarget(b.Left, []*ast.Node{b.Right}, nil, exprWidens(b.Right)) {
 				changed = true
 			}
 		}
@@ -849,10 +981,12 @@ func (l *lowerer) recordWidenedLocal(loc *ir.Local, base ir.Type) {
 
 // checkWidenedUnions is a pure-IR fixed-point post-pass that runs after every function body
 // has been lowered and before prepareDynamicTypes. Starting from every IR expression or
-// binding that widened beyond tsc's simplified type, it propagates taint across locals,
-// fields, object/tuple literals, calls, virtual calls, returns, and union containers, then
-// rewrites every remaining unchecked *ir.FromUnion over a tainted operand into a checked
-// as-is dynamic conversion so no widened value can ever reach an unchecked C pointer cast.
+// binding that widened beyond tsc's simplified type, it exhaustively propagates taint across
+// locals, fields, objects, tuples, arrays (all ops), maps/sets/records/iterators, closures,
+// calls, virtual/interface/instance calls, yields/awaits, returns, and throws, then rewrites
+// every remaining unchecked *ir.FromUnion (and any non-AsIs *ir.FromUnion on a tainted value)
+// into a checked as-is dynamic conversion so no widened value can ever reach an unchecked C
+// pointer cast or silently copy a container (D-094).
 func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 	if len(l.widenedIR) == 0 && len(l.widenedLocals) == 0 && len(l.widenedFields) == 0 && len(l.widenedGetters) == 0 {
 		return
@@ -861,11 +995,11 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		if t == nil {
 			return false
 		}
-		if isDynamic(t) {
+		if isDynamic(t) || t == ir.MapIterator {
 			return true
 		}
 		switch t.(type) {
-		case *ir.Class, *ir.Interface, *ir.Array, *ir.MapType:
+		case *ir.Class, *ir.Interface, *ir.Array, *ir.Rest, *ir.MapType, *ir.FuncType:
 			return true
 		}
 		return false
@@ -884,13 +1018,31 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		wFuncs = map[*ir.Func]bool{}
 	}
 	wIfaceFieldNames := map[string]bool{}
-	wUnionArrays := map[*ir.Array]bool{}
-	wUnionMaps := map[*ir.MapType]bool{}
+	for field := range wFields {
+		if field != nil && canCarry(field.Type) {
+			wIfaceFieldNames[field.Name] = true
+		}
+	}
+	wArrays := map[*ir.Array]bool{}
+	wMaps := map[*ir.MapType]bool{}
+	wFuncTypes := map[*ir.FuncType]bool{}
+	wResumed := map[*ir.Func]bool{}
+	anyGenResumed := false
+	anyThrown := false
 
-	// Map each virtual/overridden method to all related overrides & ancestors in its hierarchy.
+	// Map virtual methods, interface/variant/instance dispatch targets, and closures by FuncType.
 	relatedMethods := map[*ir.Method][]*ir.Method{}
-	for _, class := range slices.Concat(l.classList, l.instanceClasses) {
+	methodsByName := map[string][]*ir.Func{}
+	instancesBySig := map[*ir.FuncType][]*ir.Func{}
+	closuresByType := map[*ir.FuncType][]*ir.Func{}
+	for _, class := range slices.Concat(l.classList, l.instanceClasses, l.shapeList) {
 		for _, m := range class.Methods {
+			if m.Func != nil {
+				methodsByName[m.Name] = append(methodsByName[m.Name], m.Func)
+			}
+			if m.Adapter != nil {
+				methodsByName[m.Name] = append(methodsByName[m.Name], m.Adapter)
+			}
 			if m.Overrides != nil {
 				for anc := m.Overrides; anc != nil; anc = anc.Overrides {
 					relatedMethods[anc] = append(relatedMethods[anc], m)
@@ -898,10 +1050,57 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 				}
 			}
 		}
+		for _, v := range class.Variants {
+			if v.Method != nil && v.Func != nil {
+				methodsByName[v.Method.Name] = append(methodsByName[v.Method.Name], v.Func)
+			}
+		}
+		for _, inst := range class.Instances {
+			if inst.Func != nil {
+				if inst.Name != "" {
+					methodsByName[inst.Name] = append(methodsByName[inst.Name], inst.Func)
+				}
+				if inst.Signature != nil {
+					instancesBySig[inst.Signature] = append(instancesBySig[inst.Signature], inst.Func)
+				}
+			}
+		}
+	}
+	for _, f := range funcs {
+		if f == nil {
+			continue
+		}
+		for _, inst := range f.Instances {
+			if inst.Func != nil && inst.Signature != nil {
+				instancesBySig[inst.Signature] = append(instancesBySig[inst.Signature], inst.Func)
+			}
+		}
+		if f.Body == nil {
+			continue
+		}
+		ir.Walk(f.Body.Stmts, func(ir.Stmt) {}, func(e ir.Expr) {
+			if mc, ok := e.(*ir.MakeClosure); ok && mc.Func != nil && mc.FuncType != nil {
+				closuresByType[mc.FuncType] = append(closuresByType[mc.FuncType], mc.Func)
+			}
+		})
 	}
 
-	var exprTainted func(e ir.Expr) bool
-	exprTainted = func(e ir.Expr) bool {
+	var exprTainted func(e ir.Expr, curFunc *ir.Func) bool
+	argOrContainerTainted := func(arg ir.Expr, curFunc *ir.Func) bool {
+		if exprTainted(arg, curFunc) {
+			return true
+		}
+		switch t := arg.Type().(type) {
+		case *ir.Array:
+			return wArrays[t]
+		case *ir.Rest:
+			return t.Array != nil && wArrays[t.Array]
+		case *ir.MapType:
+			return wMaps[t]
+		}
+		return false
+	}
+	exprTainted = func(e ir.Expr, curFunc *ir.Func) bool {
 		if e == nil {
 			return false
 		}
@@ -915,22 +1114,52 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		case *ir.LocalRef:
 			return wLocals[x.Local]
 		case *ir.FieldRef:
-			if wFields[x.Field] || exprTainted(x.X) {
+			if wFields[x.Field] || exprTainted(x.X, curFunc) {
 				return true
 			}
-			if _, isIface := x.X.Type().(*ir.Interface); isIface && wIfaceFieldNames[x.Field.Name] {
-				return true
-			}
-			if isDynamic(x.Field.Type) && wIfaceFieldNames[x.Field.Name] {
+			if canCarry(x.Field.Type) && wIfaceFieldNames[x.Field.Name] {
 				return true
 			}
 			return false
 		case *ir.Assign:
-			return wLocals[x.Local] || exprTainted(x.Value)
+			return wLocals[x.Local] || exprTainted(x.Value, curFunc)
 		case *ir.SetField:
-			return wFields[x.Field] || exprTainted(x.Value)
+			return wFields[x.Field] || exprTainted(x.Value, curFunc)
+		case *ir.MakeClosure:
+			if x.Func != nil && wFuncs[x.Func] {
+				return true
+			}
+			if x.Func != nil {
+				for _, capLoc := range x.Func.Captures {
+					if wLocals[capLoc] {
+						return true
+					}
+				}
+			}
+			return false
 		case *ir.Call:
-			return x.Func != nil && wFuncs[x.Func]
+			if x.Func != nil && wFuncs[x.Func] {
+				return true
+			}
+			if x.Closure != nil && exprTainted(x.Closure, curFunc) {
+				return true
+			}
+			if x.Func != nil && x.Func.Body == nil {
+				for _, arg := range x.Args {
+					if argOrContainerTainted(arg, curFunc) {
+						return true
+					}
+				}
+			}
+			return false
+		case *ir.CallValue:
+			if exprTainted(x.Callee, curFunc) {
+				return true
+			}
+			if ft, ok := x.Callee.Type().(*ir.FuncType); ok && wFuncTypes[ft] {
+				return true
+			}
+			return false
 		case *ir.VirtualCall:
 			if x.Method == nil {
 				return false
@@ -944,67 +1173,148 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 				}
 			}
 			return false
+		case *ir.InterfaceCall:
+			if x.Method == nil {
+				return false
+			}
+			for _, fn := range methodsByName[x.Method.Name] {
+				if wFuncs[fn] {
+					return true
+				}
+			}
+			return false
+		case *ir.InstanceCall:
+			if exprTainted(x.Otherwise, curFunc) || exprTainted(x.X, curFunc) {
+				return true
+			}
+			if x.Name != "" {
+				for _, fn := range methodsByName[x.Name] {
+					if wFuncs[fn] {
+						return true
+					}
+				}
+			}
+			if x.Signature != nil {
+				for _, fn := range instancesBySig[x.Signature] {
+					if wFuncs[fn] {
+						return true
+					}
+				}
+			}
+			return false
+		case *ir.New:
+			for _, arg := range x.Args {
+				if argOrContainerTainted(arg, curFunc) {
+					return true
+				}
+			}
+			if x.Class != nil {
+				for _, f := range x.Class.AllFields() {
+					if wFields[f] {
+						return true
+					}
+				}
+			}
+			return false
 		case *ir.Bind:
-			return exprTainted(x.In)
+			return exprTainted(x.In, curFunc)
 		case *ir.Sequence:
-			return exprTainted(x.Y)
+			return exprTainted(x.Y, curFunc)
 		case *ir.Conditional:
-			return exprTainted(x.Then) || exprTainted(x.Else)
+			return exprTainted(x.Then, curFunc) || exprTainted(x.Else, curFunc)
 		case *ir.Logical:
-			return exprTainted(x.X) || exprTainted(x.Y)
+			return exprTainted(x.X, curFunc) || exprTainted(x.Y, curFunc)
+		case *ir.RestArgs:
+			return argOrContainerTainted(x.X, curFunc)
+		case *ir.SpreadArg:
+			return argOrContainerTainted(x.X, curFunc)
 		case *ir.ToUnion:
-			return exprTainted(x.X)
+			return exprTainted(x.X, curFunc)
 		case *ir.Box:
-			return exprTainted(x.X)
+			return exprTainted(x.X, curFunc)
 		case *ir.Published:
-			return exprTainted(x.X)
+			return exprTainted(x.X, curFunc)
 		case *ir.FromUnion:
-			return exprTainted(x.X)
+			return exprTainted(x.X, curFunc)
 		case *ir.ClassCast:
-			return exprTainted(x.X)
+			return exprTainted(x.X, curFunc)
+		case *ir.FamilyField:
+			return exprTainted(x.X, curFunc)
+		case *ir.FamilySetField:
+			return exprTainted(x.X, curFunc) || exprTainted(x.Value, curFunc)
+		case *ir.FamilyCall:
+			if exprTainted(x.X, curFunc) {
+				return true
+			}
+			for _, arg := range x.Args {
+				if argOrContainerTainted(arg, curFunc) {
+					return true
+				}
+			}
+			return false
+		case *ir.Resumed:
+			return wResumed[curFunc] || (curFunc != nil && curFunc.Generator && !curFunc.Async && anyGenResumed)
 		case *ir.NewObject:
+			if x.OrderOf != nil && exprTainted(x.OrderOf, curFunc) {
+				return true
+			}
 			for _, v := range x.Values {
-				if exprTainted(v) {
+				if argOrContainerTainted(v, curFunc) {
 					return true
 				}
 			}
 			return false
 		case *ir.NewArray:
 			for _, v := range x.Elems {
-				if exprTainted(v) {
+				if argOrContainerTainted(v, curFunc) {
 					return true
 				}
 			}
 			return false
+		case *ir.NewMap:
+			return x.From != nil && argOrContainerTainted(x.From, curFunc)
 		case *ir.ArrayCall:
 			switch x.Op {
-			case ir.ArrayElement, ir.ArrayElementChecked, ir.ArrayPop, ir.ArrayPopChecked, ir.ArrayShift, ir.ArrayShiftChecked, ir.ArrayAt:
-				if len(x.Args) > 0 {
-					if exprTainted(x.Args[0]) {
-						return true
-					}
-					if arr, ok := x.Args[0].Type().(*ir.Array); ok && wUnionArrays[arr] {
+			case ir.ArrayLength, ir.ArraySetLength, ir.ArrayPush, ir.ArrayPushAll,
+				ir.ArrayUnshift, ir.ArrayUnshiftAll, ir.ArrayIndexOf, ir.ArrayLastIndexOf,
+				ir.ArrayIncludes, ir.ArrayJoin, ir.ArrayKeys, ir.ArrayHas, ir.ArrayPushFlat:
+				return false
+			case ir.ArraySetElement:
+				return len(x.Args) >= 3 && argOrContainerTainted(x.Args[2], curFunc)
+			default:
+				// Covers ArrayElement, ArrayElementChecked, ArrayElementOrUndefined,
+				// ArrayPop, ArrayPopChecked, ArrayShift, ArrayShiftChecked, ArrayAt,
+				// ArraySlice, ArraySplice, ArrayConcat, ArraySpread, ArrayCopy,
+				// ArrayWith, ArrayFlat, ArrayReverse, ArraySort, ArraySortWith, ArrayFill.
+				for _, arg := range x.Args {
+					if argOrContainerTainted(arg, curFunc) {
 						return true
 					}
 				}
+				return false
 			}
-			return false
 		case *ir.MapCall:
 			switch x.Op {
-			case ir.MapGet, ir.MapGetChecked:
-				if len(x.Args) > 0 {
-					if exprTainted(x.Args[0]) {
-						return true
-					}
-					if x.Map != nil && wUnionMaps[x.Map] {
+			case ir.MapSize, ir.MapHas, ir.MapDelete, ir.MapClear, ir.MapNext, ir.MapGetInto:
+				return false
+			default:
+				// Covers MapGet, MapGetChecked, MapIterate, MapIteratorKey,
+				// MapIteratorValue, MapSet, MapPut, MapAssign.
+				if x.Map != nil && wMaps[x.Map] {
+					return true
+				}
+				for _, arg := range x.Args {
+					if argOrContainerTainted(arg, curFunc) {
 						return true
 					}
 				}
+				return false
 			}
-			return false
 		case *ir.CallBuiltin:
-			if x.Builtin == ir.DynamicGet && len(x.Args) > 0 {
-				return exprTainted(x.Args[0])
+			for _, arg := range x.Args {
+				if argOrContainerTainted(arg, curFunc) {
+					return true
+				}
 			}
 			return false
 		}
@@ -1018,7 +1328,7 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		wLocals[loc] = true
 		return true
 	}
-	markField := func(field *ir.Field, ownerType ir.Type) bool {
+	markField := func(field *ir.Field) bool {
 		if field == nil || !canCarry(field.Type) {
 			return false
 		}
@@ -1027,7 +1337,7 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 			wFields[field] = true
 			changed = true
 		}
-		if _, isIface := ownerType.(*ir.Interface); isIface && !wIfaceFieldNames[field.Name] {
+		if !wIfaceFieldNames[field.Name] {
 			wIfaceFieldNames[field.Name] = true
 			changed = true
 		}
@@ -1040,6 +1350,51 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		wFuncs[fn] = true
 		return true
 	}
+	markArray := func(arr *ir.Array) bool {
+		if arr == nil || wArrays[arr] || !canCarry(arr.Elem) {
+			return false
+		}
+		wArrays[arr] = true
+		return true
+	}
+	markMap := func(mp *ir.MapType) bool {
+		if mp == nil || wMaps[mp] || (!canCarry(mp.Key) && !canCarry(mp.Value)) {
+			return false
+		}
+		wMaps[mp] = true
+		return true
+	}
+	taintDest := func(dst ir.Expr) bool {
+		if dst == nil {
+			return false
+		}
+		changed := false
+		switch d := dst.(type) {
+		case *ir.LocalRef:
+			if markLocal(d.Local) {
+				changed = true
+			}
+		case *ir.FieldRef:
+			if markField(d.Field) {
+				changed = true
+			}
+		}
+		switch t := dst.Type().(type) {
+		case *ir.Array:
+			if markArray(t) {
+				changed = true
+			}
+		case *ir.Rest:
+			if t.Array != nil && markArray(t.Array) {
+				changed = true
+			}
+		case *ir.MapType:
+			if markMap(t) {
+				changed = true
+			}
+		}
+		return changed
+	}
 
 	for changed := true; changed; {
 		changed = false
@@ -1050,30 +1405,67 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 			ir.Walk(f.Body.Stmts, func(s ir.Stmt) {
 				switch s := s.(type) {
 				case *ir.LocalDecl:
-					if s.Init != nil && exprTainted(s.Init) {
+					if s.Init != nil && argOrContainerTainted(s.Init, f) {
 						if markLocal(s.Local) {
 							changed = true
 						}
 					}
 				case *ir.Return:
-					if s.Value != nil && exprTainted(s.Value) {
+					if s.Value != nil && argOrContainerTainted(s.Value, f) {
 						if markFunc(f) {
 							changed = true
 						}
+					}
+				case *ir.Yield:
+					if s.Value != nil && argOrContainerTainted(s.Value, f) {
+						if f.Async || (f.AsyncGenerator && s.Await) {
+							if !wResumed[f] {
+								wResumed[f] = true
+								changed = true
+							}
+						}
+						if (f.Generator && !f.Async) || (f.AsyncGenerator && !s.Await) {
+							if markFunc(f) {
+								changed = true
+							}
+						}
+					}
+					if s.Delegate != nil && argOrContainerTainted(s.Delegate, f) {
+						if markFunc(f) {
+							changed = true
+						}
+						if !wResumed[f] {
+							wResumed[f] = true
+							changed = true
+						}
+					}
+				case *ir.Throw:
+					if s.Value != nil && argOrContainerTainted(s.Value, f) && !anyThrown {
+						anyThrown = true
+						changed = true
+					}
+				case *ir.Try:
+					if anyThrown && s.Exception != nil && markLocal(s.Exception) {
+						changed = true
 					}
 				}
 			}, func(e ir.Expr) {
 				switch e := e.(type) {
 				case *ir.Assign:
-					if exprTainted(e.Value) && markLocal(e.Local) {
+					if argOrContainerTainted(e.Value, f) && markLocal(e.Local) {
 						changed = true
 					}
 				case *ir.Bind:
-					if exprTainted(e.Value) && markLocal(e.Local) {
+					if argOrContainerTainted(e.Value, f) && markLocal(e.Local) {
 						changed = true
 					}
 				case *ir.SetField:
-					if exprTainted(e.Value) && markField(e.Field, e.X.Type()) {
+					if argOrContainerTainted(e.Value, f) && markField(e.Field) {
+						changed = true
+					}
+				case *ir.MakeClosure:
+					if e.Func != nil && wFuncs[e.Func] && e.FuncType != nil && !wFuncTypes[e.FuncType] {
+						wFuncTypes[e.FuncType] = true
 						changed = true
 					}
 				case *ir.NewObject:
@@ -1082,14 +1474,21 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 						fields = e.Shape.Orders[e.Order]
 					}
 					for i, v := range e.Values {
-						if i < len(fields) && exprTainted(v) && markField(fields[i], e.Shape) {
+						if i < len(fields) && argOrContainerTainted(v, f) && markField(fields[i]) {
 							changed = true
+						}
+					}
+					if e.OrderOf != nil && argOrContainerTainted(e.OrderOf, f) {
+						for _, fld := range e.Shape.Fields {
+							if markField(fld) {
+								changed = true
+							}
 						}
 					}
 				case *ir.Call:
 					if e.Func != nil {
 						for i, arg := range e.Args {
-							if i < len(e.Func.Params) && exprTainted(arg) && markLocal(e.Func.Params[i]) {
+							if i < len(e.Func.Params) && argOrContainerTainted(arg, f) && markLocal(e.Func.Params[i]) {
 								changed = true
 							}
 						}
@@ -1097,7 +1496,7 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 				case *ir.New:
 					if e.Class != nil && e.Class.Constructor != nil {
 						for i, arg := range e.Args {
-							if i+1 < len(e.Class.Constructor.Params) && exprTainted(arg) && markLocal(e.Class.Constructor.Params[i+1]) {
+							if i+1 < len(e.Class.Constructor.Params) && argOrContainerTainted(arg, f) && markLocal(e.Class.Constructor.Params[i+1]) {
 								changed = true
 							}
 						}
@@ -1109,7 +1508,7 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 								return
 							}
 							for i, arg := range e.Args {
-								if i < len(fn.Params) && exprTainted(arg) && markLocal(fn.Params[i]) {
+								if i < len(fn.Params) && argOrContainerTainted(arg, f) && markLocal(fn.Params[i]) {
 									changed = true
 								}
 							}
@@ -1119,29 +1518,121 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 							propagate(rel.Func)
 						}
 					}
-				case *ir.ArrayCall:
-					if len(e.Args) >= 2 {
-						if arr, ok := e.Args[0].Type().(*ir.Array); ok && isUnion(arr.Elem) {
-							switch e.Op {
-							case ir.ArraySetElement:
-								if len(e.Args) >= 3 && exprTainted(e.Args[2]) && !wUnionArrays[arr] {
-									wUnionArrays[arr] = true
+				case *ir.CallValue:
+					if ft, ok := e.Callee.Type().(*ir.FuncType); ok {
+						for _, fn := range closuresByType[ft] {
+							for i, arg := range e.Args {
+								if i < len(fn.Params) && argOrContainerTainted(arg, f) && markLocal(fn.Params[i]) {
 									changed = true
 								}
-							case ir.ArrayPush, ir.ArrayUnshift:
-								for _, arg := range e.Args[1:] {
-									if exprTainted(arg) && !wUnionArrays[arr] {
-										wUnionArrays[arr] = true
-										changed = true
-									}
+							}
+						}
+					}
+				case *ir.InterfaceCall:
+					if e.Method != nil {
+						for _, fn := range methodsByName[e.Method.Name] {
+							for i, arg := range e.Args {
+								if i < len(fn.Params) && argOrContainerTainted(arg, f) && markLocal(fn.Params[i]) {
+									changed = true
+								}
+							}
+						}
+					}
+				case *ir.InstanceCall:
+					propagateInst := func(fn *ir.Func) {
+						if fn == nil {
+							return
+						}
+						offset := 0
+						if e.Name != "" && len(fn.Params) == len(e.Args)+1 {
+							offset = 1
+							if argOrContainerTainted(e.X, f) && markLocal(fn.Params[0]) {
+								changed = true
+							}
+						}
+						for i, arg := range e.Args {
+							if i+offset < len(fn.Params) && argOrContainerTainted(arg, f) && markLocal(fn.Params[i+offset]) {
+								changed = true
+							}
+						}
+					}
+					if e.Name != "" {
+						for _, fn := range methodsByName[e.Name] {
+							propagateInst(fn)
+						}
+					}
+					if e.Signature != nil {
+						for _, fn := range instancesBySig[e.Signature] {
+							propagateInst(fn)
+						}
+					}
+				case *ir.ArrayCall:
+					if len(e.Args) >= 2 {
+						switch e.Op {
+						case ir.ArraySetElement:
+							if len(e.Args) >= 3 && argOrContainerTainted(e.Args[2], f) && taintDest(e.Args[0]) {
+								changed = true
+							}
+						case ir.ArrayPush, ir.ArrayPushAll, ir.ArrayUnshift, ir.ArrayUnshiftAll, ir.ArrayPushFlat:
+							for _, arg := range e.Args[1:] {
+								if argOrContainerTainted(arg, f) && taintDest(e.Args[0]) {
+									changed = true
+								}
+							}
+						case ir.ArrayFill:
+							if argOrContainerTainted(e.Args[1], f) && taintDest(e.Args[0]) {
+								changed = true
+							}
+						case ir.ArraySplice:
+							for _, arg := range e.Args[3:] {
+								if argOrContainerTainted(arg, f) && taintDest(e.Args[0]) {
+									changed = true
 								}
 							}
 						}
 					}
 				case *ir.MapCall:
-					if e.Op == ir.MapSet && e.Map != nil && isUnion(e.Map.Value) && len(e.Args) >= 3 && exprTainted(e.Args[2]) && !wUnionMaps[e.Map] {
-						wUnionMaps[e.Map] = true
-						changed = true
+					switch e.Op {
+					case ir.MapSet:
+						if e.Map != nil && e.Map.Set {
+							if len(e.Args) >= 2 && argOrContainerTainted(e.Args[1], f) && taintDest(e.Args[0]) {
+								changed = true
+							}
+						} else if (len(e.Args) >= 2 && argOrContainerTainted(e.Args[1], f)) || (len(e.Args) >= 3 && argOrContainerTainted(e.Args[2], f)) {
+							if taintDest(e.Args[0]) {
+								changed = true
+							}
+						}
+					case ir.MapPut:
+						if len(e.Args) >= 3 && argOrContainerTainted(e.Args[2], f) && taintDest(e.Args[0]) {
+							changed = true
+						}
+					case ir.MapAssign:
+						if len(e.Args) >= 2 && argOrContainerTainted(e.Args[1], f) && taintDest(e.Args[0]) {
+							changed = true
+						}
+					case ir.MapGetInto:
+						if len(e.Args) >= 3 && (argOrContainerTainted(e.Args[0], f) || (e.Map != nil && wMaps[e.Map])) {
+							if lr, ok := e.Args[2].(*ir.LocalRef); ok && markLocal(lr.Local) {
+								changed = true
+							}
+						}
+					}
+				case *ir.CallBuiltin:
+					switch e.Builtin {
+					case ir.ObjectAssign:
+						if len(e.Args) >= 2 && argOrContainerTainted(e.Args[1], f) && taintDest(e.Args[0]) {
+							changed = true
+						}
+					case ir.DynamicSet:
+						if len(e.Args) >= 3 && argOrContainerTainted(e.Args[2], f) && taintDest(e.Args[0]) {
+							changed = true
+						}
+					case ir.IteratorResume, ir.IteratorCall, ir.AsyncIteratorResume:
+						if len(e.Args) >= 3 && argOrContainerTainted(e.Args[2], f) && !anyGenResumed {
+							anyGenResumed = true
+							changed = true
+						}
 					}
 				}
 			})
@@ -1159,10 +1650,23 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		fnNode := l.funcNodes[f]
 		ir.Walk(f.Body.Stmts, func(ir.Stmt) {}, func(x ir.Expr) {
 			fu, ok := x.(*ir.FromUnion)
-			if !ok || fu.X.Type() == ir.Value || fu.To == ir.Void || fu.To == ir.Value {
+			if !ok || fu.To == ir.Void || fu.To == ir.Value {
 				return
 			}
-			if !exprTainted(fu.X) {
+			if !exprTainted(fu.X, f) {
+				return
+			}
+			if fu.X.Type() == ir.Value {
+				// Upgrade already-boxed typed-union FromUnion conversions (e.g. looseRead
+				// or checkedConversion on a widened union binding) to AsIs so container
+				// conversions never silently copy (D-094), while preserving intentional
+				// dynamic-origin (any/unknown) and fresh-array-literal copies.
+				if b, isBox := fu.X.(*ir.Box); isBox && isUnion(b.X.Type()) && !fu.AsIs && !l.allowedCopies[fu] && exprTainted(b.X, f) {
+					if !isCheckedClass(fu.To) && l.prepareDynamicTarget(fu.To, fnNode, seenTarget) == "" {
+						fu.AsIs = true
+						fu.Defined = false
+					}
+				}
 				return
 			}
 			if isCheckedClass(fu.To) {

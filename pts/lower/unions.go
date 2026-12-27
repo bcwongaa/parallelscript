@@ -213,14 +213,8 @@ func (l *lowerer) narrowed(node *ast.Node, x ir.Expr) ir.Expr {
 					extra = append(extra, ir.Undefined)
 				}
 				if flowsIntoOrFallback(node) {
-					var nodeTS *checker.Type
-					if declared, _ := l.readTypes(node); declared != nil {
-						nodeTS = declared
-					} else {
-						nodeTS = l.typeAt(node)
-					}
 					for _, m := range union.Members {
-						if !holdsMember(accepted, m) && l.isDefinitelyFalsyMember(nodeTS, m) {
+						if !holdsMember(accepted, m) && l.isDefinitelyFalsyNodeMember(node, m) {
 							extra = append(extra, m)
 						}
 					}
@@ -483,6 +477,8 @@ func (l *lowerer) mayLowerAsDynamicLeft(left *ast.Node) bool {
 		switch b.OperatorToken.Kind {
 		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 			return l.isLooseIdentifier(b.Left) || l.isMatchElement(ast.SkipParentheses(b.Left)) || l.mayLowerAsDynamicLeft(b.Left) || l.mayLowerAsDynamicRight(b.Right)
+		case ast.KindEqualsToken, ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
+			return l.isWidenedRef(b.Left) || l.mayLowerAsDynamicRight(b.Right)
 		}
 	}
 	if inner.Kind == ast.KindConditionalExpression {
@@ -528,6 +524,8 @@ func (l *lowerer) mayLowerAsDynamicRight(right *ast.Node) bool {
 		switch b.OperatorToken.Kind {
 		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 			return l.isLooseIdentifier(b.Left) || l.isMatchElement(ast.SkipParentheses(b.Left)) || l.mayLowerAsDynamicLeft(b.Left) || l.mayLowerAsDynamicRight(b.Right)
+		case ast.KindEqualsToken, ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
+			return l.isWidenedRef(b.Left) || l.mayLowerAsDynamicRight(b.Right)
 		}
 	case ast.KindConditionalExpression:
 		cond := inner.AsConditionalExpression()
@@ -692,9 +690,15 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 		return l.irTypeOrNone(l.typeOfSymbol(parent.Symbol()), consumer)
 	case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment:
 		if shorthandDefaultTarget(consumer) == nil {
+			if t := l.destructuringElementTargetType(parent.Parent, parent); t != nil {
+				return t
+			}
 			return l.literalFieldType(parent)
 		}
 	case ast.KindArrayLiteralExpression:
+		if t := l.destructuringElementTargetType(parent, consumer); t != nil {
+			return t
+		}
 		contextual := l.contextualType(parent)
 		if contextual == nil || !checker.IsTupleType(contextual) && !l.checker.IsArrayType(contextual) {
 			return nil
@@ -709,11 +713,18 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 			return nil
 		}
 		outer := l.directContextualType(valueConsumer(parent))
+		if outer == nil && (flowsIntoNullishOrFallback(parent) || flowsIntoOrFallback(parent)) {
+			outer = l.orContextualType(parent)
+		}
 		if outer == nil || outer == ir.Value {
 			return outer
 		}
 		var extra []ir.Type
-		if exprT := l.typeAt(consumer); exprT != nil {
+		exprT := l.unNarrowedCheckerType(consumer)
+		if exprT == nil {
+			exprT = l.typeAt(consumer)
+		}
+		if exprT != nil {
 			hasFlag := func(flag checker.TypeFlags) bool {
 				if exprT.Flags()&flag != 0 {
 					return true
@@ -732,6 +743,13 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 			}
 			if hasFlag(checker.TypeFlagsUndefined) && !holdsMember(outer, ir.Undefined) {
 				extra = append(extra, ir.Undefined)
+			}
+			if flowsIntoOrFallback(parent) {
+				for _, cand := range []ir.Type{ir.String, ir.Number, ir.Bool} {
+					if !holdsMember(outer, cand) && l.isDefinitelyFalsyNodeMember(consumer, cand) {
+						extra = append(extra, cand)
+					}
+				}
 			}
 		}
 		return l.unionWith(outer, extra)
@@ -1556,9 +1574,13 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 			return fromUnion(x, target)
 		}
 		checked := l.checkedProgramConversion(x, target, wholeNode)
-		if fu, ok := checked.(*ir.FromUnion); ok && (unnarrowedMapCopy ||
-			unnarrowedArrayCopy && !l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode))) {
-			fu.AsIs = true
+		if fu, ok := checked.(*ir.FromUnion); ok {
+			if unnarrowedMapCopy ||
+				unnarrowedArrayCopy && !l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode)) {
+				fu.AsIs = true
+			} else {
+				l.allowedCopies[fu] = true
+			}
 		}
 		return checked
 	}
@@ -1614,6 +1636,8 @@ func (l *lowerer) keepShortCircuitValue(x, leftIR ir.Expr, target ir.Type, falsy
 				if !needsCopy && !dynMayCopy && (mayHoldMap(target) ||
 					!cannotHoldArrayOrTuple(target) && !l.isNewNullableArrayIR(leftIR, nil, nil) && !l.isReadOnlyArgument(valueConsumer(wholeNode))) {
 					fu.AsIs = true
+				} else {
+					l.allowedCopies[fu] = true
 				}
 			}
 			return checked
@@ -2545,7 +2569,7 @@ func (l *lowerer) hasWidenedValue(node *ast.Node) bool {
 		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 			return true
 		case ast.KindAmpersandAmpersandToken:
-			return l.hasWidenedValue(b.Right)
+			return l.hasWidenedValue(b.Right) || l.hasWidenedValue(b.Left) || l.mayLowerAsDynamicLeft(b.Left) || l.isLooseIdentifier(b.Left) || l.isMatchElement(ast.SkipParentheses(b.Left))
 		case ast.KindEqualsToken, ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
 			return l.hasWidenedValue(b.Right) || l.isWidenedRef(b.Left)
 		}
@@ -2584,6 +2608,43 @@ func flowsIntoNullishOrFallback(node *ast.Node) bool {
 				consumer = valueConsumer(parent)
 				continue
 			}
+		case ast.KindNonNullExpression:
+			if parent.Expression() == consumer {
+				consumer = valueConsumer(parent)
+				continue
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// flowsIntoNonNull reports whether node's value flows directly (through right operands
+// of `||`/`??`/`&&`/`,` or branches of `?:`) into an enclosing non-null assertion `!`,
+// which consumes and checks null and undefined.
+func flowsIntoNonNull(node *ast.Node) bool {
+	consumer := valueConsumer(node)
+	for consumer.Parent != nil {
+		switch parent := consumer.Parent; parent.Kind {
+		case ast.KindNonNullExpression:
+			if parent.Expression() == consumer {
+				return true
+			}
+		case ast.KindBinaryExpression:
+			b := parent.AsBinaryExpression()
+			switch b.OperatorToken.Kind {
+			case ast.KindQuestionQuestionToken, ast.KindBarBarToken, ast.KindAmpersandAmpersandToken, ast.KindCommaToken:
+				if b.Right == consumer {
+					consumer = valueConsumer(parent)
+					continue
+				}
+			}
+		case ast.KindConditionalExpression:
+			cond := parent.AsConditionalExpression()
+			if cond.WhenTrue == consumer || cond.WhenFalse == consumer {
+				consumer = valueConsumer(parent)
+				continue
+			}
 		}
 		return false
 	}
@@ -2601,8 +2662,7 @@ func (l *lowerer) orContextAccepts(node *ast.Node, t ir.Type) bool {
 		return true
 	}
 	accepted := ctx
-	consumer := valueConsumer(node)
-	if flowsIntoNullishOrFallback(node) || (consumer.Parent != nil && consumer.Parent.Kind == ast.KindNonNullExpression && consumer.Parent.Expression() == consumer) {
+	if flowsIntoNullishOrFallback(node) || flowsIntoNonNull(node) {
 		var extra []ir.Type
 		if holdsMember(t, ir.Null) && !holdsMember(accepted, ir.Null) {
 			extra = append(extra, ir.Null)
@@ -2610,14 +2670,25 @@ func (l *lowerer) orContextAccepts(node *ast.Node, t ir.Type) bool {
 		if holdsMember(t, ir.Undefined) && !holdsMember(accepted, ir.Undefined) {
 			extra = append(extra, ir.Undefined)
 		}
+		if flowsIntoOrFallback(node) {
+			if u, ok := t.(*ir.Union); ok {
+				for _, m := range u.Members {
+					if !holdsMember(accepted, m) && l.isDefinitelyFalsyNodeMember(node, m) {
+						extra = append(extra, m)
+					}
+				}
+			} else if !holdsMember(accepted, t) && l.isDefinitelyFalsyNodeMember(node, t) {
+				extra = append(extra, t)
+			}
+		}
 		accepted = l.unionWith(accepted, extra)
 	}
 	return targetHoldsType(accepted, t)
 }
 
 // flowsIntoOrFallback reports whether node's value flows directly (through right operands
-// of `||`/`??`/`&&`/`,` or branches of `?:`) into the left operand of an enclosing `||`,
-// which consumes all falsy values.
+// of `||`/`??`/`&&`/`,`, non-null `!`, or branches of `?:`) into the left operand of an
+// enclosing `||`, which consumes all falsy values.
 func flowsIntoOrFallback(node *ast.Node) bool {
 	consumer := valueConsumer(node)
 	for consumer.Parent != nil {
@@ -2643,14 +2714,489 @@ func flowsIntoOrFallback(node *ast.Node) bool {
 				consumer = valueConsumer(parent)
 				continue
 			}
+		case ast.KindNonNullExpression:
+			if parent.Expression() == consumer {
+				consumer = valueConsumer(parent)
+				continue
+			}
 		}
 		return false
 	}
 	return false
 }
 
-// isDefinitelyFalsyMember reports whether every value of IR type m that checker type t
-// can hold is falsy (e.g. `false` for ir.Bool, `""` for ir.String, `0` for ir.Number).
+// unNarrowedCheckerType returns node's un-narrowed checker type (resolving declared types
+// of narrowed references through `!`, `?:`, short-circuits, and assignments) so that
+// definitely-falsy literal union members (e.g. `""`, `0`, `false`) remain visible even
+// where tsc narrowed a reference away from them.
+func (l *lowerer) unNarrowedCheckerType(node *ast.Node) *checker.Type {
+	if node == nil {
+		return nil
+	}
+	inner := rightValue(node)
+	if inner == nil {
+		return nil
+	}
+	if declared, _ := l.readTypes(inner); declared != nil {
+		if l.subst != nil {
+			declared = l.instantiate(declared)
+		}
+		return declared
+	}
+	switch inner.Kind {
+	case ast.KindNonNullExpression:
+		if sub := l.unNarrowedCheckerType(inner.Expression()); sub != nil {
+			return l.checker.GetNonNullableType(sub)
+		}
+	case ast.KindConditionalExpression:
+		cond := inner.AsConditionalExpression()
+		t1 := l.unNarrowedCheckerType(cond.WhenTrue)
+		t2 := l.unNarrowedCheckerType(cond.WhenFalse)
+		if t1 != nil && t2 != nil {
+			return l.checker.GetUnionType([]*checker.Type{t1, t2})
+		}
+	case ast.KindBinaryExpression:
+		b := inner.AsBinaryExpression()
+		switch b.OperatorToken.Kind {
+		case ast.KindEqualsToken, ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
+			if t := l.unNarrowedCheckerType(b.Left); t != nil {
+				return t
+			}
+		case ast.KindBarBarToken, ast.KindQuestionQuestionToken, ast.KindAmpersandAmpersandToken:
+			t1 := l.unNarrowedCheckerType(b.Left)
+			t2 := l.unNarrowedCheckerType(b.Right)
+			if t1 != nil && t2 != nil {
+				return l.checker.GetUnionType([]*checker.Type{t1, t2})
+			}
+		}
+	}
+	return l.typeAt(inner)
+}
+
+// destructuringElementTargetType returns the declared IR type of the binding or assignment
+// target that directly receives child from destructuring literal (aligned with
+// isDestructuringSource), or nil if literal is not a direct destructuring RHS literal.
+func (l *lowerer) destructuringElementTargetType(literal, child *ast.Node) ir.Type {
+	if literal == nil || child == nil || !isDestructuringSource(literal) {
+		return nil
+	}
+	type step struct {
+		isIndex bool
+		index   int
+		key     string
+	}
+	stepOf := func(lit, part *ast.Node) (step, bool) {
+		switch lit.Kind {
+		case ast.KindArrayLiteralExpression:
+			for i, el := range lit.AsArrayLiteralExpression().Elements.Nodes {
+				if el.Kind == ast.KindSpreadElement {
+					return step{}, false
+				}
+				if el == part {
+					return step{isIndex: true, index: i}, true
+				}
+			}
+		case ast.KindObjectLiteralExpression:
+			var name *ast.Node
+			switch part.Kind {
+			case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment:
+				name = part.Name()
+			}
+			if name != nil && (ast.IsIdentifier(name) || ast.IsStringOrNumericLiteralLike(name)) {
+				return step{key: name.Text()}, true
+			}
+		}
+		return step{}, false
+	}
+	s0, ok := stepOf(literal, child)
+	if !ok {
+		return nil
+	}
+	path := []step{s0}
+	cur := literal
+	for cur.Parent != nil {
+		parent := cur.Parent
+		switch parent.Kind {
+		case ast.KindParenthesizedExpression:
+			cur = parent
+			continue
+		case ast.KindArrayLiteralExpression:
+			st, ok := stepOf(parent, cur)
+			if !ok {
+				return nil
+			}
+			path = append(path, st)
+			cur = parent
+			continue
+		case ast.KindPropertyAssignment:
+			if parent.Initializer() != cur || parent.Parent == nil || parent.Parent.Kind != ast.KindObjectLiteralExpression {
+				return nil
+			}
+			st, ok := stepOf(parent.Parent, parent)
+			if !ok {
+				return nil
+			}
+			path = append(path, st)
+			cur = parent.Parent
+			continue
+		case ast.KindVariableDeclaration:
+			if parent.Initializer() != cur || parent.Name().Kind == ast.KindIdentifier {
+				return nil
+			}
+			pat := parent.Name()
+			for i := len(path) - 1; i >= 0; i-- {
+				st := path[i]
+				if st.isIndex {
+					if pat.Kind != ast.KindArrayBindingPattern {
+						return nil
+					}
+					elems := pat.AsBindingPattern().Elements.Nodes
+					if st.index >= len(elems) {
+						return nil
+					}
+					for k := 0; k <= st.index; k++ {
+						if elems[k].Kind == ast.KindBindingElement && elems[k].AsBindingElement().DotDotDotToken != nil {
+							return nil
+						}
+					}
+					el := elems[st.index]
+					if el.Kind == ast.KindOmittedExpression || el.Name() == nil {
+						return nil
+					}
+					pat = el.Name()
+				} else {
+					if pat.Kind != ast.KindObjectBindingPattern {
+						return nil
+					}
+					var found *ast.Node
+					for _, el := range pat.AsBindingPattern().Elements.Nodes {
+						if el.Name() == nil {
+							continue
+						}
+						be := el.AsBindingElement()
+						if be.DotDotDotToken != nil {
+							continue
+						}
+						k := ""
+						if be.PropertyName != nil {
+							if ast.IsIdentifier(be.PropertyName) || ast.IsStringOrNumericLiteralLike(be.PropertyName) {
+								k = be.PropertyName.Text()
+							}
+						} else if el.Name().Kind == ast.KindIdentifier {
+							k = el.Name().Text()
+						}
+						if k == st.key {
+							found = el.Name()
+							break
+						}
+					}
+					if found == nil {
+						return nil
+					}
+					pat = found
+				}
+			}
+			if pat.Kind == ast.KindIdentifier {
+				if sym := l.checker.GetSymbolAtLocation(pat); sym != nil {
+					return l.irTypeOrNone(l.typeOfSymbol(sym), pat)
+				}
+			}
+			return nil
+		case ast.KindBinaryExpression:
+			b := parent.AsBinaryExpression()
+			left := ast.SkipParentheses(b.Left)
+			if b.OperatorToken.Kind != ast.KindEqualsToken || b.Right != cur || (left.Kind != ast.KindArrayLiteralExpression && left.Kind != ast.KindObjectLiteralExpression) {
+				return nil
+			}
+			target := left
+			for i := len(path) - 1; i >= 0; i-- {
+				st := path[i]
+				target = ast.SkipParentheses(target)
+				if st.isIndex {
+					if target.Kind != ast.KindArrayLiteralExpression {
+						return nil
+					}
+					elems := target.AsArrayLiteralExpression().Elements.Nodes
+					if st.index >= len(elems) {
+						return nil
+					}
+					for k := 0; k <= st.index; k++ {
+						if elems[k].Kind == ast.KindSpreadElement {
+							return nil
+						}
+					}
+					el := elems[st.index]
+					if el.Kind == ast.KindOmittedExpression {
+						return nil
+					}
+					if ast.IsBinaryExpression(el) && el.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
+						el = el.AsBinaryExpression().Left
+					}
+					target = el
+				} else {
+					if target.Kind != ast.KindObjectLiteralExpression {
+						return nil
+					}
+					var found *ast.Node
+					for _, prop := range target.AsObjectLiteralExpression().Properties.Nodes {
+						switch prop.Kind {
+						case ast.KindShorthandPropertyAssignment:
+							if prop.Name().Text() == st.key {
+								if i == 0 {
+									if sym := l.followAliases(l.checker.GetShorthandAssignmentValueSymbol(prop)); sym != nil {
+										return l.irTypeOrNone(l.typeOfSymbol(sym), prop.Name())
+									}
+									return nil
+								}
+								return nil
+							}
+						case ast.KindPropertyAssignment:
+							if name := prop.Name(); (ast.IsIdentifier(name) || ast.IsStringOrNumericLiteralLike(name)) && name.Text() == st.key {
+								tNode := ast.SkipParentheses(prop.Initializer())
+								if ast.IsBinaryExpression(tNode) && tNode.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
+									tNode = tNode.AsBinaryExpression().Left
+								}
+								found = tNode
+							}
+						}
+						if found != nil {
+							break
+						}
+					}
+					if found == nil {
+						return nil
+					}
+					target = found
+				}
+			}
+			target = ast.SkipParentheses(target)
+			if t := l.assignTargetType(target); t != nil {
+				return t
+			}
+			return nil
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// assignTargetType returns the declared IR type of an assignment target (`r`, `o.p`,
+// `o["p"]`, `t[0]`, `arr[i]`, `rec[k]`), including write-only targets where readTypes
+// returns nil.
+func (l *lowerer) assignTargetType(node *ast.Node) ir.Type {
+	if node == nil {
+		return nil
+	}
+	inner := ast.SkipParentheses(node)
+	switch inner.Kind {
+	case ast.KindIdentifier:
+		if sym := l.readSymbol(inner); sym != nil {
+			return l.irTypeOrNone(l.typeOfSymbol(sym), inner)
+		}
+	case ast.KindPropertyAccessExpression:
+		if sym := l.checker.GetSymbolAtLocation(inner.Name()); sym != nil {
+			return l.irTypeOrNone(l.typeOfSymbol(sym), inner)
+		}
+	case ast.KindElementAccessExpression:
+		key := inner.AsElementAccessExpression().ArgumentExpression
+		if ast.IsStringOrNumericLiteralLike(key) {
+			if sym := l.checker.GetSymbolAtLocation(key); sym != nil && sym.Flags&ast.SymbolFlagsProperty != 0 {
+				return l.irTypeOrNone(l.typeOfSymbol(sym), inner)
+			}
+		}
+		objT := l.checker.GetNonNullableType(l.typeAt(inner.Expression()))
+		if objT != nil {
+			if l.checker.IsArrayType(objT) {
+				if t := l.irTypeOrNone(l.checker.GetElementTypeOfArrayType(objT), inner); t != nil {
+					return t
+				}
+			}
+			for _, info := range l.checker.GetIndexInfosOfType(objT) {
+				if t := l.irTypeOrNone(info.ValueType(), inner); t != nil {
+					return t
+				}
+			}
+		}
+	}
+	if declared, _ := l.readTypes(inner); declared != nil {
+		if l.subst != nil {
+			declared = l.instantiate(declared)
+		}
+		return l.irTypeOrNone(declared, inner)
+	}
+	return l.irTypeOrNone(l.typeAt(inner), inner)
+}
+
+// isDefinitelyFalsyNodeMember reports whether node can produce IR type m and every
+// value of type m that node can produce is falsy. For `L && R`, any primitive from L
+// alone is guaranteed falsy (since L only short-circuits when falsy).
+func (l *lowerer) isDefinitelyFalsyNodeMember(node *ast.Node, m ir.Type) bool {
+	if m == ir.Null || m == ir.Undefined {
+		return true
+	}
+	if node == nil {
+		return false
+	}
+	inner := rightValue(node)
+	if inner == nil {
+		return false
+	}
+	if declared, _ := l.readTypes(inner); declared != nil {
+		if l.subst != nil {
+			declared = l.instantiate(declared)
+		}
+		return l.isDefinitelyFalsyMember(declared, m)
+	}
+	switch inner.Kind {
+	case ast.KindNonNullExpression:
+		return l.isDefinitelyFalsyNodeMember(inner.Expression(), m)
+	case ast.KindConditionalExpression:
+		cond := inner.AsConditionalExpression()
+		t1 := l.unNarrowedCheckerType(cond.WhenTrue)
+		t2 := l.unNarrowedCheckerType(cond.WhenFalse)
+		has1 := checkerTypeHasIR(t1, m)
+		has2 := checkerTypeHasIR(t2, m)
+		if !has1 && !has2 {
+			return false
+		}
+		if has1 && !l.isDefinitelyFalsyNodeMember(cond.WhenTrue, m) {
+			return false
+		}
+		if has2 && !l.isDefinitelyFalsyNodeMember(cond.WhenFalse, m) {
+			return false
+		}
+		return true
+	case ast.KindBinaryExpression:
+		b := inner.AsBinaryExpression()
+		switch b.OperatorToken.Kind {
+		case ast.KindEqualsToken, ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
+			return l.isDefinitelyFalsyNodeMember(b.Left, m)
+		case ast.KindAmpersandAmpersandToken:
+			tL := l.unNarrowedCheckerType(b.Left)
+			tR := l.unNarrowedCheckerType(b.Right)
+			hasL := checkerTypeHasFalsyIR(tL, m)
+			hasR := checkerTypeHasIR(tR, m)
+			if !hasL && !hasR {
+				return false
+			}
+			if hasR && !l.isDefinitelyFalsyNodeMember(b.Right, m) {
+				return false
+			}
+			return true
+		case ast.KindBarBarToken:
+			tL := l.unNarrowedCheckerType(b.Left)
+			tR := l.unNarrowedCheckerType(b.Right)
+			if checkerTypeHasTruthyIR(tL, m) {
+				return false
+			}
+			return checkerTypeHasIR(tR, m) && l.isDefinitelyFalsyNodeMember(b.Right, m)
+		case ast.KindQuestionQuestionToken:
+			tL := l.unNarrowedCheckerType(b.Left)
+			tR := l.unNarrowedCheckerType(b.Right)
+			hasL := checkerTypeHasIR(tL, m)
+			hasR := checkerTypeHasIR(tR, m)
+			if !hasL && !hasR {
+				return false
+			}
+			if hasL && !l.isDefinitelyFalsyNodeMember(b.Left, m) {
+				return false
+			}
+			if hasR && !l.isDefinitelyFalsyNodeMember(b.Right, m) {
+				return false
+			}
+			return true
+		}
+	}
+	return l.isDefinitelyFalsyMember(l.typeAt(inner), m)
+}
+
+func checkerTypeMembers(t *checker.Type) []*checker.Type {
+	if t == nil {
+		return nil
+	}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		return t.Types()
+	}
+	return []*checker.Type{t}
+}
+
+func checkerTypeHasIR(t *checker.Type, m ir.Type) bool {
+	for _, ct := range checkerTypeMembers(t) {
+		switch {
+		case m == ir.Bool:
+			if ct.Flags()&(checker.TypeFlagsBoolean|checker.TypeFlagsBooleanLiteral) != 0 {
+				return true
+			}
+		case m == ir.String:
+			if ct.Flags()&(checker.TypeFlagsString|checker.TypeFlagsStringLiteral) != 0 {
+				return true
+			}
+		case ir.IsNumeric(m):
+			if ct.Flags()&(checker.TypeFlagsNumber|checker.TypeFlagsNumberLiteral) != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkerTypeHasFalsyIR(t *checker.Type, m ir.Type) bool {
+	for _, ct := range checkerTypeMembers(t) {
+		switch {
+		case m == ir.Bool:
+			if ct.Flags()&checker.TypeFlagsBoolean != 0 || (ct.Flags()&checker.TypeFlagsBooleanLiteral != 0 && !ct.AsLiteralType().Value().(bool)) {
+				return true
+			}
+		case m == ir.String:
+			if ct.Flags()&checker.TypeFlagsString != 0 || (ct.Flags()&checker.TypeFlagsStringLiteral != 0 && ct.AsLiteralType().Value().(string) == "") {
+				return true
+			}
+		case ir.IsNumeric(m):
+			if ct.Flags()&checker.TypeFlagsNumber != 0 {
+				return true
+			}
+			if ct.Flags()&checker.TypeFlagsNumberLiteral != 0 {
+				if v := float64(ct.AsLiteralType().Value().(jsnum.Number)); v == 0 || math.IsNaN(v) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func checkerTypeHasTruthyIR(t *checker.Type, m ir.Type) bool {
+	for _, ct := range checkerTypeMembers(t) {
+		if ct.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+			return true
+		}
+		switch {
+		case m == ir.Bool:
+			if ct.Flags()&checker.TypeFlagsBoolean != 0 || (ct.Flags()&checker.TypeFlagsBooleanLiteral != 0 && ct.AsLiteralType().Value().(bool)) {
+				return true
+			}
+		case m == ir.String:
+			if ct.Flags()&checker.TypeFlagsString != 0 || (ct.Flags()&checker.TypeFlagsStringLiteral != 0 && ct.AsLiteralType().Value().(string) != "") {
+				return true
+			}
+		case ir.IsNumeric(m):
+			if ct.Flags()&checker.TypeFlagsNumber != 0 {
+				return true
+			}
+			if ct.Flags()&checker.TypeFlagsNumberLiteral != 0 {
+				if v := float64(ct.AsLiteralType().Value().(jsnum.Number)); v != 0 && !math.IsNaN(v) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isDefinitelyFalsyMember reports whether checker type t contains at least one member of
+// IR type m and every such member is falsy (e.g. `false` for ir.Bool, `""` for ir.String,
+// `0`/`NaN` for ir.Number).
 func (l *lowerer) isDefinitelyFalsyMember(t *checker.Type, m ir.Type) bool {
 	if m == ir.Null || m == ir.Undefined {
 		return true
@@ -2664,27 +3210,34 @@ func (l *lowerer) isDefinitelyFalsyMember(t *checker.Type, m ir.Type) bool {
 	} else {
 		members = []*checker.Type{t}
 	}
+	found := false
 	switch {
 	case m == ir.Bool:
 		for _, ct := range members {
 			if ct.Flags()&checker.TypeFlagsBoolean != 0 {
 				return false
 			}
-			if ct.Flags()&checker.TypeFlagsBooleanLiteral != 0 && ct.AsLiteralType().Value().(bool) {
-				return false
+			if ct.Flags()&checker.TypeFlagsBooleanLiteral != 0 {
+				if ct.AsLiteralType().Value().(bool) {
+					return false
+				}
+				found = true
 			}
 		}
-		return true
+		return found
 	case m == ir.String:
 		for _, ct := range members {
 			if ct.Flags()&checker.TypeFlagsString != 0 {
 				return false
 			}
-			if ct.Flags()&checker.TypeFlagsStringLiteral != 0 && ct.AsLiteralType().Value().(string) != "" {
-				return false
+			if ct.Flags()&checker.TypeFlagsStringLiteral != 0 {
+				if ct.AsLiteralType().Value().(string) != "" {
+					return false
+				}
+				found = true
 			}
 		}
-		return true
+		return found
 	case ir.IsNumeric(m):
 		for _, ct := range members {
 			if ct.Flags()&checker.TypeFlagsNumber != 0 {
@@ -2694,9 +3247,10 @@ func (l *lowerer) isDefinitelyFalsyMember(t *checker.Type, m ir.Type) bool {
 				if v := float64(ct.AsLiteralType().Value().(jsnum.Number)); v != 0 && !math.IsNaN(v) {
 					return false
 				}
+				found = true
 			}
 		}
-		return true
+		return found
 	}
 	return false
 }
@@ -2760,6 +3314,9 @@ func (l *lowerer) isWidenedAssignment(node *ast.Node) bool {
 // isWidenedExpr reports whether IR expression x reads or stores a widened union local,
 // field, or accessor property (direct or virtual).
 func (l *lowerer) isWidenedExpr(x ir.Expr) bool {
+	if x != nil && l.widenedIR[x] {
+		return true
+	}
 	switch e := x.(type) {
 	case *ir.LocalRef:
 		return l.widenedLocals[e.Local]
@@ -2886,7 +3443,7 @@ func (l *lowerer) exprMayBeWidened(node *ast.Node, seen map[*ast.Symbol]bool) bo
 		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 			return true
 		case ast.KindAmpersandAmpersandToken:
-			return l.exprMayBeWidened(b.Right, seen)
+			return l.exprMayBeWidened(b.Right, seen) || l.exprMayBeWidened(b.Left, seen) || l.mayLowerAsDynamicLeft(b.Left) || l.isLooseIdentifier(b.Left) || l.isMatchElement(ast.SkipParentheses(b.Left))
 		case ast.KindEqualsToken, ast.KindQuestionQuestionEqualsToken, ast.KindBarBarEqualsToken, ast.KindAmpersandAmpersandEqualsToken:
 			return l.exprMayBeWidened(b.Right, seen) || l.exprMayBeWidened(b.Left, seen)
 		}
@@ -2900,32 +3457,8 @@ func (l *lowerer) exprMayBeWidened(node *ast.Node, seen map[*ast.Symbol]bool) bo
 // placeUnionType returns the declared union IR type of an assignment target (`arr[0]`,
 // `rec["k"]`, property, tuple element, or variable), or nil if it is not a union.
 func (l *lowerer) placeUnionType(node *ast.Node) *ir.Union {
-	if node == nil {
-		return nil
-	}
-	inner := ast.SkipParentheses(node)
-	if declared, _ := l.readTypes(inner); declared != nil {
-		if l.subst != nil {
-			declared = l.instantiate(declared)
-		}
-		if u, ok := l.irTypeOrNone(declared, inner).(*ir.Union); ok {
-			return u
-		}
-	}
-	if inner.Kind == ast.KindElementAccessExpression {
-		objT := l.checker.GetNonNullableType(l.typeAt(inner.Expression()))
-		if objT != nil {
-			if l.checker.IsArrayType(objT) {
-				if u, ok := l.irTypeOrNone(l.checker.GetElementTypeOfArrayType(objT), inner).(*ir.Union); ok {
-					return u
-				}
-			}
-			for _, info := range l.checker.GetIndexInfosOfType(objT) {
-				if u, ok := l.irTypeOrNone(info.ValueType(), inner).(*ir.Union); ok {
-					return u
-				}
-			}
-		}
+	if u, ok := l.assignTargetType(node).(*ir.Union); ok {
+		return u
 	}
 	return nil
 }
@@ -3144,10 +3677,6 @@ func (l *lowerer) widenFromChild(node, child *ast.Node, childType, base ir.Type,
 		return base, false
 	}
 	isOrLeft := stripNullish && node != nil && node.Kind == ast.KindBinaryExpression && node.AsBinaryExpression().OperatorToken.Kind == ast.KindBarBarToken
-	var childTS *checker.Type
-	if isOrLeft {
-		childTS = l.typeAt(child)
-	}
 	ignoreMember := func(m ir.Type, ignoreNullish bool) bool {
 		if !ignoreNullish {
 			return false
@@ -3155,7 +3684,7 @@ func (l *lowerer) widenFromChild(node, child *ast.Node, childType, base ir.Type,
 		if m == ir.Null || m == ir.Undefined {
 			return true
 		}
-		return isOrLeft && l.isDefinitelyFalsyMember(childTS, m)
+		return isOrLeft && l.isDefinitelyFalsyNodeMember(child, m)
 	}
 	fitsTarget := func(target, t ir.Type, ignoreNullish bool) bool {
 		if target == ir.Value {
@@ -3192,7 +3721,7 @@ func (l *lowerer) widenFromChild(node, child *ast.Node, childType, base ir.Type,
 	}
 	target := ctx
 	var extra []ir.Type
-	leftOfFallback := flowsIntoNullishOrFallback(node)
+	leftOfFallback := flowsIntoNullishOrFallback(node) || flowsIntoNonNull(node)
 	leftOfOr := flowsIntoOrFallback(node)
 	if (holdsMember(base, ir.Null) || leftOfFallback && holdsMember(childType, ir.Null)) && !holdsMember(target, ir.Null) {
 		extra = append(extra, ir.Null)
@@ -3598,12 +4127,8 @@ func (l *lowerer) assignedValue(target place, x ir.Expr, node *ast.Node) ir.Expr
 				}
 				if flowsIntoOrFallback(node) {
 					if xu, ok := x.Type().(*ir.Union); ok {
-						nodeTS := l.typeAt(node)
-						if declared, _ := l.readTypes(b.Left); declared != nil {
-							nodeTS = declared
-						}
 						for _, m := range xu.Members {
-							if !holdsMember(accepted, m) && l.isDefinitelyFalsyMember(nodeTS, m) {
+							if !holdsMember(accepted, m) && l.isDefinitelyFalsyNodeMember(node, m) {
 								extra = append(extra, m)
 							}
 						}

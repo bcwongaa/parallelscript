@@ -99,6 +99,8 @@ func isTuple(t ir.Type) bool {
 // elements, converted to the element types, in order; a spread tuple's in its place.
 func (l *lowerer) tupleLiteral(node *ast.Node, shape *ir.Class) ir.Expr {
 	values := make([]ir.Expr, 0, len(shape.Fields))
+	var widenedTypes []ir.Type
+	destr := isDestructuringSource(node)
 	for _, element := range node.AsArrayLiteralExpression().Elements.Nodes {
 		parts := l.argumentValues(element) // a spread tuple passes its elements (D-057)
 		if parts == nil {
@@ -109,12 +111,33 @@ func (l *lowerer) tupleLiteral(node *ast.Node, shape *ir.Class) ir.Expr {
 				l.notSupportedYet(element, "spreading an array into a tuple is")
 				return nil
 			}
-			value := l.convert(part, shape.Fields[len(values)].Type, element)
+			target := shape.Fields[len(values)].Type
+			if destr && isUnion(part.Type()) && part.Type() != target && targetHoldsType(part.Type(), target) {
+				if widenedTypes == nil {
+					widenedTypes = make([]ir.Type, len(shape.Fields))
+					for i, f := range shape.Fields {
+						widenedTypes[i] = f.Type
+					}
+				}
+				widenedTypes[len(values)] = part.Type()
+				values = append(values, part)
+				continue
+			}
+			value := l.convert(part, target, element)
 			if value == nil {
 				return nil
 			}
 			values = append(values, value)
 		}
+	}
+	if widenedTypes != nil {
+		required := 0
+		for _, f := range shape.Fields {
+			if !f.Optional {
+				required++
+			}
+		}
+		shape = l.tupleWithOptional(widenedTypes, required)
 	}
 	for _, field := range shape.Fields[len(values):] {
 		values = append(values, &ir.Absent{T: field.Type}) // an optional element left out

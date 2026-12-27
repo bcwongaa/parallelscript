@@ -112,6 +112,9 @@ func (l *lowerer) arrayLiteralOf(node *ast.Node, array *ir.Array) ir.Expr {
 		return l.spreadArray(elements, array)
 	}
 	elems := make([]ir.Expr, len(elements))
+	destr := isDestructuringSource(node)
+	elemType := array.Elem
+	widened := false
 	for i, element := range elements {
 		switch element.Kind {
 		case ast.KindOmittedExpression:
@@ -122,7 +125,25 @@ func (l *lowerer) arrayLiteralOf(node *ast.Node, array *ir.Array) ir.Expr {
 		if elem == nil {
 			return nil
 		}
-		if elems[i] = l.convert(elem, array.Elem, element); elems[i] == nil {
+		if destr && isUnion(elem.Type()) && elem.Type() != elemType && (targetHoldsType(elem.Type(), elemType) || l.widenedIR[elem]) {
+			var extra []ir.Type
+			for _, m := range elem.Type().(*ir.Union).Members {
+				if !holdsMember(elemType, m) {
+					extra = append(extra, m)
+				}
+			}
+			if len(extra) > 0 {
+				elemType = l.unionWith(elemType, extra)
+				widened = true
+			}
+		}
+		elems[i] = elem
+	}
+	if widened {
+		array = l.arrayOf(elemType)
+	}
+	for i, element := range elements {
+		if elems[i] = l.convert(elems[i], array.Elem, element); elems[i] == nil {
 			return nil
 		}
 	}

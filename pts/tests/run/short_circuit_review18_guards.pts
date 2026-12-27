@@ -1,0 +1,294 @@
+// no-diff: SPEC §3.4 / D-094 runtime TypeError guards for H19c Review-18 Finding 1 & 2:
+// (1a) Variadic rest-tuple destructuring with array spread ([...empty, W]) across fn/arr/map/tuple,
+//      second slot, unannotated copy, smaller union, !, closure, async, generator, and Sub[] subtype guard.
+// (1b) Nested rest-pattern destructuring ([...[, r = null]]) with zero RHS spreads across fn/arr/map/tuple,
+//      second offset, smaller union, !, unannotated copy, closure, async, generator, Sub[] & Set<Sub> guards.
+// (2)  Loose-local rest-tuple bindings (Sub[], Map<string, Sub>, Set<Sub>) must throw D-094 AsIs TypeError,
+//      never silently copy containers on every read.
+// (IR) Extra checkWidenedUnions IR-completeness guards: ArrayConcat/ArrayWith/ArraySlice/ArraySpread
+//      and destructuring assignment with spread/rest.
+
+class B { constructor(public b: string) {} }
+class Base { constructor(public name: string) {} }
+class Sub extends Base { constructor(name: string, public extra: string) { super(name); } }
+
+function catchErr(label: string, f: () => void): string {
+  try {
+    f();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) return label + ":TypeError";
+    return label + ":OTHER";
+  }
+}
+
+async function catchAsyncErr(label: string, f: () => Promise<void>): Promise<string> {
+  try {
+    await f();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) return label + ":TypeError";
+    return label + ":OTHER";
+  }
+}
+
+function callMaybe(f: (() => number) | null): number {
+  return f !== null ? f() : -1;
+}
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+  const fns: (() => number)[] = [];
+  const uFn = fns[0];
+  const arrs: number[][] = [];
+  const uArr = arrs[0];
+  const maps: Map<string, number>[] = [];
+  const uMap = maps[0];
+  const tups4: [number, number, number, string][] = [];
+  const uTup4 = tups4[0];
+  const baseArrs: Base[][] = [];
+  const uBaseArr = baseArrs[0];
+  const baseMaps: Map<string, Base>[] = [];
+  const uBaseMap = baseMaps[0];
+  const baseSets: Set<Base>[] = [];
+  const uBaseSet = baseSets[0];
+  const flag = Math.random() < 2;
+  const empty: never[] = [];
+
+  // Finding 1a: ArraySpread + ArrayElementOrUndefined
+  out.push(catchErr("1a-fn", () => {
+    const [r = null]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [...empty, (uFn || new B("boom")) ?? null] : [null];
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1a-arr-push", () => {
+    const [r = null]: [(number[] | B | null)?, ...(number[] | B | null)[]] =
+      flag ? [...empty, (uArr || new B("boom")) ?? null] : [null];
+    if (r !== null) r.push(123);
+  }));
+  out.push(catchErr("1a-map-get", () => {
+    const [r = null]: [(Map<string, number> | B | null)?, ...(Map<string, number> | B | null)[]] =
+      flag ? [...empty, (uMap || new B("boom")) ?? null] : [null];
+    if (r !== null) r.get("k");
+  }));
+  out.push(catchErr("1a-tuple-oob", () => {
+    const [r = null]: [([number, number, number, string] | [string] | null)?, ...([number, number, number, string] | [string] | null)[]] =
+      flag ? [...empty, (uTup4 || (["boom"] as [string])) ?? null] : [null];
+    if (r !== null) console.log(r[3].length);
+  }));
+  out.push(catchErr("1a-second-slot", () => {
+    const [, r = null]: [((() => number) | B | null)?, ((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [null, ...empty, (uFn || new B("boom")) ?? null] : [null, null];
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1a-unannot-copy", () => {
+    const [r = null]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [...empty, (uFn || new B("boom")) ?? null] : [null];
+    const c = r;
+    if (c !== null) c();
+  }));
+  out.push(catchErr("1a-smaller-union", () => {
+    const [r = null]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [...empty, (uFn || new B("boom")) ?? null] : [null];
+    callMaybe(r);
+  }));
+  out.push(catchErr("1a-bang", () => {
+    const [r = null]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [...empty, (uFn || new B("boom")) ?? null] : [null];
+    r!();
+  }));
+  out.push(catchErr("1a-closure", () => {
+    const [r = null]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [...empty, (uFn || new B("boom")) ?? null] : [null];
+    const runCaptured = (): number => r !== null ? r() : 0;
+    runCaptured();
+  }));
+  out.push(await catchAsyncErr("1a-async", async () => {
+    const [r = null]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [...empty, (uFn || new B("boom")) ?? null] : [null];
+    await Promise.resolve(0);
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1a-gen", () => {
+    function* gen(): Generator<number, void, unknown> {
+      const [r = null]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+        flag ? [...empty, (uFn || new B("boom")) ?? null] : [null];
+      yield 1;
+      if (r !== null) yield r();
+    }
+    const g = gen();
+    g.next();
+    g.next();
+  }));
+  out.push(catchErr("1a-sub-arr-oob", () => {
+    const kept: Sub[] = [new Sub("s", "ok")];
+    const [r = null]: [(Base[] | Sub[] | null)?, ...(Base[] | Sub[] | null)[]] =
+      flag ? [...empty, (uBaseArr || kept) ?? null] : [null];
+    if (r !== null) {
+      r.push(new Base("p"));
+      console.log(kept[1].extra.length);
+    }
+  }));
+
+  // Finding 1b: ArraySlice + ArrayCopy + ArrayElementOrUndefined (zero RHS spreads)
+  out.push(catchErr("1b-fn", () => {
+    const [...[, r = null]]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [null, (uFn || new B("boom")) ?? null] : [null, null];
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1b-arr-push", () => {
+    const [...[, r = null]]: [(number[] | B | null)?, ...(number[] | B | null)[]] =
+      flag ? [null, (uArr || new B("boom")) ?? null] : [null, null];
+    if (r !== null) r.push(123);
+  }));
+  out.push(catchErr("1b-map-get", () => {
+    const [...[, r = null]]: [(Map<string, number> | B | null)?, ...(Map<string, number> | B | null)[]] =
+      flag ? [null, (uMap || new B("boom")) ?? null] : [null, null];
+    if (r !== null) r.get("k");
+  }));
+  out.push(catchErr("1b-tuple-oob", () => {
+    const [...[, r = null]]: [([number, number, number, string] | [string] | null)?, ...([number, number, number, string] | [string] | null)[]] =
+      flag ? [null, (uTup4 || (["boom"] as [string])) ?? null] : [null, null];
+    if (r !== null) console.log(r[3].length);
+  }));
+  out.push(catchErr("1b-second-offset", () => {
+    const [, ...[, r = null]]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [null, null, (uFn || new B("boom")) ?? null] : [null, null, null];
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1b-smaller-union", () => {
+    const [...[, r = null]]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [null, (uFn || new B("boom")) ?? null] : [null, null];
+    callMaybe(r);
+  }));
+  out.push(catchErr("1b-bang", () => {
+    const [...[, r = null]]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [null, (uFn || new B("boom")) ?? null] : [null, null];
+    r!();
+  }));
+  out.push(catchErr("1b-unannot-copy", () => {
+    const [...[, r = null]]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [null, (uFn || new B("boom")) ?? null] : [null, null];
+    const c = r;
+    if (c !== null) c();
+  }));
+  out.push(catchErr("1b-closure", () => {
+    const [...[, r = null]]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [null, (uFn || new B("boom")) ?? null] : [null, null];
+    const runCaptured = (): number => r !== null ? r() : 0;
+    runCaptured();
+  }));
+  out.push(await catchAsyncErr("1b-async", async () => {
+    const [...[, r = null]]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [null, (uFn || new B("boom")) ?? null] : [null, null];
+    await Promise.resolve(0);
+    if (r !== null) r();
+  }));
+  out.push(catchErr("1b-gen", () => {
+    function* gen(): Generator<number, void, unknown> {
+      const [...[, r = null]]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+        flag ? [null, (uFn || new B("boom")) ?? null] : [null, null];
+      yield 1;
+      if (r !== null) yield r();
+    }
+    const g = gen();
+    g.next();
+    g.next();
+  }));
+  out.push(catchErr("1b-sub-arr-oob", () => {
+    const kept: Sub[] = [new Sub("s", "ok")];
+    const [...[, r = null]]: [(Base[] | Sub[] | null)?, ...(Base[] | Sub[] | null)[]] =
+      flag ? [null, (uBaseArr || kept) ?? null] : [null, null];
+    if (r !== null) {
+      r.push(new Base("p"));
+      console.log(kept[1].extra.length);
+    }
+  }));
+  out.push(catchErr("1b-sub-set-oob", () => {
+    const kept: Set<Sub> = new Set([new Sub("s", "ok")]);
+    const [...[, r = null]]: [(Set<Base> | Set<Sub> | null)?, ...(Set<Base> | Set<Sub> | null)[]] =
+      flag ? [null, (uBaseSet || kept) ?? null] : [null, null];
+    if (r !== null) {
+      r.add(new Base("p"));
+      for (const x of kept) console.log(x.extra.length);
+    }
+  }));
+
+  // Finding 2: D-094 loose-local rest-tuple AsIs guards (no silent copy!)
+  out.push(catchErr("2-spread-sub-arr", () => {
+    const kept: Sub[] = [new Sub("s", "ok")];
+    const [r]: [(Base[] | Sub[] | null)?, ...(Base[] | Sub[] | null)[]] =
+      flag ? [...empty, (uBaseArr || kept) ?? null] : [null];
+    if (r !== null && r !== undefined) {
+      r.push(new Base("p"));
+    }
+  }));
+  out.push(catchErr("2-spread-sub-map", () => {
+    const kept: Map<string, Sub> = new Map([["a", new Sub("s", "ok")]]);
+    const [r]: [(Map<string, Base> | Map<string, Sub> | null)?, ...(Map<string, Base> | Map<string, Sub> | null)[]] =
+      flag ? [...empty, (uBaseMap || kept) ?? null] : [null];
+    if (r !== null && r !== undefined) {
+      r.set("b", new Base("p"));
+    }
+  }));
+  out.push(catchErr("2-slice-sub-arr", () => {
+    const kept: Sub[] = [new Sub("s", "ok")];
+    const [...[, r]]: [(Base[] | Sub[] | null)?, ...(Base[] | Sub[] | null)[]] =
+      flag ? [null, (uBaseArr || kept) ?? null] : [null, null];
+    if (r !== null && r !== undefined) {
+      r.push(new Base("p"));
+    }
+  }));
+  out.push(catchErr("2-slice-sub-map", () => {
+    const kept: Map<string, Sub> = new Map([["a", new Sub("s", "ok")]]);
+    const [...[, r]]: [(Map<string, Base> | Map<string, Sub> | null)?, ...(Map<string, Base> | Map<string, Sub> | null)[]] =
+      flag ? [null, (uBaseMap || kept) ?? null] : [null, null];
+    if (r !== null && r !== undefined) {
+      r.set("b", new Base("p"));
+    }
+  }));
+  out.push(catchErr("2-slice-sub-set", () => {
+    const kept: Set<Sub> = new Set([new Sub("s", "ok")]);
+    const [...[, r]]: [(Set<Base> | Set<Sub> | null)?, ...(Set<Base> | Set<Sub> | null)[]] =
+      flag ? [null, (uBaseSet || kept) ?? null] : [null, null];
+    if (r !== null && r !== undefined) {
+      r.add(new Base("p"));
+    }
+  }));
+
+  // Additional IR completeness guards for checkWidenedUnions
+  out.push(catchErr("ir-nested-spread-chain", () => {
+    const [r2 = null]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [...empty, (uFn || new B("boom")) ?? null] : [null];
+    const [r3 = null]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [r2] : [null];
+    if (r3 !== null) r3();
+  }));
+  out.push(catchErr("ir-slice-copy-chain", () => {
+    const [...[, ...[, r = null]]]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+      flag ? [null, null, (uFn || new B("boom")) ?? null] : [null, null, null];
+    if (r !== null) r();
+  }));
+  out.push(catchErr("ir-destr-assign-nested-rest", () => {
+    let r: (() => number) | B | null = () => 1;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      const [...[, v = null]]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+        flag ? [null, (uFn || new B("boom")) ?? null] : [null, null];
+      r = v;
+    }
+  }));
+  out.push(catchErr("ir-destr-assign-spread-loop", () => {
+    let r: (() => number) | B | null = () => 1;
+    for (let i = 0; i < 2; i++) {
+      if (i === 1 && r !== null) r();
+      const [v = null]: [((() => number) | B | null)?, ...((() => number) | B | null)[]] =
+        flag ? [...empty, (uFn || new B("boom")) ?? null] : [null];
+      r = v;
+    }
+  }));
+
+  for (const line of out) console.log(line);
+}
+
+run();

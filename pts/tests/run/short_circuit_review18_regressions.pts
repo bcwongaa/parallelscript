@@ -1,0 +1,144 @@
+// Review-18 Finding 3 regressions (Node-compared):
+// - (3a) Non-null ! on left of || / ?? (sync & hoisted, conditional, &&, bare r!, falsy & truthy string)
+// - (3b) && left-widened values inside ! and ?? (sync & hoisted, annotated & unannotated, "", 0, false, stale box.v)
+// - (3c) Widened assignment on left of || (`(r = uA || "hi") || new A(1)`, `(r = uA || new B("x")) || new A(1)`)
+// - (3d) Stale-narrowed `box.v && new A(2)` inside destructuring RHS literals (assignment & declaration, array & object)
+// - (3e) Valid strict-TS reads of rest-slice / rest-spread destructuring bindings
+
+class A { constructor(public a: number) {} }
+class B { constructor(public b: string) {} }
+
+function fmtAB(v: A | B): string {
+  return v instanceof A ? "A:" + v.a : "B:" + v.b;
+}
+function fmtABBool(v: A | B | boolean): string {
+  if (typeof v === "boolean") return "bool:" + v;
+  return v instanceof A ? "A:" + v.a : "B:" + v.b;
+}
+function fmtAStr(v: A | string): string {
+  return typeof v === "string" ? "S:" + v + ":" + v.length : "A:" + v.a;
+}
+function fmtANum(v: A | number): string {
+  return typeof v === "number" ? "N:" + v : "A:" + v.a;
+}
+function fmtABool(v: A | boolean): string {
+  return typeof v === "boolean" ? "B:" + v : "A:" + v.a;
+}
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+  const as_: A[] = [];
+  const uA = as_[0];
+  const flag = Math.random() < 2;
+  const getNull = async (): Promise<null> => null;
+  const getA = async (n: number): Promise<A> => new A(n);
+
+  // Finding 3a: ! on left of || and ?? (sync & hoisted)
+  {
+    let r1: A | B | "" | null = null;
+    if (flag) r1 = (uA || new B("x")) ?? null;
+    const z1: A | B = (flag ? r1 : null)! || new A(1);
+    const z2: A | B = r1! || new A(1);
+
+    const r2: A | B | null = (uA || new B("x")) ?? null;
+    const z3: A | B = (flag ? r2 : null)! || new A(1);
+    const z4: A | B = (flag ? r2 : null)! ?? new A(1);
+    const z5: A | B = (flag ? r2 : await getNull())! || await getA(1);
+    const z6: A | B = (flag ? r2 : await getNull())! ?? await getA(1);
+    const z7: A | B = (flag && r2)! || new A(1);
+    const z8: A | B | boolean = (flag && r2)! ?? new A(1);
+
+    const r3: A | string | null = (uA || "hi") ?? null;
+    const z9: A | string = (flag ? r3 : null)! || new A(1);
+
+    out.push("3a:" + [
+      fmtAB(z1), fmtAB(z2), fmtAB(z3), fmtAB(z4),
+      fmtAB(z5), fmtAB(z6), fmtAB(z7), fmtABBool(z8), fmtAStr(z9),
+    ].join("|"));
+  }
+
+  // Finding 3b: && left-widened values inside ! and ?? (sync & hoisted)
+  {
+    const rfStr: A | "" | null = (uA || "") ?? null;
+    const z1: A | "" = (rfStr && new A(1))!;
+    const z2: A | "" = (flag ? (rfStr && new A(1)) : null)!;
+    const z3 = (rfStr && new A(1))!;
+    const z4: A | "" = (rfStr && new A(1)) ?? new A(2);
+    const z5: A | "" = (rfStr && new A(1)) ?? await getA(2);
+    const z6: A | "" = (rfStr && await getA(1)) ?? new A(2);
+
+    const rfNum: A | 0 | null = (uA || 0) ?? null;
+    const z7: A | 0 = (rfNum && new A(1))!;
+
+    const rfBool: A | false | null = (uA || false) ?? null;
+    const z8: A | false = (rfBool && new A(1))!;
+
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let z9: A | string = new A(9);
+    let z10: A | string = new A(9);
+    if (Array.isArray(box.v)) {
+      swap();
+      z9 = (flag ? (box.v && new A(2)) : null)!;
+      z10 = (box.v && new A(2)) ?? new A(3);
+    }
+
+    out.push("3b:" + [
+      fmtAStr(z1), fmtAStr(z2), fmtAStr(z3), fmtAStr(z4),
+      fmtAStr(z5), fmtAStr(z6), fmtANum(z7), fmtABool(z8),
+      fmtAStr(z9), fmtAStr(z10),
+    ].join("|"));
+  }
+
+  // Finding 3c: widened assignment on left of ||
+  {
+    let r1: A | string = "";
+    const z1: A | string = (r1 = uA || "hi") || new A(1);
+    let r2: A | B = new A(0);
+    const z2: A | B = (r2 = uA || new B("x")) || new A(1);
+    out.push("3c:" + [fmtAStr(z1), fmtAB(z2), fmtAB(r2)].join("|"));
+  }
+
+  // Finding 3d: stale-narrowed box.v && new A(2) inside destructuring RHS literals
+  {
+    const box: { v: number[] | string } = { v: [1] };
+    const swap = (): void => { box.v = ""; };
+    let rArr: A | string = new A(1);
+    let rObj: A | string = new A(1);
+    const parts: string[] = [];
+    if (Array.isArray(box.v)) {
+      swap();
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) parts.push(fmtAStr(rArr));
+        [rArr] = [box.v && new A(2)];
+      }
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) parts.push(fmtAStr(rObj));
+        ({ r: rObj } = { r: box.v && new A(2) });
+      }
+      const [dArr]: [A | string] = [box.v && new A(2)];
+      const { r: dObj }: { r: A | string } = { r: box.v && new A(2) };
+      parts.push(fmtAStr(dArr));
+      parts.push(fmtAStr(dObj));
+    }
+    out.push("3d:" + parts.join("|"));
+  }
+
+  // Finding 3e: valid strict-TS reads of rest-slice / rest-spread destructuring bindings
+  {
+    const empty: (A | B | null)[] = [];
+    const [...[, rSlice = null]]: [(A | B | null)?, ...(A | B | null)[]] =
+      flag ? [null, (uA || new B("rs")) ?? null] : [null, null];
+    const [rSpread = null]: [(A | B | null)?, ...(A | B | null)[]] =
+      flag ? [...empty, (uA || new B("sp")) ?? null] : [null];
+    const z1: A | B = (flag ? rSlice : null)!;
+    const z2: A | B = (flag ? rSpread : null)!;
+    const z3: A | B = (flag ? rSlice : null) || new A(1);
+    const z4: A | B = (flag ? rSpread : null) || new A(1);
+    out.push("3e:" + [fmtAB(z1), fmtAB(z2), fmtAB(z3), fmtAB(z4)].join("|"));
+  }
+
+  for (const line of out) console.log(line);
+}
+
+run();
