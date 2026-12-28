@@ -1,0 +1,195 @@
+// Nullish coalescing with empty array `[]`, fresh array literals, and `new Map()`/`new Set()`
+// on nullable (`T[] | null`) and non-nullish element/record reads (`arr[0]`, `rec[k]`), both
+// synchronous and hoisted across `await`/`yield`, when tainted by widened short-circuit values.
+
+class Item {
+  name: string;
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+class SubItem extends Item {
+  extra: string;
+  constructor(name: string, extra: string) {
+    super(name);
+    this.extra = extra;
+  }
+}
+
+class Holder {
+  // Widened nullable field (analog of Request.#body in pts:http) ensures Holder is tainted
+  // by checkWidenedUnions whenever Holder interacts with other values.
+  body: string | null = null;
+  dependents: Item[] | null = null;
+  either: Item[] | string | null = null;
+  arrs: Item[][] = [];
+  rec: Record<string, Item[]> = {};
+  uArrs: (Item[] | string)[] = [];
+  maps: Map<string, number>[] = [];
+  sets: Set<string>[] = [];
+
+  constructor(parts: string[], flag: boolean) {
+    this.body = flag ? null : parts[2];
+  }
+
+  follow(item: Item): number {
+    const deps = this.dependents ?? [];
+    deps.push(item);
+    this.dependents = deps;
+    return deps.length;
+  }
+
+  drain(): number {
+    const deps = this.dependents;
+    this.dependents = null;
+    const out = deps ?? [];
+    return out.length;
+  }
+
+  followCondEmpty(item: Item, cond: boolean): number {
+    const deps = this.dependents ?? (cond ? [] : []);
+    deps.push(item);
+    this.dependents = deps;
+    return deps.length;
+  }
+
+  followFreshSub(item: Item): string {
+    const deps = this.dependents ?? [new SubItem("sub", "e")];
+    deps.push(item);
+    this.dependents = deps;
+    return deps.map((x) => x.name).join(",");
+  }
+
+  eitherFallback(item: Item): string {
+    const v = this.either ?? [];
+    if (typeof v === "string") return "S:" + v;
+    v.push(item);
+    return "A:" + v.map((x) => x.name).join(",");
+  }
+
+  async followHoisted(item: Item, tick: () => Promise<number>): Promise<number> {
+    const deps = this.dependents ?? (await tick(), []);
+    deps.push(item);
+    this.dependents = deps;
+    return deps.length;
+  }
+
+  *followGen(item: Item): Generator<number, number, void> {
+    const deps = this.dependents ?? ((yield 1), []);
+    deps.push(item);
+    this.dependents = deps;
+    return deps.length;
+  }
+}
+
+async function run(): Promise<void> {
+  const parts: string[] = ["a", "b", "c"];
+  const flag = Math.random() < 0; // false at runtime, unknown statically
+  const h = new Holder(parts, flag);
+
+  // 1. T[] | null ?? [] on tainted class field (null then non-null aliasing)
+  console.log("follow1:", h.follow(new Item("a")));
+  console.log("follow2:", h.follow(new Item("b")));
+  console.log("drain1:", h.drain());
+  console.log("drain2:", h.drain());
+
+  // 2. T[] | null ?? (cond ? [] : [])
+  console.log("condEmpty1:", h.followCondEmpty(new Item("c"), true));
+  console.log("condEmpty2:", h.followCondEmpty(new Item("d"), false));
+  h.drain();
+
+  // 3. T[] | null ?? [new SubItem(...)] (fresh subclass literal)
+  console.log("freshSub1:", h.followFreshSub(new Item("e")));
+  console.log("freshSub2:", h.followFreshSub(new Item("f")));
+  h.drain();
+
+  // 4. (T[] | string | null) ?? []
+  console.log("eitherNull:", h.eitherFallback(new Item("g")));
+  h.either = "hello";
+  console.log("eitherStr:", h.eitherFallback(new Item("h")));
+  const existingEither: Item[] = [new Item("orig")];
+  h.either = existingEither;
+  console.log("eitherArr:", h.eitherFallback(new Item("i")), "alias:", existingEither.length);
+
+  // 5. Hoisted await and yield T[] | null ?? (await/yield, [])
+  let ticks = 0;
+  const tick = async (): Promise<number> => ++ticks;
+  console.log("hoisted1:", await h.followHoisted(new Item("j"), tick), "ticks:", ticks);
+  console.log("hoisted2:", await h.followHoisted(new Item("k"), tick), "ticks:", ticks);
+  h.drain();
+
+  const g1 = h.followGen(new Item("m"));
+  const s1 = g1.next();
+  const s2 = g1.next();
+  const g2 = h.followGen(new Item("n"));
+  const s3 = g2.next();
+  console.log("gen:", s1.done, s1.value, s2.done, s2.value, s3.done, s3.value);
+
+  // 6. Non-nullish array element `h.arrs[i] ?? []` and hoisted `h.arrs[i] ?? (await tick(), [])`
+  const a0 = h.arrs[0] ?? [];
+  a0.push(new Item("x1"));
+  h.arrs.push(a0);
+  const a1 = h.arrs[0] ?? [];
+  a1.push(new Item("x2"));
+  console.log("arrElem:", a0.length, a1.length, h.arrs[0].length);
+
+  const aHoistMiss = h.arrs[5] ?? (await tick(), []);
+  aHoistMiss.push(new Item("hm"));
+  const aHoistHit = h.arrs[0] ?? (await tick(), []);
+  aHoistHit.push(new Item("hh"));
+  console.log("arrElemHoist:", aHoistMiss.length, aHoistHit.length, h.arrs[0].length, "ticks:", ticks);
+
+  // 7. Non-nullish record element `h.rec[k] ?? []`
+  const r0 = h.rec["k"] ?? [];
+  r0.push(new Item("r1"));
+  h.rec["k"] = r0;
+  const r1 = h.rec["k"] ?? [];
+  r1.push(new Item("r2"));
+  console.log("recElem:", r0.length, r1.length, h.rec["k"].length);
+
+  // 8. Non-nullish array element with union containing one array member `(Item[] | string)[]`
+  const u0 = h.uArrs[0] ?? [];
+  if (typeof u0 !== "string") {
+    u0.push(new Item("u1"));
+    console.log("unionArrElemMiss:", u0.length);
+  }
+  h.uArrs.push("kept");
+  const u1 = h.uArrs[0] ?? [];
+  console.log("unionArrElemHit:", typeof u1 === "string" ? u1 : "arr");
+
+  // 9. Non-nullish array element with fresh subclass array `h.arrs[9] ?? [new SubItem(...)]`
+  const subMiss = h.arrs[9] ?? [new SubItem("sm", "e")];
+  subMiss.push(new Item("sm2"));
+  console.log("arrElemFreshSub:", subMiss.map((x) => x.name).join(","));
+
+  // 10. Non-nullish array element with `cond ? [] : []`
+  const condMiss = h.arrs[9] ?? (flag ? [] : []);
+  condMiss.push(new Item("cm"));
+  console.log("arrElemCondEmpty:", condMiss.length);
+
+  // 11. Non-nullish array/record element with `new Map()` and `new Set()`
+  const m0: Map<string, number> = h.maps[0] ?? new Map();
+  m0.set("a", 1);
+  h.maps.push(m0);
+  const m1: Map<string, number> = h.maps[0] ?? new Map();
+  m1.set("b", 2);
+  console.log("mapElem:", m0.size, m1.size, h.maps[0].size);
+
+  const mHoist: Map<string, number> = h.maps[5] ?? (await tick(), new Map());
+  mHoist.set("c", 3);
+  console.log("mapElemHoist:", mHoist.size, "ticks:", ticks);
+
+  const st0: Set<string> = h.sets[0] ?? new Set();
+  st0.add("p");
+  h.sets.push(st0);
+  const st1: Set<string> = h.sets[0] ?? new Set();
+  st1.add("q");
+  console.log("setElem:", st0.size, st1.size, h.sets[0].size);
+
+  // 12. Tainted `??= []`
+  h.drain();
+  (h.dependents ??= []).push(new Item("assign"));
+  console.log("assignEmpty:", h.dependents.length);
+}
+
+run();

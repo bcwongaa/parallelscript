@@ -318,13 +318,16 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 		return append(append(stmts, keptLeft...), &ir.LocalDecl{At: at, Local: chosen}, &ir.If{At: at, Cond: test, Then: then, Else: otherwise}), true
 	}
 	required := l.typeAt(node)
+	if op == ast.KindQuestionQuestionToken && l.untypedCollectionContext(rightValue(expr.Right)) != nil {
+		required = l.checker.GetNonNullableType(l.typeAt(expr.Left))
+	}
 	wide := required
 	// tsc types `digits[i] ?? "none"` or a loose local's `a ?? "none"` as the left's type
-	// when it isn't optional. The value may still be missing, so the right's type is part
+	// when it isn't nullish. The value may still be missing, so the right's type is part
 	// of the value, as nullishCoalescing widens it, and a context that wants the narrower
 	// type checks.
-	if op == ast.KindQuestionQuestionToken && isDynamic(left.Type()) && !mayHoldUndefined(l.typeAt(expr.Left)) {
-		wide = l.checker.GetUnionType([]*checker.Type{wide, l.typeAt(expr.Right)})
+	if op == ast.KindQuestionQuestionToken && isDynamic(left.Type()) {
+		wide = l.nullishFallbackType(node, expr.Left, expr.Right, required)
 	}
 	t := l.irType(wide, node)
 	if t == nil {
@@ -375,6 +378,14 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	} else if l.isNewNullableArrayIR(left, nil, nil) && l.isNewNullableArrayIR(thenExpr, nil, nil) {
 		l.hoistedFresh[chosen] = true
 	}
+	skipNarrow := op == ast.KindQuestionQuestionToken && (widened || l.hasWidenedValue(expr.Left) || l.hasWidenedValue(expr.Right)) && l.orContextAccepts(node, t)
+	if wide != required && !l.takesUndefined(node) && !skipNarrow {
+		if requiredType := l.irTypeOrNone(required, node); l.freshRightArrayConvertsTo(thenExpr, expr.Right, required, requiredType) {
+			if thenExpr = l.convert(thenExpr, requiredType, expr.Right); thenExpr == nil {
+				return nil, false
+			}
+		}
+	}
 	then, ok := l.assignHoistedBranch(thenStmts, thenExpr, expr.Right, chosen)
 	if !ok {
 		return nil, false
@@ -387,7 +398,6 @@ func (l *lowerer) hoistShortCircuit(node *ast.Node) ([]ir.Stmt, bool) {
 	value := chosen
 	var narrowed *ir.Local
 	var conv ir.Expr
-	skipNarrow := op == ast.KindQuestionQuestionToken && (widened || l.hasWidenedValue(expr.Left) || l.hasWidenedValue(expr.Right)) && l.orContextAccepts(node, t)
 	if wide != required && !l.takesUndefined(node) && !skipNarrow {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != t {
 			narrowed = l.newLocal("chosen", requiredType)

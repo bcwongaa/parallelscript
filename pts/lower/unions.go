@@ -2457,15 +2457,11 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		return &ir.Conditional{Cond: &ir.IsNullish{X: x}, Then: discard(y, &ir.UndefinedConst{}), Else: &ir.UndefinedConst{}}
 	}
 	t := l.typeAt(node)
-	if l.untypedCollectionContext(ast.SkipParentheses(expr.Right)) != nil {
+	if l.untypedCollectionContext(rightValue(expr.Right)) != nil {
 		t = l.checker.GetNonNullableType(l.typeAt(expr.Left)) // `m.get(k) ?? new Map()` is a Map<any, any> to tsc
 	}
 	required := t
-	if !mayHoldUndefined(l.typeAt(expr.Left)) {
-		// tsc took x to be never undefined, so its result has x's type, though x may be an
-		// element that isn't there (`sorted[1]?.amount ?? "none"`): y's type is added.
-		t = l.checker.GetUnionType([]*checker.Type{t, l.typeAt(expr.Right)})
-	}
+	t = l.nullishFallbackType(node, expr.Left, expr.Right, required)
 	result := l.irType(t, node)
 	if x.Type() == ir.Value && result != nil && l.isInstanceOwnFunction(node) { // also `fn | undefined` (R11-F1)
 		result = ir.Value // `c.maybe ?? c.list[1]`: the instance's own functions, as they are (R10-F2)
@@ -2478,6 +2474,14 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 	result, widenedLeft := l.widenFromChild(node, expr.Left, x.Type(), result, true)
 	result, widenedRight := l.widenFromChild(node, expr.Right, y.Type(), result, false)
 	widened := widenedLeft || widenedRight
+	skipNarrow := (widened || l.hasWidenedValue(expr.Left) || l.hasWidenedValue(expr.Right)) && l.orContextAccepts(node, result)
+	if t != required && !l.takesUndefined(node) && !skipNarrow {
+		if requiredType := l.irTypeOrNone(required, node); l.freshRightArrayConvertsTo(y, expr.Right, required, requiredType) {
+			if y = l.convert(y, requiredType, expr.Right); y == nil {
+				return nil
+			}
+		}
+	}
 	if y = l.convert(y, result, expr.Right); y == nil {
 		return nil
 	}
@@ -2500,7 +2504,6 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 		return nil
 	}
 	coalesced := &ir.Bind{Local: tmp, Value: x, In: &ir.Conditional{Cond: &ir.IsNullish{X: ref}, Then: y, Else: value}}
-	skipNarrow := (widened || l.hasWidenedValue(expr.Left) || l.hasWidenedValue(expr.Right)) && l.orContextAccepts(node, result)
 	if t != required && !l.takesUndefined(node) && !skipNarrow {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != result {
 			if isUnion(coalesced.Type()) || !l.isDynamicSource(expr.Left) {
@@ -2511,6 +2514,68 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 	}
 	l.recordWidened(coalesced, l.irTypeOrNone(required, node))
 	return coalesced
+}
+
+func (l *lowerer) isNeverArrayType(t *checker.Type) bool {
+	if t == nil || !l.checker.IsArrayType(t) {
+		return false
+	}
+	elem := l.checker.GetElementTypeOfArrayType(t)
+	return elem != nil && elem.Flags()&checker.TypeFlagsNever != 0
+}
+
+// emptyArrayFits reports whether an empty array (`never[]`) converts directly to target
+// without introducing a `value[]` union member.
+func (l *lowerer) emptyArrayFits(target ir.Type) bool {
+	if isArray(target) {
+		return true
+	}
+	if u, ok := target.(*ir.Union); ok {
+		return l.memberFor(ir.ValueArray, u) != nil
+	}
+	return false
+}
+
+// nullishFallbackType returns the checker type for `left ?? right` before narrowing back
+// to required. When tsc considers left never nullish (!mayHoldNullish), tsc types `left ??
+// right` as left alone even though an out-of-bounds element or missing record entry may be
+// undefined at run time (`sorted[1]?.amount ?? "none"`), so right's type is added — except
+// when right is an untyped `new Map()`/`new Set()` or a `never[]` empty array that converts
+// directly into required without introducing a `value[]` union member.
+func (l *lowerer) nullishFallbackType(node, left, right *ast.Node, required *checker.Type) *checker.Type {
+	if mayHoldNullish(l.typeAt(left)) {
+		return required
+	}
+	if l.untypedCollectionContext(rightValue(right)) != nil {
+		return required
+	}
+	rightType := l.typeAt(right)
+	if l.isNeverArrayType(rightType) {
+		if reqIR := l.irTypeOrNone(required, node); reqIR != nil && l.emptyArrayFits(reqIR) {
+			return required
+		}
+	}
+	return l.checker.GetUnionType([]*checker.Type{required, rightType})
+}
+
+// freshRightArrayConvertsTo reports whether a fresh fallback array y in a widened
+// non-nullish `left ?? right` that is immediately narrowed back to requiredType can convert
+// directly to requiredType without silently copying nested kept containers (D-094).
+func (l *lowerer) freshRightArrayConvertsTo(y ir.Expr, rightNode *ast.Node, required *checker.Type, requiredType ir.Type) bool {
+	if y == nil || requiredType == nil || y.Type() == requiredType {
+		return false
+	}
+	reqArr, ok := requiredType.(*ir.Array)
+	if !ok || !isArray(y.Type()) {
+		return false
+	}
+	if !l.isNewArray(rightNode) || l.copiesInstanceElements(requiredType, rightNode) {
+		return false
+	}
+	if !l.checker.IsTypeAssignableTo(l.typeAt(rightNode), required) {
+		return false
+	}
+	return cannotHoldArrayOrTuple(reqArr.Elem) && !mayHoldMap(reqArr.Elem)
 }
 
 // unionLogical lowers `x || y` and `x && y` where x is a union, or where the result is

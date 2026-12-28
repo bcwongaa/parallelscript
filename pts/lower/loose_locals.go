@@ -564,6 +564,21 @@ func mayHoldUndefined(t *checker.Type) bool {
 	return t.Flags()&undefined != 0
 }
 
+// mayHoldNullish reports whether a type has null or undefined among its values, or may hold
+// anything. tsc already includes the right operand in `left ?? right` whenever this holds.
+func mayHoldNullish(t *checker.Type) bool {
+	const nullish = checker.TypeFlagsUndefined | checker.TypeFlagsNull | checker.TypeFlagsVoid | checker.TypeFlagsAny | checker.TypeFlagsUnknown
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		for _, member := range t.Types() {
+			if member.Flags()&nullish != 0 {
+				return true
+			}
+		}
+		return false
+	}
+	return t.Flags()&nullish != 0
+}
+
 // placeTakesUndefined reports whether node goes to a place whose type holds undefined: a
 // union with undefined, or any or unknown as the value of a place (`const u: unknown =
 // s[9]`, an `unknown` parameter or result), where an element that isn't there is

@@ -1,0 +1,25 @@
+follow1: 1
+follow2: 2
+drain1: 2
+drain2: 0
+condEmpty1: 1
+condEmpty2: 2
+freshSub1: sub,e
+freshSub2: sub,e,f
+eitherNull: A:g
+eitherStr: S:hello
+eitherArr: A:orig,i alias: 2
+hoisted1: 1 ticks: 1
+hoisted2: 2 ticks: 1
+gen: false 1 true 1 true 2
+arrElem: 2 2 2
+arrElemHoist: 1 3 3 ticks: 2
+recElem: 2 2 2
+unionArrElemMiss: 1
+unionArrElemHit: kept
+arrElemFreshSub: sm,sm2
+arrElemCondEmpty: 1
+mapElem: 2 2 2
+mapElemHoist: 1 ticks: 3
+setElem: 2 2 2
+assignEmpty: 1

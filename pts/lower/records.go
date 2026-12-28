@@ -281,22 +281,30 @@ func (l *lowerer) recordElementFallback(node *ast.Node, element *ast.Node, fallb
 		return &ir.Bind{Local: value, Value: &ir.LeftOut{T: mt.Value}, In: &ir.Conditional{Cond: found, Then: &ir.UndefinedConst{}, Else: discard(fb, &ir.UndefinedConst{})}}
 	}
 	required := l.typeAt(node)
+	if nullish && l.untypedCollectionContext(rightValue(fallback)) != nil {
+		required = l.checker.GetNonNullableType(l.typeAt(element))
+	}
 	t := required
-	if nullish && !mayHoldUndefined(l.typeAt(element)) {
-		// tsc took the element to be there, so `o[k] ?? d` has its type, though the key may
-		// be missing (`names[n] ?? n`): d's type is added, as nullishCoalescing does.
-		t = l.checker.GetUnionType([]*checker.Type{t, l.typeAt(fallback)})
+	if nullish {
+		t = l.nullishFallbackType(node, element, fallback, required)
 	}
 	result := l.irType(t, node)
 	if record == nil || result == nil {
 		return nil
 	}
-	x := l.recordFallback(record, key, nullish, result, node, func(t ir.Type) ir.Expr {
+	x := l.recordFallback(record, key, nullish, result, node, func(rt ir.Type) ir.Expr {
 		value := l.expression(fallback)
 		if value == nil {
 			return nil
 		}
-		return l.convert(value, t, fallback)
+		if t != required && !l.takesUndefined(node) {
+			if requiredType := l.irTypeOrNone(required, node); l.freshRightArrayConvertsTo(value, fallback, required, requiredType) {
+				if value = l.convert(value, requiredType, fallback); value == nil {
+					return nil
+				}
+			}
+		}
+		return l.convert(value, rt, fallback)
 	})
 	if x != nil && t != required && !l.takesUndefined(node) {
 		if requiredType := l.irType(required, node); requiredType != nil && requiredType != result {
