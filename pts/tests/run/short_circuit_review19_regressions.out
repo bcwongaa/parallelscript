@@ -1,0 +1,6 @@
+p1: true 1
+p2-5: B:x B:y B:z B:t
+p6: 2 2
+sat1: 3 3
+sat2: true
+sat3: 1,2 null 0

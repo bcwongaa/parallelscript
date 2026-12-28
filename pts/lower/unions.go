@@ -640,6 +640,103 @@ func (l *lowerer) isTruthTested(node *ast.Node) bool {
 // place, climbing through enclosing short-circuits and conditionals that propagate
 // context-widened falsy members.
 func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
+	return l.directContextualTypeFor(consumer, consumer)
+}
+
+func satisfiesParent(node *ast.Node) *ast.Node {
+	cur := node
+	for cur != nil && cur.Parent != nil {
+		if cur.Parent.Kind == ast.KindParenthesizedExpression {
+			cur = cur.Parent
+			continue
+		}
+		if cur.Parent.Kind == ast.KindSatisfiesExpression && cur.Parent.Expression() == cur {
+			return cur.Parent
+		}
+		return nil
+	}
+	return nil
+}
+
+// mayHoldPromise reports whether checker type t may hold a Promise or PromiseLike value.
+func (l *lowerer) mayHoldPromise(t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	if t.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+		return true
+	}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		for _, member := range t.Types() {
+			if l.mayHoldPromise(member) {
+				return true
+			}
+		}
+		return false
+	}
+	return l.isPromiseType(t)
+}
+
+// contextualIRType maps a checker contextual type to an IR type for short-circuit
+// widening. When contextual is a union containing Promise/PromiseLike members (such as
+// `T | PromiseLike<T>` from Promise resolve/then) alongside non-promise members, and
+// valueNode itself cannot be a promise, strip the promise members so PromiseLike's
+// dynamic representation (ir.Value) does not collapse a typed target T to any.
+func (l *lowerer) contextualIRType(contextual *checker.Type, ctxNode, valueNode *ast.Node) ir.Type {
+	if contextual == nil {
+		return nil
+	}
+	if valueNode == nil {
+		valueNode = ctxNode
+	}
+	if contextual.Flags()&checker.TypeFlagsUnion != 0 && !l.mayHoldPromise(l.typeAt(valueNode)) {
+		var nonPromise []*checker.Type
+		hasPromise := false
+		for _, member := range contextual.Types() {
+			if l.isPromiseType(member) {
+				hasPromise = true
+				continue
+			}
+			nonPromise = append(nonPromise, member)
+		}
+		if hasPromise && len(nonPromise) > 0 {
+			contextual = l.checker.GetUnionType(nonPromise)
+		}
+	}
+	return l.irTypeOrNone(contextual, ctxNode)
+}
+
+// mayCopyContainerElement reports whether converting an element of type srcElem to
+// dstElem via pts_value_convert could silently copy a kept array, tuple, map, set, or
+// record (D-094).
+func mayCopyContainerElement(srcElem, dstElem ir.Type) bool {
+	if srcElem == nil || dstElem == nil || srcElem == dstElem || dstElem == ir.Value {
+		return false
+	}
+	if cannotHoldArrayOrTuple(dstElem) && !mayHoldMap(dstElem) {
+		return false
+	}
+	if srcElem == ir.Value {
+		return true
+	}
+	var members []ir.Type
+	if u, ok := srcElem.(*ir.Union); ok {
+		members = u.Members
+	} else {
+		members = []ir.Type{srcElem}
+	}
+	for _, m := range members {
+		if m == ir.Null || m == ir.Undefined || holdsMember(dstElem, m) {
+			continue
+		}
+		if !cannotHoldArrayOrTuple(m) || mayHoldMap(m) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *lowerer) directContextualTypeFor(consumer, valueNode *ast.Node) ir.Type {
 	parent := consumer.Parent
 	if parent == nil {
 		return nil
@@ -670,7 +767,7 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 			return nil
 		}
 		if sym := parent.Symbol(); sym != nil {
-			return l.irTypeOrNone(l.typeOfSymbol(sym), consumer)
+			return l.contextualIRType(l.typeOfSymbol(sym), consumer, valueNode)
 		}
 	case ast.KindReturnStatement, ast.KindArrowFunction:
 		if l.function != nil && (l.function.Generator || l.function.Async || l.function.AsyncGenerator) {
@@ -678,6 +775,18 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 				return nil
 			}
 			return l.stateMachineReturnType(consumer)
+		}
+		if parent.Kind == ast.KindArrowFunction && parent.Body() != consumer {
+			return nil
+		}
+		if l.function != nil && l.function.Result == ir.Value {
+			if fnNode := l.funcNodes[l.function]; fnNode != nil {
+				if sig := l.checker.GetSignatureFromDeclaration(fnNode); sig != nil {
+					if ret := l.returnTypeOf(sig); ret != nil {
+						return l.contextualIRType(ret, consumer, valueNode)
+					}
+				}
+			}
 		}
 		return l.function.Result
 	case ast.KindYieldExpression:
@@ -687,7 +796,7 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 		if parent.Initializer() != consumer {
 			return nil
 		}
-		return l.irTypeOrNone(l.typeOfSymbol(parent.Symbol()), consumer)
+		return l.contextualIRType(l.typeOfSymbol(parent.Symbol()), consumer, valueNode)
 	case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment:
 		if shorthandDefaultTarget(consumer) == nil {
 			if t := l.destructuringElementTargetType(parent.Parent, parent); t != nil {
@@ -699,6 +808,24 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 		if t := l.destructuringElementTargetType(parent, consumer); t != nil {
 			return t
 		}
+		if outer := l.directContextualTypeFor(valueConsumer(parent), valueNode); outer != nil {
+			if arr, ok := outer.(*ir.Array); ok {
+				if consumer.Kind == ast.KindSpreadElement {
+					return arr
+				}
+				return arr.Elem
+			}
+		}
+		if sat := satisfiesParent(parent); sat != nil {
+			if satT := l.typeAt(sat); satT != nil && l.checker.IsArrayType(satT) && !l.isNeverArrayType(satT) {
+				if consumer.Kind == ast.KindSpreadElement {
+					return l.contextualIRType(satT, consumer, valueNode)
+				}
+				if elem := l.checker.GetElementTypeOfArrayType(satT); elem != nil {
+					return l.contextualIRType(elem, consumer, valueNode)
+				}
+			}
+		}
 		contextual := l.contextualType(parent)
 		if contextual == nil || !checker.IsTupleType(contextual) && !l.checker.IsArrayType(contextual) {
 			return nil
@@ -707,12 +834,12 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 		if parent.Expression() != consumer {
 			return nil
 		}
-		return l.irTypeOrNone(l.typeAt(parent), parent)
+		return l.contextualIRType(l.typeAt(parent), parent, valueNode)
 	case ast.KindNonNullExpression:
 		if parent.Expression() != consumer {
 			return nil
 		}
-		outer := l.directContextualType(valueConsumer(parent))
+		outer := l.directContextualTypeFor(valueConsumer(parent), valueNode)
 		if outer == nil && (flowsIntoNullishOrFallback(parent) || flowsIntoOrFallback(parent)) {
 			outer = l.orContextualType(parent)
 		}
@@ -764,16 +891,16 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 		if !l.callsProgramFunction(parent) && !l.goesToTypeArgument(parent, consumer) {
 			return nil
 		}
-		return l.irTypeOrNone(contextual, consumer)
+		return l.contextualIRType(contextual, consumer, valueNode)
 	case ast.KindConditionalExpression:
 		cond := parent.AsConditionalExpression()
 		if cond.WhenTrue != consumer && cond.WhenFalse != consumer {
 			return nil
 		}
-		if t := l.directContextualType(valueConsumer(parent)); t != nil {
+		if t := l.directContextualTypeFor(valueConsumer(parent), valueNode); t != nil {
 			return t
 		}
-		return l.irTypeOrNone(l.typeAt(parent), parent)
+		return l.contextualIRType(l.typeAt(parent), parent, valueNode)
 	case ast.KindBinaryExpression:
 		b := parent.AsBinaryExpression()
 		switch b.OperatorToken.Kind {
@@ -782,22 +909,22 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 				return nil
 			}
 			if contextual := l.contextualType(consumer); contextual != nil {
-				return l.irTypeOrNone(contextual, consumer)
+				return l.contextualIRType(contextual, consumer, valueNode)
 			}
 			if declared, _ := l.readTypes(b.Left); declared != nil {
 				if l.subst != nil {
 					declared = l.instantiate(declared)
 				}
-				return l.irTypeOrNone(declared, b.Left)
+				return l.contextualIRType(declared, b.Left, valueNode)
 			}
 			return nil
 		case ast.KindAmpersandAmpersandToken:
-			return l.directContextualType(valueConsumer(parent))
+			return l.directContextualTypeFor(valueConsumer(parent), valueNode)
 		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 			if b.Right != consumer {
 				return nil
 			}
-			return l.directContextualType(valueConsumer(parent))
+			return l.directContextualTypeFor(valueConsumer(parent), valueNode)
 		default:
 			return nil
 		}
@@ -808,7 +935,7 @@ func (l *lowerer) directContextualType(consumer *ast.Node) ir.Type {
 	if contextual == nil {
 		return nil
 	}
-	return l.irTypeOrNone(contextual, consumer)
+	return l.contextualIRType(contextual, consumer, valueNode)
 }
 
 // acceptsAllFalsy reports whether node's context accepts any falsy value as it is: left of
@@ -3865,11 +3992,11 @@ func (l *lowerer) orContextualType(node *ast.Node) ir.Type {
 		}
 		break
 	}
-	if t := l.directContextualType(consumer); t != nil {
+	if t := l.directContextualTypeFor(consumer, node); t != nil {
 		return t
 	}
 	if contextual := l.contextualType(consumer); contextual != nil {
-		return l.irTypeOrNone(contextual, consumer)
+		return l.contextualIRType(contextual, consumer, node)
 	}
 	return nil
 }

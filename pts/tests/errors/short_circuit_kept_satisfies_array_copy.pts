@@ -1,0 +1,31 @@
+// H19c Review-19 D-094 guard: an array literal under `satisfies` must not widen a kept
+// Sub[] element past the expression's actual inferred type and silently copy it into Base[].
+// error: short_circuit_kept_satisfies_array_copy.pts:22:
+// error: short_circuit_kept_satisfies_array_copy.pts:28:
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+
+const baseArrs: Base[][] = [];
+const uBaseArr = baseArrs[0];
+const kept: Sub[] = [new Sub("s", "ok")];
+const empty: never[] = [];
+const flag = Math.random() < 2;
+
+export function testLiteral(): void {
+  const arr = [flag ? (uBaseArr || kept) : null] satisfies (Base[] | Sub[] | null)[];
+  const r = arr.pop();
+  if (r !== null && r !== undefined) r.push(new Base("p"));
+}
+
+export function testSpread(): void {
+  const arr = [...empty, flag ? (uBaseArr || kept) : null] satisfies (Base[] | Sub[] | null)[];
+  const r = arr[0];
+  if (r !== null && r !== undefined) r.push(new Base("p"));
+}

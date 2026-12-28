@@ -1,0 +1,78 @@
+// H19c Review-19 regressions (Node-compared): valid Promise resolve / withResolvers / .then
+// and `satisfies` array forms preserve widening and container aliasing when allowed by type.
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+class A {
+  a: number;
+  constructor(a: number) { this.a = a; }
+}
+class B {
+  b: string;
+  constructor(b: string) { this.b = b; }
+}
+
+function fmtAB(v: A | B | null): string {
+  if (v === null) return "null";
+  return v instanceof A ? "A:" + v.a : "B:" + v.b;
+}
+
+async function run(): Promise<void> {
+  const baseArrs: Base[][] = [];
+  const uBaseArr = baseArrs[0];
+  const baseArr: Base[] = [new Base("b0")];
+  const kept: Sub[] = [new Sub("s", "ok")];
+  const as_: A[] = [];
+  const uA = as_[0];
+  const flag = Math.random() < 2;
+
+  // 1. Promise<Base[] | Sub[] | null> legitimately accepts Sub[] and preserves aliasing
+  const r1 = await new Promise<Base[] | Sub[] | null>((resolve) => {
+    resolve(flag ? (uBaseArr || kept) : null);
+  });
+  console.log("p1:", r1 !== null && r1 === kept, r1 !== null ? r1.length : -1);
+
+  // 2. Promise<A | B | null>, withResolvers, Promise.resolve, and .then with widened classes
+  const r2 = await new Promise<A | B | null>((resolve) => {
+    resolve(flag ? (uA || new B("x")) : null);
+  });
+  const wr = Promise.withResolvers<A | B | null>();
+  wr.resolve(flag ? (uA || new B("y")) : null);
+  const r3 = await wr.promise;
+  const r4 = await (Promise.resolve<A | B | null>(flag ? (uA || new B("z")) : null));
+  const p5: Promise<A | B | null> = Promise.resolve(1).then((): A | B | null | PromiseLike<A | B | null> => flag ? (uA || new B("t")) : null);
+  const r5 = await p5;
+  console.log("p2-5:", fmtAB(r2), fmtAB(r3), fmtAB(r4), fmtAB(r5));
+
+  // 3. Mixed Promise and non-Promise branch in resolve()
+  const r6 = await new Promise<Base[] | null>((resolve) => {
+    resolve(flag ? Promise.resolve(baseArr) : (uBaseArr || baseArr));
+  });
+  if (r6 !== null) r6.push(new Base("b1"));
+  console.log("p6:", baseArr.length, r6 !== null ? r6.length : -1);
+
+  // 4. Valid `satisfies` array with Base[] preserves aliasing (no silent copy!)
+  const arr = [flag ? baseArr : null] satisfies (Base[] | Sub[] | null)[];
+  const pop = arr.pop();
+  if (pop !== null && pop !== undefined) pop.push(new Base("b2"));
+  console.log("sat1:", baseArr.length, pop !== null && pop !== undefined ? pop.length : -1);
+
+  // 5. Annotated `satisfies` array accepting Sub[] preserves widening & aliasing
+  const arr2: (Base[] | Sub[] | null)[] = [flag ? (uBaseArr || kept) : null] satisfies (Base[] | Sub[] | null)[];
+  const el2 = arr2[0];
+  console.log("sat2:", el2 !== null && el2 === kept);
+
+  // 6. Primitive and class `satisfies` arrays still work
+  const nums = [1, 2] satisfies (number | string)[];
+  const objs = [flag ? null : new Sub("s2", "e2")] satisfies (Base | Sub | null)[];
+  const empty = [] satisfies number[];
+  console.log("sat3:", nums.join(","), objs[0] === null ? "null" : objs[0].name, empty.length);
+}
+
+run();

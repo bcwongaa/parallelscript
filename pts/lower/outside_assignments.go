@@ -1659,12 +1659,23 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 			if fu.X.Type() == ir.Value {
 				// Upgrade already-boxed typed-union FromUnion conversions (e.g. looseRead
 				// or checkedConversion on a widened union binding) to AsIs so container
-				// conversions never silently copy (D-094), while preserving intentional
-				// dynamic-origin (any/unknown) and fresh-array-literal copies.
-				if b, isBox := fu.X.(*ir.Box); isBox && isUnion(b.X.Type()) && !fu.AsIs && !l.allowedCopies[fu] && exprTainted(b.X, f) {
-					if !isCheckedClass(fu.To) && l.prepareDynamicTarget(fu.To, fnNode, seenTarget) == "" {
-						fu.AsIs = true
-						fu.Defined = false
+				// conversions never silently copy (D-094), and upgrade tainted fresh-array
+				// conversions whose elements may hold containers to Fresh+AsIs so outer
+				// copies never silently copy kept inner containers.
+				if b, isBox := fu.X.(*ir.Box); isBox && !fu.AsIs && !l.allowedCopies[fu] && exprTainted(b.X, f) {
+					if isUnion(b.X.Type()) {
+						if !isCheckedClass(fu.To) && l.prepareDynamicTarget(fu.To, fnNode, seenTarget) == "" {
+							fu.AsIs = true
+							fu.Defined = false
+						}
+					} else if srcArr, ok := b.X.Type().(*ir.Array); ok {
+						if dstArr, ok := fu.To.(*ir.Array); ok && mayCopyContainerElement(srcArr.Elem, dstArr.Elem) {
+							if l.prepareDynamicTarget(fu.To, fnNode, seenTarget) == "" {
+								fu.AsIs = true
+								fu.Fresh = true
+								fu.Defined = false
+							}
+						}
 					}
 				}
 				return

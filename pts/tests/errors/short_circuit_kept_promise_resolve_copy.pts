@@ -1,0 +1,62 @@
+// H19c Review-19 D-094 guard: Promise resolve / withResolvers / Promise.resolve / .then
+// contextual type `T | PromiseLike<T>` must not collapse to `any` and let a kept Sub[]
+// widen and silently copy into Base[] on await.
+// error: short_circuit_kept_promise_resolve_copy.pts:27:
+// error: short_circuit_kept_promise_resolve_copy.pts:34:
+// error: short_circuit_kept_promise_resolve_copy.pts:40:
+// error: short_circuit_kept_promise_resolve_copy.pts:46:
+// error: short_circuit_kept_promise_resolve_copy.pts:52:
+// error: short_circuit_kept_promise_resolve_copy.pts:59:
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+
+const baseArrs: Base[][] = [];
+const uBaseArr = baseArrs[0];
+const kept: Sub[] = [new Sub("s", "ok")];
+const flag = Math.random() < 2;
+
+export async function testNewPromise(): Promise<void> {
+  const r = await new Promise<Base[] | null>((resolve) => {
+    resolve(flag ? (uBaseArr || kept) : null);
+  });
+  if (r !== null) r.push(new Base("p"));
+}
+
+export async function testWithResolvers(): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<Base[] | null>();
+  resolve(flag ? (uBaseArr || kept) : null);
+  const r = await promise;
+  if (r !== null) r.push(new Base("p"));
+}
+
+export async function testPromiseResolve(): Promise<void> {
+  const p: Promise<Base[] | null> = Promise.resolve<Base[] | null>(flag ? (uBaseArr || kept) : null);
+  const r = await p;
+  if (r !== null) r.push(new Base("p"));
+}
+
+export async function testThenCallback(): Promise<void> {
+  const p: Promise<Base[] | null> = Promise.resolve(1).then(() => flag ? (uBaseArr || kept) : null);
+  const r = await p;
+  if (r !== null) r.push(new Base("p"));
+}
+
+export async function testThenAnnotatedCallback(): Promise<void> {
+  const p: Promise<Base[] | null> = Promise.resolve(1).then((): Base[] | null | PromiseLike<Base[] | null> => flag ? (uBaseArr || kept) : null);
+  const r = await p;
+  if (r !== null) r.push(new Base("p"));
+}
+
+export async function testMixedPromiseBranch(): Promise<void> {
+  const r = await new Promise<Base[] | null>((resolve) => {
+    resolve(flag ? Promise.resolve(null) : (uBaseArr || kept));
+  });
+  if (r !== null) r.push(new Base("p"));
+}

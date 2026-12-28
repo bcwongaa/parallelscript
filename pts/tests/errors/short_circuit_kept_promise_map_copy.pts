@@ -1,0 +1,46 @@
+// H19c Review-19 D-094 guard: Promise resolve contextual type `T | PromiseLike<T>` must not
+// let kept Map<K, Sub>, Set<Sub>, or Record<K, Sub> widen and silently copy on await.
+// error: short_circuit_kept_promise_map_copy.pts:29:
+// error: short_circuit_kept_promise_map_copy.pts:36:
+// error: short_circuit_kept_promise_map_copy.pts:43:
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+
+const baseMaps: Map<string, Base>[] = [];
+const uBaseMap = baseMaps[0];
+const keptMap: Map<string, Sub> = new Map([["a", new Sub("s", "ok")]]);
+const baseSets: Set<Base>[] = [];
+const uBaseSet = baseSets[0];
+const keptSet: Set<Sub> = new Set([new Sub("s", "ok")]);
+const baseRecs: Record<string, Base>[] = [];
+const uBaseRec = baseRecs[0];
+const keptRec: Record<string, Sub> = { a: new Sub("s", "ok") };
+const flag = Math.random() < 2;
+
+export async function testMap(): Promise<void> {
+  const r = await new Promise<Map<string, Base> | null>((resolve) => {
+    resolve(flag ? (uBaseMap || keptMap) : null);
+  });
+  if (r !== null) r.set("b", new Base("p"));
+}
+
+export async function testSet(): Promise<void> {
+  const r = await new Promise<Set<Base> | null>((resolve) => {
+    resolve(flag ? (uBaseSet || keptSet) : null);
+  });
+  if (r !== null) r.add(new Base("p"));
+}
+
+export async function testRecord(): Promise<void> {
+  const r = await new Promise<Record<string, Base> | null>((resolve) => {
+    resolve(flag ? (uBaseRec || keptRec) : null);
+  });
+  if (r !== null) r["b"] = new Base("p");
+}
