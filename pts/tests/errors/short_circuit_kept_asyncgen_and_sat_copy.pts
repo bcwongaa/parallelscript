@@ -1,0 +1,132 @@
+// H19c Review-22 Findings M1 & M2 D-094 guards:
+// 1. `async function*` / `async *method` / `async *[Symbol.asyncIterator]` must not widen
+//    kept containers into `any` yields and silently copy them across `for await` / `.next()`.
+// 2. `satisfies` across `yield*`, async IIFEs, and `!` must not widen kept containers and
+//    silently copy them across `for..of` or `await`.
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:40:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:46:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:52:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:58:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:64:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:70:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:76:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:85:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:91:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:97:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:101:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:105:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:109:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:113:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:117:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:121:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:125:
+// error: short_circuit_kept_asyncgen_and_sat_copy.pts:130:
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+
+const flag = Math.random() < 2;
+
+// --- R22-M1: async generator without satisfies ---
+export async function* genNosatArr(kept: Sub[]) {
+  const baseArrs: Base[][] = [];
+  const u = baseArrs[0];
+  yield flag ? (u || kept) : null;
+}
+
+export async function* genNosatDirectOr(kept: Sub[]) {
+  const baseArrs: Base[][] = [];
+  const u = baseArrs[0];
+  yield u || kept;
+}
+
+export async function* genNosatMap(keptMap: Map<string, Sub>) {
+  const baseMaps: Map<string, Base>[] = [];
+  const u = baseMaps[0];
+  yield flag ? (u || keptMap) : null;
+}
+
+export async function* genNosatSet(keptSet: Set<Sub>) {
+  const baseSets: Set<Base>[] = [];
+  const u = baseSets[0];
+  yield flag ? (u || keptSet) : null;
+}
+
+export async function* genNosatRec(keptRec: Record<string, Sub>) {
+  const baseRecs: Record<string, Base>[] = [];
+  const u = baseRecs[0];
+  yield flag ? (u || keptRec) : null;
+}
+
+export async function* genNosatTup(keptTup: [Sub, number]) {
+  const baseTups: [Base, number][] = [];
+  const u = baseTups[0];
+  yield flag ? (u || keptTup) : null;
+}
+
+export async function* genAnnotatedArr(kept: Sub[]): AsyncGenerator<Base[] | null> {
+  const baseArrs: Base[][] = [];
+  const u = baseArrs[0];
+  yield flag ? (u || kept) : null;
+}
+
+export class AsyncIterHolder {
+  kept: Sub[];
+  constructor(kept: Sub[]) { this.kept = kept; }
+  async *[Symbol.asyncIterator]() {
+    const baseArrs: Base[][] = [];
+    const u = baseArrs[0];
+    yield flag ? (u || this.kept) : null;
+  }
+}
+
+export function genSatAsyncObjMethod(u: Base[] | undefined, kept: Sub[]) {
+  return {
+    async *m() { yield flag ? (u || kept) : null; },
+  } satisfies { m(): AsyncGenerator<Base[] | Sub[] | null> };
+}
+
+// --- R22-M2: satisfies across yield*, async IIFE, and ! ---
+export function satYieldStarArr(u: Base[] | undefined, kept: Sub[]) {
+  return (function* () { yield* [flag ? (u || kept) : null]; }) satisfies () => Generator<Base[] | Sub[] | null>;
+}
+
+export function satYieldStarMap(u: Map<string, Base> | undefined, keptMap: Map<string, Sub>) {
+  return (function* () { yield* [flag ? (u || keptMap) : null]; }) satisfies () => Generator<Map<string, Base> | Map<string, Sub> | null>;
+}
+
+export function satYieldStarSet(u: Set<Base> | undefined, keptSet: Set<Sub>) {
+  return (function* () { yield* [flag ? (u || keptSet) : null]; }) satisfies () => Generator<Set<Base> | Set<Sub> | null>;
+}
+
+export function satYieldStarRec(u: Record<string, Base> | undefined, keptRec: Record<string, Sub>) {
+  return (function* () { yield* [flag ? (u || keptRec) : null]; }) satisfies () => Generator<Record<string, Base> | Record<string, Sub> | null>;
+}
+
+export function satYieldStarTup(u: [Base, number] | undefined, keptTup: [Sub, number]) {
+  return (function* () { yield* [flag ? (u || keptTup) : null]; }) satisfies () => Generator<[Base, number] | [Sub, number] | null>;
+}
+
+export function satAsyncIifeArrow(u: Base[] | undefined, kept: Sub[]) {
+  return ((async () => ({ a: flag ? (u || kept) : null }))()) satisfies Promise<{ a: Base[] | Sub[] | null }>;
+}
+
+export function satAsyncIifeFnExpr(u: Base[] | undefined, kept: Sub[]) {
+  return ((async function () { return { a: flag ? (u || kept) : null }; })()) satisfies Promise<{ a: Base[] | Sub[] | null }>;
+}
+
+export function satAsyncNonNullArrow(u: Base[] | undefined, kept: Sub[]) {
+  return (async () => ({ a: flag ? (u || kept) : null })!) satisfies () => Promise<{ a: Base[] | Sub[] | null }>;
+}
+
+export function satAsyncNonNullMethod(u: Base[] | undefined, kept: Sub[]) {
+  return {
+    async m() { return ({ a: flag ? (u || kept) : null })!; },
+  } satisfies { m(): Promise<{ a: Base[] | Sub[] | null }> };
+}

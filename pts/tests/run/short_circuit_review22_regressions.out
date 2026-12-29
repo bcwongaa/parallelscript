@@ -1,0 +1,17 @@
+h1-sub-qq: 2 s1 b1
+h1-sub-or: 2 s2 b2
+h1-sub-cond: 2 s3 b3
+h1-direct-w: 2 s4 b4
+h1-cond-empty-sub: 2 s5 b5
+h1-numstr-qq: 2 1 hi
+h1-numstr-or: 2 2 ok
+h1-basenull: 2 s6 null
+h1-make-empty: 1 9
+h1-const-empty: 1 8
+h2-arrow-nonnull: 2 true
+h2-direct-nonnull: 3 true
+h2-iife: 4 true
+h2-yield-star: 5 true
+h2-tup-nonnull: 6 true
+h2-async-presolve: 7 true
+async-gen: 10,20

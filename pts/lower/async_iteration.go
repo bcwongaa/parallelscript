@@ -32,6 +32,26 @@ func stateMachine(fn *ir.Func, flags ast.FunctionFlags) {
 	fn.Async = isAsync(flags) && !fn.AsyncGenerator
 }
 
+// mayHoldThenable reports whether checker type t may hold a Promise, PromiseLike,
+// custom thenable (object with a `then` property), or any/unknown value.
+func (l *lowerer) mayHoldThenable(t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	if l.mayHoldPromise(t) {
+		return true
+	}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		for _, member := range t.Types() {
+			if l.mayHoldThenable(member) {
+				return true
+			}
+		}
+		return false
+	}
+	return l.isObjectType(t) && l.checker.GetPropertyOfType(t, "then") != nil
+}
+
 // asyncYieldPoint lowers `yield v` in an async generator: v awaited, then the awaited
 // value yielded, then what the generator does when it resumes.
 func (l *lowerer) asyncYieldPoint(node *ast.Node) ([]ir.Stmt, ir.Expr) {
@@ -43,7 +63,21 @@ func (l *lowerer) asyncYieldPoint(node *ast.Node) ([]ir.Stmt, ir.Expr) {
 	at := l.pos(node)
 	var value ir.Expr = &ir.UndefinedConst{}
 	if y.Expression != nil {
-		if value = l.valueExpression(y.Expression); value == nil {
+		if !l.mayHoldThenable(l.typeAt(y.Expression)) {
+			yieldType, _, _ := l.iterationTypes(l.generatorType())
+			t := l.irType(yieldType, node)
+			x := l.expression(y.Expression)
+			if t == nil || x == nil {
+				return nil, nil
+			}
+			if t != ir.Void {
+				if value = l.convert(x, t, y.Expression); value == nil {
+					return nil, nil
+				}
+			} else {
+				value = x
+			}
+		} else if value = l.valueExpression(y.Expression); value == nil {
 			return nil, nil
 		}
 	}

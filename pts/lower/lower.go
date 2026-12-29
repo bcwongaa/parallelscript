@@ -1368,6 +1368,7 @@ func (l *lowerer) parameter(node *ast.Node) []*ir.Local {
 		local.Type = l.withUndefined(t)
 	case name.Kind == ast.KindIdentifier && l.isLoose(parameterSymbol(node)):
 		local.Type = l.withUndefined(t) // a default that may be undefined, which tsc types without (C306)
+		l.looseLocals[local] = true
 	case defaultHoldsUndefined(l.typeAt(node.Initializer())):
 		// `= undefined`, `= m.get(k)`: undefined in the body, as tsc types it; the call passes
 		// what it passed, as for any default (review round 1, R1-F5: an interface's or a base

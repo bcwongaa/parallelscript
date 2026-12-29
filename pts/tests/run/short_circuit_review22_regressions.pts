@@ -1,0 +1,144 @@
+// H19c Review-22 Findings H1, H2, and L4 regressions:
+// 1. Widened narrowed locals coalesced with fresh non-empty or non-literal never[] fallbacks.
+// 2. Valid nested array/tuple literals inside `satisfies` across `!`, IIFE, `yield*`, and
+//    `async () => Promise.resolve(...)`.
+// 3. `async function*` yielding both non-promise values and Promises.
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+
+const flag = Math.random() < 2;
+const flagFalse = Math.random() < 0;
+
+function makeEmpty(): never[] { return []; }
+const empty: never[] = [];
+
+async function* validAsyncGen(): AsyncGenerator<number> {
+  yield 10;
+  yield Promise.resolve(20);
+}
+
+async function run(): Promise<void> {
+  // --- R22-H1: narrowed widened local + non-empty / non-literal never[] fallbacks ---
+  {
+    const wSrc: Base[][] = [[new Base("b0")]];
+    const uW = wSrc[0];
+    const w: Base[] | string = uW ?? "x";
+    if (Array.isArray(w)) {
+      const v: Base[] | string | null = flagFalse ? w : null;
+      const x1 = v ?? [new Sub("s1", "e1")];
+      x1.push(new Base("b1"));
+      console.log("h1-sub-qq:", x1.length, x1[0].name, x1[1].name);
+
+      const x2 = v || [new Sub("s2", "e2")];
+      x2.push(new Base("b2"));
+      console.log("h1-sub-or:", x2.length, x2[0].name, x2[1].name);
+
+      const x3 = v ?? (flag ? [new Sub("s3", "e3")] : [new Sub("t3", "f3")]);
+      x3.push(new Base("b3"));
+      console.log("h1-sub-cond:", x3.length, x3[0].name, x3[1].name);
+    }
+  }
+  {
+    const wSrc: (Base[] | null)[] = [null];
+    const uW = wSrc[0];
+    const w: Base[] | string | null = uW ?? null;
+    if (typeof w !== "string") {
+      const x1 = w ?? [new Sub("s4", "e4")];
+      x1.push(new Base("b4"));
+      console.log("h1-direct-w:", x1.length, x1[0].name, x1[1].name);
+
+      const x2 = w ?? (flag ? [new Sub("s5", "e5")] : []);
+      x2.push(new Base("b5"));
+      console.log("h1-cond-empty-sub:", x2.length, x2[0].name, x2[1].name);
+    }
+  }
+  {
+    const wSrc: ((number | string)[] | null)[] = [null];
+    const uW = wSrc[0];
+    const w: (number | string)[] | boolean | null = uW ?? null;
+    if (typeof w !== "boolean") {
+      const x1 = w ?? [1];
+      x1.push("hi");
+      console.log("h1-numstr-qq:", x1.length, x1[0], x1[1]);
+
+      const x2 = w || [2];
+      x2.push("ok");
+      console.log("h1-numstr-or:", x2.length, x2[0], x2[1]);
+    }
+  }
+  {
+    const wSrc: ((Base | null)[] | null)[] = [null];
+    const uW = wSrc[0];
+    const w: (Base | null)[] | string | null = uW ?? null;
+    if (typeof w !== "string") {
+      const x = w ?? [new Sub("s6", "e6")];
+      x.push(null);
+      console.log("h1-basenull:", x.length, x[0]?.name, x[1]);
+    }
+  }
+  {
+    const wSrc: (number[] | null)[] = [null];
+    const uW = wSrc[0];
+    const w: number[] | string | null = uW ?? null;
+    if (typeof w !== "string") {
+      const x1 = w ?? makeEmpty();
+      x1.push(9);
+      console.log("h1-make-empty:", x1.length, x1[0]);
+
+      const x2 = w ?? empty;
+      x2.push(8);
+      console.log("h1-const-empty:", x2.length, x2[0]);
+    }
+  }
+
+  // --- R22-H2: valid nested literals inside satisfies across !, IIFE, yield*, async Promise.resolve ---
+  {
+    const baseArrs: Base[][] = [[new Base("b0")]];
+    const u = baseArrs[0];
+    const w: Base[] | string = u ?? "x";
+    if (Array.isArray(w)) {
+      const fn1 = (() => [[flag ? w : null]]!) satisfies () => (Base[] | Sub[] | null)[][];
+      const r1 = fn1();
+      if (r1[0][0]) r1[0][0].push(new Base("p1"));
+      console.log("h2-arrow-nonnull:", w.length, r1[0][0] === w);
+
+      const r2 = ([[flag ? w : null]]!) satisfies (Base[] | Sub[] | null)[][];
+      if (r2[0][0]) r2[0][0].push(new Base("p2"));
+      console.log("h2-direct-nonnull:", w.length, r2[0][0] === w);
+
+      const r3 = ((() => [[flag ? w : null]])()) satisfies (Base[] | Sub[] | null)[][];
+      if (r3[0][0]) r3[0][0].push(new Base("p3"));
+      console.log("h2-iife:", w.length, r3[0][0] === w);
+
+      const gen4 = (function* () { yield* [[[flag ? w : null]]]; }) satisfies () => Generator<(Base[] | Sub[] | null)[][]>;
+      for (const r4 of gen4()) {
+        if (r4[0][0]) r4[0][0].push(new Base("p4"));
+        console.log("h2-yield-star:", w.length, r4[0][0] === w);
+      }
+
+      const fn5 = (() => [[flag ? w : null, 1]]!) satisfies () => [Base[] | Sub[] | null, number][];
+      const r5 = fn5();
+      if (r5[0][0]) r5[0][0].push(new Base("p5"));
+      console.log("h2-tup-nonnull:", w.length, r5[0][0] === w);
+
+      const fn6 = (async () => Promise.resolve([[flag ? w : null]])) satisfies () => Promise<(Base[] | Sub[] | null)[][]>;
+      const r6 = await fn6();
+      if (r6[0][0]) r6[0][0].push(new Base("p6"));
+      console.log("h2-async-presolve:", w.length, r6[0][0] === w);
+    }
+  }
+
+  // --- Valid async generator yielding both non-promise and Promise values ---
+  const vals: number[] = [];
+  for await (const n of validAsyncGen()) vals.push(n);
+  console.log("async-gen:", vals.join(","));
+}
+
+run();

@@ -88,7 +88,15 @@ func (l *lowerer) arrayLiteral(node *ast.Node) ir.Expr {
 		}
 		return nil // reported
 	}
-	if contextual := l.literalContextualType(node); contextual != nil && l.checker.IsArrayType(contextual) {
+	contextual, elemOnly := l.literalContextualTypeEx(node)
+	if elemOnly != nil {
+		elemIR := l.irType(elemOnly, node)
+		if elemIR == nil {
+			return nil
+		}
+		return l.arrayLiteralOf(node, l.arrayOf(elemIR))
+	}
+	if contextual != nil && l.checker.IsArrayType(contextual) {
 		t = contextual
 	} else if contextual == nil {
 		t = l.literalTarget(node) // `[{ xs: [1] }, { xs: [] }]`'s second `xs`, and the widened `[{ a: 1 }, { b: 2 }]` (D-089)
@@ -1640,6 +1648,14 @@ func (l *lowerer) isNewArrayIn(node *ast.Node, fn *ast.Node) bool {
 		return true
 	case ast.KindAsExpression, ast.KindSatisfiesExpression, ast.KindNonNullExpression:
 		return l.isNewArrayIn(node.Expression(), fn)
+	case ast.KindConditionalExpression:
+		cond := node.AsConditionalExpression()
+		return l.isNewArrayIn(cond.WhenTrue, fn) && l.isNewArrayIn(cond.WhenFalse, fn)
+	case ast.KindBinaryExpression:
+		if b := node.AsBinaryExpression(); b.OperatorToken.Kind == ast.KindCommaToken {
+			return l.isNewArrayIn(b.Right, fn)
+		}
+		return false
 	case ast.KindNewExpression:
 		return l.typeAt(node).Symbol() != nil && l.typeAt(node).Symbol().Name == "Array"
 	case ast.KindCallExpression:

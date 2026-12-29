@@ -659,13 +659,14 @@ func satisfiesParent(node *ast.Node) *ast.Node {
 }
 
 type literalPathStep struct {
-	kind     int // 0: array/tuple elem, 1: array spread, 2: object property, 3: function/method return/yield, 4: Promise.resolve unwrap
-	elemIdx  int
-	propName string
-	literal  *ast.Node
-	isAsync  bool
-	isGen    bool
-	isYield  bool
+	kind         int // 0: array/tuple elem, 1: array spread, 2: object property, 3: function/method return/yield, 4: Promise.resolve unwrap, 5: opaque yield* iterable (returns nil under satisfies)
+	elemIdx      int
+	propName     string
+	literal      *ast.Node
+	isAsync      bool
+	isGen        bool
+	isYield      bool
+	isCalleeCall bool
 }
 
 // propertyKeyName returns the static property name of a PropertyAssignment, if known.
@@ -729,8 +730,16 @@ func (l *lowerer) arrayElementContextualType(contextual *checker.Type, arrLit, e
 // expression's own inferred type (or its outer consumer's type). Outside `satisfies`,
 // it returns l.contextualType(node) unchanged.
 func (l *lowerer) literalContextualType(node *ast.Node) *checker.Type {
+	contextual, _ := l.literalContextualTypeEx(node)
+	return contextual
+}
+
+// literalContextualTypeEx is literalContextualType, also returning elemOnly when node is
+// an array literal directly yielded by `yield* [...]` under `satisfies` (where the
+// inferred element type is known from the enclosing generator's yielded type).
+func (l *lowerer) literalContextualTypeEx(node *ast.Node) (contextual *checker.Type, elemOnly *checker.Type) {
 	if node == nil || isDestructuringSource(node) {
-		return l.contextualType(node)
+		return l.contextualType(node), nil
 	}
 	var steps []literalPathStep
 	var outerSat *ast.Node
@@ -739,7 +748,13 @@ func (l *lowerer) literalContextualType(node *ast.Node) *checker.Type {
 	for cur != nil && cur.Parent != nil {
 		parent := cur.Parent
 		switch parent.Kind {
-		case ast.KindParenthesizedExpression:
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression:
+			cur = parent
+			continue
+		case ast.KindAwaitExpression:
+			if parent.Expression() != cur {
+				goto doneWalk
+			}
 			cur = parent
 			continue
 		case ast.KindSatisfiesExpression:
@@ -785,12 +800,25 @@ func (l *lowerer) literalContextualType(node *ast.Node) *checker.Type {
 			continue
 		case ast.KindCallExpression:
 			call := parent.AsCallExpression()
+			if call.Expression == cur && len(steps) > 0 && steps[len(steps)-1].kind == 3 && !steps[len(steps)-1].isCalleeCall {
+				// IIFE: `(() => ...)()` / `(async () => ...)()` / `(function () { ... })()`
+				steps[len(steps)-1].isCalleeCall = true
+				cur = parent
+				continue
+			}
 			if len(call.Arguments.Nodes) == 1 && call.Arguments.Nodes[0] == cur {
 				callee := ast.SkipParentheses(call.Expression)
-				if callee.Kind == ast.KindPropertyAccessExpression && callee.AsPropertyAccessExpression().Name().Text() == "resolve" && l.isPromiseType(l.typeAt(parent)) {
-					steps = append(steps, literalPathStep{kind: 4})
-					cur = parent
-					continue
+				if callee.Kind == ast.KindPropertyAccessExpression {
+					prop := callee.AsPropertyAccessExpression().Name().Text()
+					if (prop == "resolve" || prop == "all") && l.isPromiseType(l.typeAt(parent)) {
+						steps = append(steps, literalPathStep{kind: 4})
+						cur = parent
+						continue
+					}
+					if prop == "freeze" {
+						cur = parent
+						continue
+					}
 				}
 			}
 			goto doneWalk
@@ -806,17 +834,31 @@ func (l *lowerer) literalContextualType(node *ast.Node) *checker.Type {
 			continue
 		case ast.KindReturnStatement, ast.KindYieldExpression:
 			isYield := parent.Kind == ast.KindYieldExpression
+			isYieldStar := false
 			if isYield {
 				y := parent.AsYieldExpression()
-				if y.AsteriskToken != nil || y.Expression != cur {
+				if y.Expression != cur {
 					goto doneWalk
 				}
+				isYieldStar = y.AsteriskToken != nil
 			} else if parent.Expression() != cur {
 				goto doneWalk
 			}
 			fn := ast.GetContainingFunction(parent)
 			if fn == nil || fn.Type() != nil {
 				goto doneWalk
+			}
+			if isYieldStar {
+				// Stepping into `yield* [elem]` and stepping into the generator's yielded element
+				// cancel out when `steps` ends with an array element step (kind 0). When the
+				// target literal IS the `yield* [...]` array itself (or a spread inside it),
+				// record kind 5 so it returns nil under satisfies rather than falling back to
+				// the wide satisfies contextual type.
+				if len(steps) > 0 && steps[len(steps)-1].kind == 0 {
+					steps = steps[:len(steps)-1]
+				} else {
+					steps = append(steps, literalPathStep{kind: 5})
+				}
 			}
 			switch fn.Kind {
 			case ast.KindArrowFunction:
@@ -906,7 +948,7 @@ func (l *lowerer) literalContextualType(node *ast.Node) *checker.Type {
 	}
 doneWalk:
 	if outerSat == nil {
-		return l.contextualType(node)
+		return l.contextualType(node), nil
 	}
 	root := l.contextualType(outerSat)
 	if root != nil && root.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
@@ -919,7 +961,7 @@ doneWalk:
 		root = l.typeAt(outerSat)
 	}
 	if root == nil {
-		return nil
+		return nil, nil
 	}
 	t := root
 	for i := satStepCount - 1; i >= 0 && t != nil; i-- {
@@ -1008,13 +1050,18 @@ doneWalk:
 				propType = resolveObj(nonNull)
 			}
 			t = propType
-		case 3: // function/method return or generator yield
+		case 3: // function/method return or generator yield (or direct IIFE return)
 			extractRet := func(fnType *checker.Type) *checker.Type {
-				sigs := l.checker.GetSignaturesOfType(fnType, checker.SignatureKindCall)
-				if len(sigs) != 1 {
-					return nil
+				var ret *checker.Type
+				if step.isCalleeCall {
+					ret = fnType
+				} else {
+					sigs := l.checker.GetSignaturesOfType(fnType, checker.SignatureKindCall)
+					if len(sigs) != 1 {
+						return nil
+					}
+					ret = l.returnTypeOf(sigs[0])
 				}
-				ret := l.returnTypeOf(sigs[0])
 				if ret == nil {
 					return nil
 				}
@@ -1051,14 +1098,14 @@ doneWalk:
 			} else {
 				t = extractRet(nonNull)
 			}
-		case 4: // Promise.resolve(...) unwrap
+		case 4: // Promise.resolve(...) / Promise.all(...) unwrap
 			unwrapPromise := func(p *checker.Type) *checker.Type {
 				if l.isPromiseType(p) {
 					if args := l.checker.GetTypeArguments(p); len(args) > 0 {
 						return args[0]
 					}
 				}
-				return nil
+				return p
 			}
 			if nonNull.Flags()&checker.TypeFlagsUnion != 0 {
 				var inners []*checker.Type
@@ -1077,15 +1124,20 @@ doneWalk:
 			} else {
 				t = unwrapPromise(nonNull)
 			}
+		case 5: // direct `yield* [...]` array literal under satisfies: return element type directly
+			if i == 0 {
+				return nil, l.instantiate(t)
+			}
+			t = nil
 		}
 	}
 	if t == nil {
-		return nil
+		return nil, nil
 	}
 	if node.Kind == ast.KindArrayLiteralExpression || node.Kind == ast.KindObjectLiteralExpression {
-		return l.instantiateMade(t)
+		return l.instantiateMade(t), nil
 	}
-	return l.instantiate(t)
+	return l.instantiate(t), nil
 }
 
 // mayHoldPromise reports whether checker type t may hold a Promise or PromiseLike value.
@@ -1266,6 +1318,12 @@ func (l *lowerer) directContextualTypeFor(consumer, valueNode *ast.Node) ir.Type
 		}
 		return l.function.Result
 	case ast.KindYieldExpression:
+		if parent.AsYieldExpression().AsteriskToken != nil {
+			return nil
+		}
+		if l.function != nil && l.function.AsyncGenerator && l.mayHoldThenable(l.typeAt(consumer)) {
+			return nil
+		}
 		yielded, _, _ := l.iterationTypes(l.generatorType())
 		return l.irTypeOrNone(yielded, consumer)
 	case ast.KindPropertyDeclaration:
@@ -1302,7 +1360,10 @@ func (l *lowerer) directContextualTypeFor(consumer, valueNode *ast.Node) ir.Type
 				}
 			}
 		}
-		contextual := l.literalContextualType(parent)
+		contextual, elemOnly := l.literalContextualTypeEx(parent)
+		if elemOnly != nil && consumer.Kind != ast.KindSpreadElement {
+			return l.contextualIRType(elemOnly, consumer, valueNode)
+		}
 		if contextual == nil || !checker.IsTupleType(contextual) && !l.checker.IsArrayType(contextual) {
 			return nil
 		}
@@ -4245,16 +4306,23 @@ func (l *lowerer) widenedRefUnionSeen(node *ast.Node, seen map[*ast.Symbol]bool)
 			return nil
 		}
 		var members []ir.Type
+		add := func(m ir.Type) {
+			if m != nil && !slices.Contains(members, m) {
+				members = append(members, m)
+			}
+		}
 		for _, m := range u.Members {
 			if stripNullish && (m == ir.Null || m == ir.Undefined) {
 				continue
 			}
-			members = append(members, m)
+			add(m)
 		}
 		if ou, ok := other.(*ir.Union); ok {
-			members = append(members, ou.Members...)
+			for _, m := range ou.Members {
+				add(m)
+			}
 		} else {
-			members = append(members, other)
+			add(other)
 		}
 		if len(members) < 2 {
 			return nil
@@ -4322,13 +4390,18 @@ func (l *lowerer) widenedRefUnionSeen(node *ast.Node, seen map[*ast.Symbol]bool)
 				return combineUnion(uL, uR, true)
 			}
 			if uL != nil {
+				innerType := l.typeAt(inner)
+				rightType := l.typeAt(b.Right)
+				if innerType != nil && rightType != nil && l.checker.IsTypeAssignableTo(rightType, innerType) {
+					return combineUnion(uL, l.irTypeOrNone(innerType, inner), true)
+				}
 				if isEmptyArrayLiteralNode(b.Right) && firstArrayMember(uL) != nil {
 					if u, ok := l.withoutNullish(uL).(*ir.Union); ok {
 						return u
 					}
 					return nil
 				}
-				return combineUnion(uL, l.irTypeOrNone(l.typeAt(b.Right), b.Right), true)
+				return combineUnion(uL, l.irTypeOrNone(rightType, b.Right), true)
 			}
 			if uR != nil {
 				return combineUnion(uR, l.irTypeOrNone(l.typeAt(inner), inner), false)
@@ -4388,11 +4461,20 @@ func (l *lowerer) widenedRefUnionSeen(node *ast.Node, seen map[*ast.Symbol]bool)
 			}
 			return combineUnion(uT, uF, stripNullish)
 		}
+		innerType := l.typeAt(inner)
 		if uT != nil {
-			return combineUnion(uT, l.irTypeOrNone(l.typeAt(cond.WhenFalse), cond.WhenFalse), stripNullish)
+			otherType := l.typeAt(cond.WhenFalse)
+			if innerType != nil && otherType != nil && l.checker.IsTypeAssignableTo(otherType, innerType) {
+				return combineUnion(uT, baseIR, stripNullish)
+			}
+			return combineUnion(uT, l.irTypeOrNone(otherType, cond.WhenFalse), stripNullish)
 		}
 		if uF != nil {
-			return combineUnion(uF, l.irTypeOrNone(l.typeAt(cond.WhenTrue), cond.WhenTrue), stripNullish)
+			otherType := l.typeAt(cond.WhenTrue)
+			if innerType != nil && otherType != nil && l.checker.IsTypeAssignableTo(otherType, innerType) {
+				return combineUnion(uF, baseIR, stripNullish)
+			}
+			return combineUnion(uF, l.irTypeOrNone(otherType, cond.WhenTrue), stripNullish)
 		}
 	}
 	return nil

@@ -614,7 +614,10 @@ func (l *lowerer) placeType(node *ast.Node) ir.Type {
 	}
 	switch node.Parent.Kind {
 	case ast.KindArrayLiteralExpression:
-		contextual := l.literalContextualType(node.Parent)
+		contextual, elemOnly := l.literalContextualTypeEx(node.Parent)
+		if elemOnly != nil && node.Kind != ast.KindSpreadElement {
+			return l.irTypeOrNone(elemOnly, node)
+		}
 		if contextual == nil || !checker.IsTupleType(contextual) && !l.checker.IsArrayType(contextual) {
 			return nil // a literal made as its own type (`console.log([k, v])`'s string[]), not its context's
 		}

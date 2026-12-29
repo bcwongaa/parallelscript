@@ -63,7 +63,7 @@ func (l *lowerer) isLibInterface(symbol *ast.Symbol) bool {
 // its type arguments, or any where it leaves them out.
 func (l *lowerer) iterationTypes(t *checker.Type) (yield, result, next *checker.Type) {
 	types := []*checker.Type{l.checker.GetAnyType(), l.checker.GetAnyType(), l.checker.GetAnyType()}
-	if l.isIteratorType(t) || l.isIterableType(t) {
+	if l.isIteratorType(t) || l.isIterableType(t) || l.isAsyncIteratorType(t) {
 		copy(types, l.checker.GetTypeArguments(t))
 	}
 	return types[0], types[1], types[2]
