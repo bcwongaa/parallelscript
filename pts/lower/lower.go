@@ -194,7 +194,7 @@ func programWith(ctx context.Context, program *frontend.Program, info *check.Inf
 		mapsInProgress: map[*checker.Type]bool{}, chainObjects: map[*ast.Node]chainObject{}, chainRests: map[*ast.Node]bool{}, instanceofInstances: map[instanceofKey]instanceofResult{}, instanceofLocals: map[instanceofLocal]bool{}, anyMentions: map[*checker.Type]bool{}, generics: map[*ast.Symbol]*genericFunc{}, tableMethodNames: map[string]bool{}, classReceivers: map[*ast.Node]bool{},
 		genericClasses: map[*ast.Symbol]*genericClass{}, classIdentities: map[string]classIdentity{}, classComputed: map[*genericClass]*classComputed{}, computingDecls: map[*ast.Node]*declarationTypes{}, genericStatics: map[*ast.Node]*genericFunc{}, classInstances: map[*ir.Class]*classInstance{}, membersStarted: map[*ir.Class]bool{},
 		tuples: map[string]*ir.Class{}, inKeys: map[string]bool{}, tuplesInProgress: map[*checker.Type]bool{}, bindings: map[*ir.Func][]*parameterBinding{}, paramLocals: map[*ir.Func][]*ir.Local{}, rests: map[*ir.Array]*ir.Rest{}, libObjectTypes: map[*ast.Symbol]bool{},
-		looseSymbols: map[*ast.Symbol]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, constInits: map[*ir.Local]ir.Expr{}, constDecls: map[*ir.Local]*ast.Node{}, hoistedFresh: map[*ir.Local]bool{}, widenedSymbols: map[*ast.Symbol]bool{}, widenedTupleSlots: map[tupleSlotKey]bool{}, widenedLocals: map[*ir.Local]bool{}, widenedFields: map[*ir.Field]bool{}, widenedPropSymbols: map[*ast.Symbol]bool{}, widenedGetters: map[*ir.Func]bool{}, widenedIR: map[ir.Expr]bool{}, allowedCopies: map[*ir.FromUnion]bool{}, staleNarrowings: map[*ir.FromUnion]bool{}, nonContainerFns: map[*ir.Func]bool{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
+		looseSymbols: map[*ast.Symbol]bool{}, looseLocals: map[*ir.Local]bool{}, madeLiterals: map[*ast.Node]ir.Type{}, constInits: map[*ir.Local]ir.Expr{}, constDecls: map[*ir.Local]*ast.Node{}, hoistedFresh: map[*ir.Local]bool{}, widenedSymbols: map[*ast.Symbol]bool{}, widenedTupleSlots: map[tupleSlotKey]bool{}, widenedLocals: map[*ir.Local]bool{}, widenedFields: map[*ir.Field]bool{}, widenedPropSymbols: map[*ast.Symbol]bool{}, widenedGetters: map[*ir.Func]bool{}, widenedIR: map[ir.Expr]bool{}, allowedCopies: map[*ir.FromUnion]bool{}, staleNarrowings: map[*ir.FromUnion]bool{}, nonContainerFns: map[*ir.Func]bool{}, intrinsics: map[*ast.Symbol]*ir.Func{}, externs: map[string]*ir.Func{}, classReady: map[*ir.Class]*ir.Local{},
 		genericConstNodes: map[*ast.Node]*genericFunc{}, instanceCounts: map[recursionBudget]int{}, specialized: map[[3]int]bool{}, droppedFuncs: map[*ir.Func]bool{}, instanceAdapters: map[*ir.Func]*ir.Func{}, instanceKeys: map[string]string{}, receives: map[receiving]bool{}, deadTests: map[*substitution]*substitution{}, funcUses: map[*ir.Func]use{}}
 	l.injectedFailure, l.injectedFailureLeft = diagnostic.InjectedFailure(ctx, "lowering"), diagnostic.InjectedFailure(ctx, "after lowering")
 	defer diagnostic.Locate("lowering", func() (diagnostic.Diagnostic, []diagnostic.Diagnostic) {
@@ -430,6 +430,7 @@ type lowerer struct {
 	assignedValues       map[*ast.Symbol][]*ast.Node // what the program's assignments (`=`, `??=`, `||=`, `&&=`) store in each variable (collectUndefinedTests)
 	patternWrites        map[*ast.Symbol][]*ast.Node // the elements of array assignment patterns that assign each variable (`[h, s] = r`'s s)
 	looseSymbols         map[*ast.Symbol]bool        // loose locals and the variables known not to be (isLoose)
+	looseLocals          map[*ir.Local]bool          // IR locals corresponding to loose symbols (seeded in checkWidenedUnions without conflating with widenedLocals)
 	constInits           map[*ir.Local]ir.Expr       // lowered initializers of non-exported const declarations (D-094 freshness)
 	constDecls           map[*ir.Local]*ast.Node     // VariableDeclaration nodes of constInits locals
 	hoistedFresh         map[*ir.Local]bool          // hoisted compiler temps whose value is always a fresh array/tuple or non-container
@@ -894,7 +895,7 @@ func (l *lowerer) variableDeclaration(node *ast.Node) ir.Stmt {
 			return nil
 		}
 		if l.isLoose(symbol) {
-			l.widenedLocals[local] = true
+			l.looseLocals[local] = true
 		}
 		l.markIfWidened(local, initializer, init)
 		if init = l.convert(init, local.Type, initializer); init == nil {

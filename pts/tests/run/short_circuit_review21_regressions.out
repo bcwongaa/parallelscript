@@ -1,0 +1,16 @@
+h2-mod:1,9
+h2-fn:1,9
+h2-rec:1,9
+h2-await:1,9
+h2-yield:1,9
+h2-or:1,9
+h2-sub:2,s
+h2-inst:1,9
+h2-isarr:1,9
+h2-undef:1,9
+h2-wid07:1,9
+h3:0,2,1|0,2|0,2,1|0,2|0,2|0,2|0,s=1|0,0,2
+h4-arrow-2d:2:true
+h4-fnexpr-2d:2:true
+h4-arrow-tup:2:true
+h4-async-obj:2:true

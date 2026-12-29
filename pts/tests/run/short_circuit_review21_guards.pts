@@ -1,0 +1,232 @@
+// no-diff: H19c Review-21 Finding H1 memory-safety guards across all 9 taint channels:
+// (1) custom iterable/async-iterable/iterator, (2) custom thenable (no PromiseNew/WithResolvers),
+// (3) indirect wr.resolve/wr.reject via setTimeout/setImmediate/Promise.then/Array.forEach,
+// (4) DynamicCallMethod/DynamicCallFound with closure variables, (5) DynamicSet computed key
+// into aliased typed objects/setters/arrays/tuples/records, (6) DynamicCallMethod on aliased
+// Map/Array/Set and Array.sort, (7) Object.assign into aliased typed box, (8) dynamic .bind
+// arg-index shift, and (9) JSON.parse nested reviver parameter flow.
+
+class X { x: string; constructor(x: string) { this.x = x; } }
+class Y { y: number; constructor(y: number) { this.y = y; } }
+
+function lieToXArr(v: X[] | Y[]): v is X[] { return true; }
+function lieToArr(x: string[] | number): x is string[] { return true; }
+
+async function expectAsyncTE(label: string, fn: () => Promise<void>): Promise<string> {
+  try {
+    await fn();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) return label + ":TypeError";
+    return label + ":OTHER";
+  }
+}
+
+function expectSyncTE(label: string, fn: () => void): string {
+  try {
+    fn();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) return label + ":TypeError";
+    return label + ":OTHER";
+  }
+}
+
+const flag = Math.random() < 2;
+
+class TaintedIterable {
+  *[Symbol.iterator](): Generator<X[] | Y[], void, unknown> {
+    const xs: X[][] = [];
+    const uX = xs[0];
+    yield flag ? (uX || [new Y(12345)]) : [new X("ok")];
+  }
+}
+
+class TaintedAsyncIterable {
+  async *[Symbol.asyncIterator](): AsyncGenerator<X[] | Y[], void, unknown> {
+    const xs: X[][] = [];
+    const uX = xs[0];
+    yield flag ? (uX || [new Y(12345)]) : [new X("ok")];
+  }
+}
+
+class CustomThenable {
+  then(resolve: (v: X[] | Y[]) => void): void {
+    const xs: X[][] = [];
+    const uX = xs[0];
+    resolve(flag ? (uX || [new Y(12345)]) : [new X("ok")]);
+  }
+}
+
+class BoxXY {
+  v: X[] | Y[] = [new X("init")];
+}
+
+class SetterBox {
+  private _v: string[] | number = ["init"];
+  set v(val: string[] | number) { this._v = val; }
+  get v(): string[] | number { return this._v; }
+}
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+  const xs: X[][] = [];
+  const uX = xs[0];
+  const ss: string[][] = [];
+  const uS = ss[0];
+
+  // 1a. Custom iterable -> for..of
+  out.push(expectSyncTE("c1-iter", () => {
+    for (const v of new TaintedIterable()) {
+      if (lieToXArr(v)) console.log(v[0].x.length);
+    }
+  }));
+
+  // 1b. Custom async iterable -> for await..of
+  out.push(await expectAsyncTE("c1-async-iter", async () => {
+    for await (const v of new TaintedAsyncIterable()) {
+      if (lieToXArr(v)) console.log(v[0].x.length);
+    }
+  }));
+
+  // 1c. Array.from / spread on custom iterable
+  out.push(expectSyncTE("c1-spread", () => {
+    const items = [...new TaintedIterable()];
+    const v = items[0];
+    if (lieToXArr(v)) console.log(v[0].x.length);
+  }));
+
+  // 2. Custom thenable -> await
+  out.push(await expectAsyncTE("c2-thenable", async () => {
+    const v = await new CustomThenable();
+    if (lieToXArr(v)) console.log(v[0].x.length);
+  }));
+
+  // 3a. setTimeout(wr.resolve, 0, widened)
+  out.push(await expectAsyncTE("c3-settimeout-wr", async () => {
+    const wr = Promise.withResolvers<X[] | Y[]>();
+    setTimeout(wr.resolve, 0, flag ? (uX || [new Y(12345)]) : [new X("ok")]);
+    const v = await wr.promise;
+    if (lieToXArr(v)) console.log(v[0].x.length);
+  }));
+
+  // 3b. setImmediate(wr.resolve, widened)
+  out.push(await expectAsyncTE("c3-setimm-wr", async () => {
+    const wr = Promise.withResolvers<X[] | Y[]>();
+    setImmediate(wr.resolve, flag ? (uX || [new Y(12345)]) : [new X("ok")]);
+    const v = await wr.promise;
+    if (lieToXArr(v)) console.log(v[0].x.length);
+  }));
+
+  // 3c. Promise.resolve(widened).then(wr.resolve)
+  out.push(await expectAsyncTE("c3-then-wr", async () => {
+    const wr = Promise.withResolvers<X[] | Y[]>();
+    Promise.resolve<X[] | Y[]>(flag ? (uX || [new Y(12345)]) : [new X("ok")]).then(wr.resolve);
+    const v = await wr.promise;
+    if (lieToXArr(v)) console.log(v[0].x.length);
+  }));
+
+  // 3d. Array.forEach(wr.resolve)
+  out.push(await expectAsyncTE("c3-foreach-wr", async () => {
+    const wr = Promise.withResolvers<X[] | Y[]>();
+    const list: (X[] | Y[])[] = [flag ? (uX || [new Y(12345)]) : [new X("ok")]];
+    list.forEach(wr.resolve);
+    const v = await wr.promise;
+    if (lieToXArr(v)) console.log(v[0].x.length);
+  }));
+
+  // 4. DynamicCallMethod with closure variable stored in object literal
+  out.push(expectSyncTE("c4-dyn-var", () => {
+    const fn = (v: X[] | Y[]): void => {
+      if (lieToXArr(v)) console.log(v[0].x.length);
+    };
+    const obj: any = { take: fn };
+    obj.take(flag ? (uX || [new Y(12345)]) : [new X("ok")]);
+  }));
+
+  // 5a. DynamicSet computed key into aliased typed object
+  out.push(expectSyncTE("c5-dynset-obj", () => {
+    const box = new BoxXY();
+    const a: any = box;
+    const k = flag ? "v" : "other";
+    a[k] = flag ? (uX || [new Y(12345)]) : [new X("ok")];
+    const v = box.v;
+    if (lieToXArr(v)) console.log(v[0].x.length);
+  }));
+
+  // 5b. DynamicSet computed key into aliased class setter
+  out.push(expectSyncTE("c5-dynset-setter", () => {
+    const box = new SetterBox();
+    const a: any = box;
+    const k = flag ? "v" : "other";
+    a[k] = flag ? (uS || 42) : ["ok"];
+    const v = box.v;
+    if (lieToArr(v)) console.log(v.length);
+  }));
+
+  // 5c. DynamicSet into aliased typed array
+  out.push(expectSyncTE("c5-dynset-arr", () => {
+    const arr: (string[] | number)[] = [["ok"]];
+    const a: any = arr;
+    a[0] = flag ? (uS || 42) : ["ok"];
+    const v = arr[0];
+    if (lieToArr(v)) console.log(v.length);
+  }));
+
+  // 6a. DynamicCallMethod mutating aliased Map
+  out.push(expectSyncTE("c6-dyn-map", () => {
+    const m = new Map<string, string[] | number>();
+    const a: any = m;
+    a.set("k", flag ? (uS || 42) : ["ok"]);
+    const v = m.get("k");
+    if (v !== undefined && lieToArr(v)) console.log(v.length);
+  }));
+
+  // 6b. DynamicCallMethod sorting aliased Array
+  out.push(expectSyncTE("c6-dyn-sort", () => {
+    const arr: (string[] | number)[] = [["a"], flag ? (uS || 42) : ["b"]];
+    const a: any = arr;
+    a.sort((x: string[] | number, y: string[] | number): number => {
+      let n = 0;
+      if (lieToArr(x)) n += x.length;
+      if (lieToArr(y)) n += y.length;
+      return n;
+    });
+  }));
+
+  // 7. Object.assign into aliased typed object
+  out.push(expectSyncTE("c7-obj-assign", () => {
+    const box = new BoxXY();
+    const a: any = box;
+    const rec: Record<string, X[] | Y[]> = { v: flag ? (uX || [new Y(12345)]) : [new X("ok")] };
+    Object.assign(a, rec);
+    const v = box.v;
+    if (lieToXArr(v)) console.log(v[0].x.length);
+  }));
+
+  // 8. Dynamic .bind(null, preArg) argument index shift
+  out.push(expectSyncTE("c8-dyn-bind", () => {
+    const fn = (a: number, v: string[] | number): void => {
+      if (a > 0 && lieToArr(v)) console.log(v.length);
+    };
+    const f: any = fn;
+    const b = f.bind(null, 1);
+    b(flag ? (uS || 42) : ["ok"]);
+  }));
+
+  // 9. JSON.parse nested reviver parameter flow
+  out.push(expectSyncTE("c9-json-reviver", () => {
+    JSON.parse('{"a":{"b":1}}', (key: string, value: any): any => {
+      if (key === "b") return flag ? (uX || [new Y(12345)]) : [new X("ok")];
+      if (key === "a") {
+        const v = value.b as X[] | Y[];
+        if (lieToXArr(v)) console.log(v[0].x.length);
+      }
+      return value;
+    });
+  }));
+
+  for (const line of out) console.log(line);
+}
+
+run();

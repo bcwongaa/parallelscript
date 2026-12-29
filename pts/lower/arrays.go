@@ -1472,6 +1472,9 @@ func (l *lowerer) forOfBinding(declaration *ast.Node, elemType ir.Type) (element
 		return nil, nil, false
 	}
 	element = l.newLocal(name.Text(), t)
+	if l.isLoose(symbol) {
+		l.looseLocals[element] = true
+	}
 	if l.isWidenedBinding(symbol, name, t) {
 		l.widenedLocals[element] = true
 	}

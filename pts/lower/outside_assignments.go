@@ -988,7 +988,9 @@ func (l *lowerer) recordWidenedLocal(loc *ir.Local, base ir.Type) {
 // into a checked as-is dynamic conversion so no widened value can ever reach an unchecked C
 // pointer cast or silently copy a container (D-094).
 func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
-	if len(l.widenedIR) == 0 && len(l.widenedLocals) == 0 && len(l.widenedFields) == 0 && len(l.widenedGetters) == 0 {
+	hasAnyWidening := len(l.widenedIR) > 0 || len(l.widenedLocals) > 0 || len(l.widenedFields) > 0 || len(l.widenedGetters) > 0
+	hasLoose := len(l.looseLocals) > 0
+	if !hasAnyWidening && !hasLoose {
 		return
 	}
 	canCarry := func(t ir.Type) bool {
@@ -1008,6 +1010,13 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 	wLocals := maps.Clone(l.widenedLocals)
 	if wLocals == nil {
 		wLocals = map[*ir.Local]bool{}
+	}
+	if !hasAnyWidening {
+		for loc := range l.looseLocals {
+			if loc != nil && canCarry(loc.Type) {
+				wLocals[loc] = true
+			}
+		}
 	}
 	wFields := maps.Clone(l.widenedFields)
 	if wFields == nil {
@@ -1036,10 +1045,13 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 	anyPromiseResolved := false
 	anyPromiseRejected := false
 	anyDynamicSetTainted := false
+	anyIterMethodTainted := false
 
 	// Map virtual methods, interface/variant/instance dispatch targets, accessors, and closures.
 	relatedMethods := map[*ir.Method][]*ir.Method{}
 	methodsByName := map[string][]*ir.Func{}
+	methodClass := map[*ir.Func]*ir.Class{}
+	iterMethodFuncs := map[*ir.Func]bool{}
 	gettersByProp := map[string][]*ir.Func{}
 	settersByProp := map[string][]*ir.Func{}
 	shapeGetterFields := map[string][]*ir.Field{}
@@ -1050,11 +1062,57 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 	var allClosures []*ir.Func
 	allMethodsSet := map[*ir.Func]bool{}
 	var allMethods []*ir.Func
-	addMethod := func(name string, fn *ir.Func) {
+	var allFields []*ir.Field
+	allArraysSet := map[*ir.Array]bool{}
+	var allArrays []*ir.Array
+	allMapsSet := map[*ir.MapType]bool{}
+	var allMaps []*ir.MapType
+	hasPromiseRuntime := false
+	registerArray := func(arr *ir.Array) {
+		if arr != nil && canCarry(arr.Elem) && !allArraysSet[arr] {
+			allArraysSet[arr] = true
+			allArrays = append(allArrays, arr)
+		}
+	}
+	registerMap := func(mp *ir.MapType) {
+		if mp != nil && (canCarry(mp.Key) || canCarry(mp.Value)) && !allMapsSet[mp] {
+			allMapsSet[mp] = true
+			allMaps = append(allMaps, mp)
+		}
+	}
+	registerType := func(t ir.Type) {
+		switch x := t.(type) {
+		case *ir.Array:
+			registerArray(x)
+		case *ir.Rest:
+			registerArray(x.Array)
+		case *ir.MapType:
+			registerMap(x)
+		case *ir.Union:
+			for _, m := range x.Members {
+				switch mm := m.(type) {
+				case *ir.Array:
+					registerArray(mm)
+				case *ir.MapType:
+					registerMap(mm)
+				}
+			}
+		}
+	}
+	addMethod := func(name string, fn *ir.Func, cls *ir.Class) {
 		if fn == nil {
 			return
 		}
 		methodsByName[name] = append(methodsByName[name], fn)
+		if cls != nil && methodClass[fn] == nil {
+			methodClass[fn] = cls
+		}
+		if name == "@@iterator" || name == "@@asyncIterator" || name == "next" {
+			iterMethodFuncs[fn] = true
+		}
+		if name == "then" {
+			hasPromiseRuntime = true
+		}
 		if !allMethodsSet[fn] {
 			allMethodsSet[fn] = true
 			allMethods = append(allMethods, fn)
@@ -1067,13 +1125,20 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 			subclasses[anc] = append(subclasses[anc], class)
 		}
 		for _, field := range class.Fields {
+			if canCarry(field.Type) {
+				allFields = append(allFields, field)
+			}
+			registerType(field.Type)
+			if field.Name == "then" {
+				hasPromiseRuntime = true
+			}
 			if field.Kind == ir.Getter && field.Property != "" {
 				shapeGetterFields[field.Property] = append(shapeGetterFields[field.Property], field)
 			}
 		}
 		for _, m := range class.Methods {
 			if m.Func != nil {
-				addMethod(m.Name, m.Func)
+				addMethod(m.Name, m.Func, class)
 				if m.Kind == ir.Getter {
 					gettersByProp[m.Name] = append(gettersByProp[m.Name], m.Func)
 				} else if m.Kind == ir.Setter {
@@ -1081,7 +1146,7 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 				}
 			}
 			if m.Adapter != nil {
-				addMethod(m.Name, m.Adapter)
+				addMethod(m.Name, m.Adapter, class)
 			}
 			if m.Overrides != nil {
 				for anc := m.Overrides; anc != nil; anc = anc.Overrides {
@@ -1092,13 +1157,13 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		}
 		for _, v := range class.Variants {
 			if v.Method != nil && v.Func != nil {
-				addMethod(v.Method.Name, v.Func)
+				addMethod(v.Method.Name, v.Func, class)
 			}
 		}
 		for _, inst := range class.Instances {
 			if inst.Func != nil {
 				if inst.Name != "" {
-					addMethod(inst.Name, inst.Func)
+					addMethod(inst.Name, inst.Func, class)
 				}
 				if inst.Signature != nil {
 					instancesBySig[inst.Signature] = append(instancesBySig[inst.Signature], inst.Func)
@@ -1113,7 +1178,6 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		}
 	}
 
-	hasPromiseRuntime := false
 	promiseResolvers := map[*ir.Local]bool{}
 	promiseRejecters := map[*ir.Local]bool{}
 
@@ -1153,9 +1217,16 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		return out
 	}
 
+	hasKeyExprs := map[ir.Expr]bool{}
 	for _, f := range funcs {
 		if f == nil {
 			continue
+		}
+		if f.Async || f.AsyncGenerator {
+			hasPromiseRuntime = true
+		}
+		for _, p := range f.Params {
+			registerType(p.Type)
 		}
 		for _, inst := range f.Instances {
 			if inst.Func != nil && inst.Signature != nil {
@@ -1165,8 +1236,15 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		if f.Body == nil {
 			continue
 		}
-		ir.Walk(f.Body.Stmts, func(ir.Stmt) {}, func(e ir.Expr) {
+		ir.Walk(f.Body.Stmts, func(s ir.Stmt) {
+			if ld, ok := s.(*ir.LocalDecl); ok && ld.Local != nil {
+				registerType(ld.Local.Type)
+			}
+		}, func(e ir.Expr) {
+			registerType(e.Type())
 			switch x := e.(type) {
+			case *ir.HasKey:
+				hasKeyExprs[x.X] = true
 			case *ir.MakeClosure:
 				if x.Func != nil {
 					if x.FuncType != nil {
@@ -1191,12 +1269,21 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 						switch {
 						case fld.Kind == ir.Getter && fld.Property != "":
 							gettersByProp[fld.Property] = append(gettersByProp[fld.Property], fn)
+							if methodClass[fn] == nil {
+								methodClass[fn] = x.Shape
+							}
 						case fld.Kind == ir.Setter && fld.Property != "":
 							settersByProp[fld.Property] = append(settersByProp[fld.Property], fn)
 						case fld.Method:
-							addMethod(fld.Name, fn)
+							addMethod(fld.Name, fn, x.Shape)
 						default:
 							closuresByFieldName[fld.Name] = append(closuresByFieldName[fld.Name], fn)
+							if fld.Name == "@@iterator" || fld.Name == "@@asyncIterator" || fld.Name == "next" {
+								iterMethodFuncs[fn] = true
+								if methodClass[fn] == nil {
+									methodClass[fn] = x.Shape
+								}
+							}
 						}
 					}
 				}
@@ -1220,7 +1307,8 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 							}
 						}
 					}
-				case ir.PromiseWithResolvers:
+				case ir.PromiseWithResolvers, ir.PromiseResolve, ir.PromiseReject, ir.PromiseThen, ir.PromiseFinally,
+					ir.PromiseAll, ir.PromiseAllSettled, ir.PromiseAny, ir.PromiseRace:
 					hasPromiseRuntime = true
 				}
 			}
@@ -1581,6 +1669,16 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 			}
 		case *ir.CallBuiltin:
 			switch x.Builtin {
+			case ir.IterationOpen, ir.IteratorOpen, ir.AsyncIteratorOpen, ir.IteratorValue, ir.IterationValue, ir.IterationRest,
+				ir.IteratorGet, ir.IteratorOf, ir.IteratorCall, ir.AsyncIteratorResume, ir.IteratorResultValue,
+				ir.ValueToArray, ir.ValueSpreadItems:
+				if anyIterMethodTainted {
+					return true
+				}
+			case ir.JSONParseRevived:
+				if len(x.Args) >= 2 && callbackReturnsTainted(x.Args[1]) {
+					return true
+				}
 			case ir.PromiseThen:
 				if anyPromiseResolved {
 					return true
@@ -1625,6 +1723,11 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 							}
 						}
 						for _, fn := range closuresByFieldName[k] {
+							if wFuncs[fn] {
+								return true
+							}
+						}
+						for _, fn := range allClosures {
 							if wFuncs[fn] {
 								return true
 							}
@@ -1684,7 +1787,45 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 			return false
 		}
 		wFuncs[fn] = true
+		if cls := methodClass[fn]; cls != nil {
+			markClass(cls)
+		}
+		if iterMethodFuncs[fn] {
+			anyIterMethodTainted = true
+		}
+		if fn.Async {
+			anyPromiseResolved = true
+		}
 		return true
+	}
+	markPromiseSettled := func() bool {
+		if !hasPromiseRuntime {
+			return false
+		}
+		ch := false
+		if !anyPromiseResolved {
+			anyPromiseResolved = true
+			ch = true
+		}
+		if !anyPromiseRejected {
+			anyPromiseRejected = true
+			ch = true
+		}
+		if !anyThrown {
+			anyThrown = true
+			ch = true
+		}
+		return ch
+	}
+	markDynamicPromiseCallback := func(cb ir.Expr) bool {
+		if !hasPromiseRuntime || cb == nil {
+			return false
+		}
+		_, fts, opaque := unwrapCallbacks(cb)
+		if opaque || len(fts) > 0 {
+			return markPromiseSettled()
+		}
+		return false
 	}
 	markArray := func(arr *ir.Array) bool {
 		if arr == nil || wArrays[arr] || !canCarry(arr.Elem) {
@@ -1705,6 +1846,32 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 			return false
 		}
 		return markLocal(fn.Params[idx])
+	}
+	markAllDynamicStorage := func() bool {
+		ch := false
+		for _, fld := range allFields {
+			if markField(fld) {
+				ch = true
+			}
+		}
+		for _, setters := range settersByProp {
+			for _, setter := range setters {
+				if markFuncParam(setter, 1) {
+					ch = true
+				}
+			}
+		}
+		for _, arr := range allArrays {
+			if markArray(arr) {
+				ch = true
+			}
+		}
+		for _, mp := range allMaps {
+			if markMap(mp) {
+				ch = true
+			}
+		}
+		return ch
 	}
 	markAllParams := func(fn *ir.Func, start int) bool {
 		if fn == nil {
@@ -2115,8 +2282,13 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 				case *ir.CallBuiltin:
 					switch e.Builtin {
 					case ir.ObjectAssign:
-						if len(e.Args) >= 2 && argOrContainerTainted(e.Args[1], f) && taintDest(e.Args[0]) {
-							changed = true
+						if len(e.Args) >= 2 && argOrContainerTainted(e.Args[1], f) {
+							if taintDest(e.Args[0]) {
+								changed = true
+							}
+							if e.Args[0].Type() == ir.Value && markAllDynamicStorage() {
+								changed = true
+							}
 						}
 					case ir.DynamicSet:
 						if len(e.Args) >= 3 && argOrContainerTainted(e.Args[2], f) {
@@ -2132,11 +2304,29 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 									wIfaceFieldNames[k] = true
 									changed = true
 								}
+								for _, fld := range allFields {
+									if fld.Name == k && markField(fld) {
+										changed = true
+									}
+								}
 								for _, setter := range settersByProp[k] {
 									if markFuncParam(setter, 1) {
 										changed = true
 									}
 								}
+								for _, mp := range allMaps {
+									if mp.Record && markMap(mp) {
+										changed = true
+									}
+								}
+							} else if markAllDynamicStorage() {
+								changed = true
+							}
+						}
+					case ir.JSONParseRevived:
+						if len(e.Args) >= 2 && callbackReturnsTainted(e.Args[1]) {
+							if taintCallbackAllParams(e.Args[1]) {
+								changed = true
 							}
 						}
 					case ir.IteratorResume, ir.IteratorCall, ir.AsyncIteratorResume:
@@ -2157,12 +2347,18 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 						}
 					case ir.PromiseThen:
 						if len(e.Args) >= 2 && (argOrContainerTainted(e.Args[0], f) || anyPromiseResolved) {
-							if taintCallbackParam(e.Args[1], 0) {
+							if taintCallbackAllParams(e.Args[1]) {
+								changed = true
+							}
+							if markDynamicPromiseCallback(e.Args[1]) {
 								changed = true
 							}
 						}
 						if len(e.Args) >= 3 && (argOrContainerTainted(e.Args[0], f) || anyPromiseRejected || anyThrown) {
-							if taintCallbackParam(e.Args[2], 0) {
+							if taintCallbackAllParams(e.Args[2]) {
+								changed = true
+							}
+							if markDynamicPromiseCallback(e.Args[2]) {
 								changed = true
 							}
 						}
@@ -2171,10 +2367,16 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 							if taintCallbackAllParams(e.Args[0]) {
 								changed = true
 							}
+							if markDynamicPromiseCallback(e.Args[0]) {
+								changed = true
+							}
 						}
 					case ir.ImmediateSet:
 						if len(e.Args) >= 2 && argOrContainerTainted(e.Args[1], f) {
 							if taintCallbackAllParams(e.Args[0]) {
+								changed = true
+							}
+							if markDynamicPromiseCallback(e.Args[0]) {
 								changed = true
 							}
 						}
@@ -2182,40 +2384,19 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 						if len(e.Args) >= 2 {
 							callArgs := e.Args[2:]
 							hasTainted := false
-							hasTaintedSpread := false
 							for _, arg := range callArgs {
 								if argOrContainerTainted(arg, f) {
 									hasTainted = true
-									if _, isSp := arg.(*ir.SpreadArg); isSp {
-										hasTaintedSpread = true
-									}
+									break
 								}
 							}
 							if hasTainted {
-								if hasPromiseRuntime {
-									if !anyPromiseResolved {
-										anyPromiseResolved = true
-										changed = true
-									}
-									if !anyPromiseRejected {
-										anyPromiseRejected = true
-										changed = true
-									}
-									if !anyThrown {
-										anyThrown = true
-										changed = true
-									}
+								if markPromiseSettled() {
+									changed = true
 								}
-								if hasTaintedSpread {
-									if taintCallbackAllParams(e.Args[0]) {
-										changed = true
-									}
-								} else {
-									for i, arg := range callArgs {
-										if argOrContainerTainted(arg, f) && taintCallbackParam(e.Args[0], i) {
-											changed = true
-										}
-									}
+								// Taint all params because dynamic .bind(...) shifts argument indices at runtime.
+								if taintCallbackAllParams(e.Args[0]) {
+									changed = true
 								}
 							}
 						}
@@ -2228,37 +2409,66 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 							recv := e.Args[0]
 							methodName, hasConstName := unwrapStringConst(e.Args[1])
 							callArgs := e.Args[argStart:]
+							recvTainted := argOrContainerTainted(recv, f)
 							if hasConstName && methodName == "then" {
-								if len(callArgs) >= 1 && (argOrContainerTainted(recv, f) || anyPromiseResolved) {
-									if taintCallbackParam(callArgs[0], 0) {
+								if len(callArgs) >= 1 && (recvTainted || anyPromiseResolved) {
+									if taintCallbackAllParams(callArgs[0]) {
+										changed = true
+									}
+									if markDynamicPromiseCallback(callArgs[0]) {
 										changed = true
 									}
 								}
-								if len(callArgs) >= 2 && (argOrContainerTainted(recv, f) || anyPromiseRejected || anyThrown) {
-									if taintCallbackParam(callArgs[1], 0) {
+								if len(callArgs) >= 2 && (recvTainted || anyPromiseRejected || anyThrown) {
+									if taintCallbackAllParams(callArgs[1]) {
+										changed = true
+									}
+									if markDynamicPromiseCallback(callArgs[1]) {
 										changed = true
 									}
 								}
 							} else if hasConstName && methodName == "catch" {
-								if len(callArgs) >= 1 && (argOrContainerTainted(recv, f) || anyPromiseRejected || anyThrown) {
-									if taintCallbackParam(callArgs[0], 0) {
+								if len(callArgs) >= 1 && (recvTainted || anyPromiseRejected || anyThrown) {
+									if taintCallbackAllParams(callArgs[0]) {
+										changed = true
+									}
+									if markDynamicPromiseCallback(callArgs[0]) {
+										changed = true
+									}
+								}
+							}
+							if recvTainted {
+								for _, arg := range callArgs {
+									if taintCallbackAllParams(arg) {
+										changed = true
+									}
+									if markDynamicPromiseCallback(arg) {
 										changed = true
 									}
 								}
 							}
 							hasTainted := false
-							hasTaintedSpread := false
 							for _, arg := range callArgs {
 								if argOrContainerTainted(arg, f) {
 									hasTainted = true
-									if _, isSp := arg.(*ir.SpreadArg); isSp {
-										hasTaintedSpread = true
-									}
+									break
 								}
 							}
 							if hasTainted {
 								if taintDest(recv) {
 									changed = true
+								}
+								if recv.Type() == ir.Value {
+									for _, arr := range allArrays {
+										if markArray(arr) {
+											changed = true
+										}
+									}
+									for _, mp := range allMaps {
+										if markMap(mp) {
+											changed = true
+										}
+									}
 								}
 								if hasPromiseRuntime {
 									if !hasConstName || methodName == "resolve" {
@@ -2278,74 +2488,30 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 										}
 									}
 								}
-								if hasConstName && methodName == "call" {
-									if hasTaintedSpread {
-										if taintCallbackAllParams(recv) {
-											changed = true
-										}
-									} else {
-										for i := 1; i < len(callArgs); i++ {
-											if argOrContainerTainted(callArgs[i], f) && taintCallbackParam(recv, i-1) {
-												changed = true
-											}
-										}
-									}
-								} else if hasConstName && (methodName == "apply" || methodName == "bind") {
+								if hasConstName && (methodName == "call" || methodName == "apply" || methodName == "bind") {
 									if taintCallbackAllParams(recv) {
 										changed = true
 									}
 								} else if hasConstName {
 									for _, fn := range methodsByName[methodName] {
-										if hasTaintedSpread {
-											if markAllParams(fn, 1) {
-												changed = true
-											}
-										} else {
-											for i, arg := range callArgs {
-												if argOrContainerTainted(arg, f) && markFuncParam(fn, i+1) {
-													changed = true
-												}
-											}
+										if markAllParams(fn, 1) {
+											changed = true
 										}
 									}
-									for _, fn := range closuresByFieldName[methodName] {
-										if hasTaintedSpread {
-											if markAllParams(fn, 0) {
-												changed = true
-											}
-										} else {
-											for i, arg := range callArgs {
-												if argOrContainerTainted(arg, f) && markFuncParam(fn, i) {
-													changed = true
-												}
-											}
+									for _, fn := range allClosures {
+										if markAllParams(fn, 0) {
+											changed = true
 										}
 									}
 								} else {
 									for _, fn := range allMethods {
-										if hasTaintedSpread {
-											if markAllParams(fn, 1) {
-												changed = true
-											}
-										} else {
-											for i, arg := range callArgs {
-												if argOrContainerTainted(arg, f) && markFuncParam(fn, i+1) {
-													changed = true
-												}
-											}
+										if markAllParams(fn, 1) {
+											changed = true
 										}
 									}
 									for _, fn := range allClosures {
-										if hasTaintedSpread {
-											if markAllParams(fn, 0) {
-												changed = true
-											}
-										} else {
-											for i, arg := range callArgs {
-												if argOrContainerTainted(arg, f) && markFuncParam(fn, i) {
-													changed = true
-												}
-											}
+										if markAllParams(fn, 0) {
+											changed = true
 										}
 									}
 								}
@@ -2357,10 +2523,23 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 		}
 	}
 
+	var fallbackNode *ast.Node
+	for _, f := range funcs {
+		if n := l.funcNodes[f]; n != nil {
+			fallbackNode = n
+			break
+		}
+	}
 	prevOpt := l.copyShapesOptional
 	l.copyShapesOptional = true
 	defer func() { l.copyShapesOptional = prevOpt }()
 	seenTarget := map[ir.Type]bool{}
+	prepareTarget := func(t ir.Type, node *ast.Node) bool {
+		if node == nil {
+			node = fallbackNode
+		}
+		return l.quietly(func() bool { return l.prepareDynamicTarget(t, node, seenTarget) == "" })
+	}
 	for _, f := range funcs {
 		if f == nil || f.Body == nil {
 			continue
@@ -2371,10 +2550,11 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 			if !ok || fu.To == ir.Void || fu.To == ir.Value {
 				return
 			}
-			if !exprTainted(fu.X, f) {
-				return
-			}
+			tainted := exprTainted(fu.X, f)
 			if fu.X.Type() == ir.Value {
+				if !hasAnyWidening || !tainted {
+					return
+				}
 				// Upgrade already-boxed typed-union FromUnion conversions (e.g. looseRead
 				// or checkedConversion on a widened union binding) to AsIs so container
 				// conversions never silently copy (D-094), and upgrade tainted fresh-array
@@ -2382,13 +2562,13 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 				// copies never silently copy kept inner containers.
 				if b, isBox := fu.X.(*ir.Box); isBox && !fu.AsIs && !l.allowedCopies[fu] && exprTainted(b.X, f) {
 					if isUnion(b.X.Type()) {
-						if !isCheckedClass(fu.To) && l.prepareDynamicTarget(fu.To, fnNode, seenTarget) == "" {
+						if !isCheckedClass(fu.To) && prepareTarget(fu.To, fnNode) {
 							fu.AsIs = true
 							fu.Defined = false
 						}
 					} else if srcArr, ok := b.X.Type().(*ir.Array); ok {
 						if dstArr, ok := fu.To.(*ir.Array); ok && mayCopyContainerElement(srcArr.Elem, dstArr.Elem) {
-							if l.prepareDynamicTarget(fu.To, fnNode, seenTarget) == "" {
+							if prepareTarget(fu.To, fnNode) {
 								fu.AsIs = true
 								fu.Fresh = true
 								fu.Defined = false
@@ -2398,13 +2578,26 @@ func (l *lowerer) checkWidenedUnions(funcs []*ir.Func) {
 				}
 				return
 			}
+			if !tainted {
+				if !hasAnyWidening {
+					return
+				}
+				if hasKeyExprs[fu] {
+					return
+				}
+				if u, ok := fu.X.Type().(*ir.Union); ok && isUpcastOfMembers(u, fu.To) {
+					return
+				}
+			} else if !hasAnyWidening && fu.Defined {
+				return
+			}
 			if isCheckedClass(fu.To) {
 				// Clear Defined so cgen emits pts_value_as_instance rather than an unchecked
 				// cast after pts_value_defined.
 				fu.Defined = false
 				return
 			}
-			if l.prepareDynamicTarget(fu.To, fnNode, seenTarget) == "" {
+			if prepareTarget(fu.To, fnNode) {
 				fu.X = box(fu.X)
 				fu.AsIs = true
 				fu.Defined = false

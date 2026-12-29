@@ -261,6 +261,9 @@ func (l *lowerer) bindName(name *ast.Node, value ir.Expr, node *ast.Node) ir.Stm
 	if local == nil {
 		return nil
 	}
+	if l.isLoose(symbol) {
+		l.looseLocals[local] = true
+	}
 	if value.Type() == ir.Value && !isTypedElementRead(value) {
 		value = l.patternItem(value, local.Type, l.isLoose(symbol), node)
 	}

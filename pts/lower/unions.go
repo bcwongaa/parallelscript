@@ -659,10 +659,13 @@ func satisfiesParent(node *ast.Node) *ast.Node {
 }
 
 type literalPathStep struct {
-	kind     int // 0: array/tuple elem, 1: array spread, 2: object property
+	kind     int // 0: array/tuple elem, 1: array spread, 2: object property, 3: function/method return/yield, 4: Promise.resolve unwrap
 	elemIdx  int
 	propName string
 	literal  *ast.Node
+	isAsync  bool
+	isGen    bool
+	isYield  bool
 }
 
 // propertyKeyName returns the static property name of a PropertyAssignment, if known.
@@ -780,6 +783,102 @@ func (l *lowerer) literalContextualType(node *ast.Node) *checker.Type {
 			steps = append(steps, literalPathStep{kind: 2, propName: propName, literal: parent.Parent})
 			cur = parent.Parent
 			continue
+		case ast.KindCallExpression:
+			call := parent.AsCallExpression()
+			if len(call.Arguments.Nodes) == 1 && call.Arguments.Nodes[0] == cur {
+				callee := ast.SkipParentheses(call.Expression)
+				if callee.Kind == ast.KindPropertyAccessExpression && callee.AsPropertyAccessExpression().Name().Text() == "resolve" && l.isPromiseType(l.typeAt(parent)) {
+					steps = append(steps, literalPathStep{kind: 4})
+					cur = parent
+					continue
+				}
+			}
+			goto doneWalk
+		case ast.KindArrowFunction:
+			if parent.Body() != cur || parent.Type() != nil {
+				goto doneWalk
+			}
+			steps = append(steps, literalPathStep{
+				kind:    3,
+				isAsync: ast.HasSyntacticModifier(parent, ast.ModifierFlagsAsync),
+			})
+			cur = parent
+			continue
+		case ast.KindReturnStatement, ast.KindYieldExpression:
+			isYield := parent.Kind == ast.KindYieldExpression
+			if isYield {
+				y := parent.AsYieldExpression()
+				if y.AsteriskToken != nil || y.Expression != cur {
+					goto doneWalk
+				}
+			} else if parent.Expression() != cur {
+				goto doneWalk
+			}
+			fn := ast.GetContainingFunction(parent)
+			if fn == nil || fn.Type() != nil {
+				goto doneWalk
+			}
+			switch fn.Kind {
+			case ast.KindArrowFunction:
+				if isYield {
+					goto doneWalk
+				}
+				steps = append(steps, literalPathStep{
+					kind:    3,
+					isAsync: ast.HasSyntacticModifier(fn, ast.ModifierFlagsAsync),
+				})
+				cur = fn
+				continue
+			case ast.KindFunctionExpression:
+				isGen := fn.AsFunctionExpression().AsteriskToken != nil
+				if isYield && !isGen {
+					goto doneWalk
+				}
+				steps = append(steps, literalPathStep{
+					kind:    3,
+					isAsync: ast.HasSyntacticModifier(fn, ast.ModifierFlagsAsync),
+					isGen:   isGen,
+					isYield: isYield,
+				})
+				cur = fn
+				continue
+			case ast.KindMethodDeclaration:
+				if fn.Parent == nil || fn.Parent.Kind != ast.KindObjectLiteralExpression {
+					goto doneWalk
+				}
+				isGen := fn.AsMethodDeclaration().AsteriskToken != nil
+				if isYield && !isGen {
+					goto doneWalk
+				}
+				propName, ok := l.propertyKeyName(fn)
+				if !ok {
+					goto doneWalk
+				}
+				steps = append(steps,
+					literalPathStep{
+						kind:    3,
+						isAsync: ast.HasSyntacticModifier(fn, ast.ModifierFlagsAsync),
+						isGen:   isGen,
+						isYield: isYield,
+					},
+					literalPathStep{kind: 2, propName: propName, literal: fn.Parent},
+				)
+				cur = fn.Parent
+				continue
+			case ast.KindGetAccessor:
+				if isYield || fn.Parent == nil || fn.Parent.Kind != ast.KindObjectLiteralExpression {
+					goto doneWalk
+				}
+				propName, ok := l.propertyKeyName(fn)
+				if !ok {
+					goto doneWalk
+				}
+				steps = append(steps, literalPathStep{kind: 2, propName: propName, literal: fn.Parent})
+				cur = fn.Parent
+				continue
+			default:
+				goto doneWalk
+			}
 		case ast.KindConditionalExpression:
 			cond := parent.AsConditionalExpression()
 			if cond.WhenTrue != cur && cond.WhenFalse != cur {
@@ -909,6 +1008,75 @@ doneWalk:
 				propType = resolveObj(nonNull)
 			}
 			t = propType
+		case 3: // function/method return or generator yield
+			extractRet := func(fnType *checker.Type) *checker.Type {
+				sigs := l.checker.GetSignaturesOfType(fnType, checker.SignatureKindCall)
+				if len(sigs) != 1 {
+					return nil
+				}
+				ret := l.returnTypeOf(sigs[0])
+				if ret == nil {
+					return nil
+				}
+				if step.isGen {
+					yielded, returned, _ := l.iterationTypes(ret)
+					if step.isYield {
+						return yielded
+					}
+					return returned
+				}
+				if step.isAsync {
+					if l.isPromiseType(ret) {
+						if args := l.checker.GetTypeArguments(ret); len(args) > 0 {
+							return args[0]
+						}
+					}
+				}
+				return ret
+			}
+			if nonNull.Flags()&checker.TypeFlagsUnion != 0 {
+				var rets []*checker.Type
+				for _, m := range nonNull.Types() {
+					if r := extractRet(m); r != nil {
+						rets = append(rets, r)
+					}
+				}
+				if len(rets) == 1 {
+					t = rets[0]
+				} else if len(rets) > 1 {
+					t = l.checker.GetUnionType(rets)
+				} else {
+					t = nil
+				}
+			} else {
+				t = extractRet(nonNull)
+			}
+		case 4: // Promise.resolve(...) unwrap
+			unwrapPromise := func(p *checker.Type) *checker.Type {
+				if l.isPromiseType(p) {
+					if args := l.checker.GetTypeArguments(p); len(args) > 0 {
+						return args[0]
+					}
+				}
+				return nil
+			}
+			if nonNull.Flags()&checker.TypeFlagsUnion != 0 {
+				var inners []*checker.Type
+				for _, m := range nonNull.Types() {
+					if in := unwrapPromise(m); in != nil {
+						inners = append(inners, in)
+					}
+				}
+				if len(inners) == 1 {
+					t = inners[0]
+				} else if len(inners) > 1 {
+					t = l.checker.GetUnionType(inners)
+				} else {
+					t = nil
+				}
+			} else {
+				t = unwrapPromise(nonNull)
+			}
 		}
 	}
 	if t == nil {
@@ -2968,6 +3136,16 @@ func (l *lowerer) isNeverArrayType(t *checker.Type) bool {
 	return elem != nil && elem.Flags()&checker.TypeFlagsNever != 0
 }
 
+func (l *lowerer) containsNeverArrayType(t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		return slices.ContainsFunc(t.Types(), l.isNeverArrayType)
+	}
+	return l.isNeverArrayType(t)
+}
+
 func firstArrayMember(u *ir.Union) *ir.Array {
 	for _, m := range u.Members {
 		if arr, ok := m.(*ir.Array); ok {
@@ -2977,8 +3155,8 @@ func firstArrayMember(u *ir.Union) *ir.Array {
 	return nil
 }
 
-// convertEmptyArrayLiteral replaces an empty array literal (including through Sequence/Bind
-// wrappers such as `(side(), [])`) with an empty array of type target.
+// convertEmptyArrayLiteral replaces an empty array literal (including through Sequence/Bind/Conditional
+// wrappers such as `(side(), [])` or `flag ? [] : []`) with an empty array of type target.
 func convertEmptyArrayLiteral(value ir.Expr, target *ir.Array) (ir.Expr, bool) {
 	switch x := value.(type) {
 	case *ir.NewArray:
@@ -2993,6 +3171,12 @@ func convertEmptyArrayLiteral(value ir.Expr, target *ir.Array) (ir.Expr, bool) {
 		if in, ok := convertEmptyArrayLiteral(x.In, target); ok {
 			return &ir.Bind{Local: x.Local, Value: x.Value, In: in}, true
 		}
+	case *ir.Conditional:
+		if th, ok := convertEmptyArrayLiteral(x.Then, target); ok {
+			if el, ok := convertEmptyArrayLiteral(x.Else, target); ok {
+				return &ir.Conditional{Cond: x.Cond, Then: th, Else: el}, true
+			}
+		}
 	}
 	return nil, false
 }
@@ -3002,6 +3186,10 @@ func isEmptyArrayLiteralNode(node *ast.Node) bool {
 		return false
 	}
 	inner := rightValue(node)
+	if inner.Kind == ast.KindConditionalExpression {
+		cond := inner.AsConditionalExpression()
+		return isEmptyArrayLiteralNode(cond.WhenTrue) && isEmptyArrayLiteralNode(cond.WhenFalse)
+	}
 	return inner.Kind == ast.KindArrayLiteralExpression && len(inner.AsArrayLiteralExpression().Elements.Nodes) == 0
 }
 
@@ -3025,15 +3213,23 @@ func (l *lowerer) emptyArrayFits(target ir.Type, isLiteral bool) bool {
 // right` as left alone even though an out-of-bounds element or missing record entry may be
 // undefined at run time (`sorted[1]?.amount ?? "none"`), so right's type is added — except
 // when right is an untyped `new Map()`/`new Set()` or a `never[]` empty array that converts
-// directly into required without introducing a `value[]` union member.
+// directly into required without introducing a `value[]` union member. When left may hold
+// nullish and right contains a non-literal `never[]` that does not fit directly into a
+// multi-array union, right's type is likewise included so the intermediate union narrows
+// back via checkedProgramConversion.
 func (l *lowerer) nullishFallbackType(node, left, right *ast.Node, required *checker.Type) *checker.Type {
+	rightType := l.typeAt(right)
 	if mayHoldNullish(l.typeAt(left)) {
+		if l.containsNeverArrayType(rightType) {
+			if reqIR := l.irTypeOrNone(required, node); reqIR != nil && !l.emptyArrayFits(reqIR, isEmptyArrayLiteralNode(right)) {
+				return l.checker.GetUnionType([]*checker.Type{required, rightType})
+			}
+		}
 		return required
 	}
 	if l.untypedCollectionContext(rightValue(right)) != nil {
 		return required
 	}
-	rightType := l.typeAt(right)
 	if l.isNeverArrayType(rightType) {
 		if reqIR := l.irTypeOrNone(required, node); reqIR != nil && l.emptyArrayFits(reqIR, isEmptyArrayLiteralNode(right)) {
 			return required
@@ -4126,6 +4322,12 @@ func (l *lowerer) widenedRefUnionSeen(node *ast.Node, seen map[*ast.Symbol]bool)
 				return combineUnion(uL, uR, true)
 			}
 			if uL != nil {
+				if isEmptyArrayLiteralNode(b.Right) && firstArrayMember(uL) != nil {
+					if u, ok := l.withoutNullish(uL).(*ir.Union); ok {
+						return u
+					}
+					return nil
+				}
 				return combineUnion(uL, l.irTypeOrNone(l.typeAt(b.Right), b.Right), true)
 			}
 			if uR != nil {

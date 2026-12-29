@@ -1,0 +1,74 @@
+// H19c Review-21 Finding M1 D-094 guard: async arrows, async function expressions,
+// and async methods inside `satisfies` must not widen kept containers past the inferred
+// `satisfies` return type and silently copy them across `await`.
+// error: short_circuit_kept_satisfies_fn_copy.pts:25:
+// error: short_circuit_kept_satisfies_fn_copy.pts:31:
+// error: short_circuit_kept_satisfies_fn_copy.pts:37:
+// error: short_circuit_kept_satisfies_fn_copy.pts:43:
+// error: short_circuit_kept_satisfies_fn_copy.pts:49:
+// error: short_circuit_kept_satisfies_fn_copy.pts:55:
+// error: short_circuit_kept_satisfies_fn_copy.pts:62:
+// error: short_circuit_kept_satisfies_fn_copy.pts:70:
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+
+const flag = Math.random() < 2;
+
+export async function testAsyncArrowArr(uBaseArr: Base[] | undefined, kept: Sub[]): Promise<void> {
+  const fn = (async () => ({ a: flag ? (uBaseArr || kept) : null })) satisfies () => Promise<{ a: Base[] | Sub[] | null }>;
+  const r = await fn();
+  if (r.a !== null) r.a.push(new Base("p"));
+}
+
+export async function testAsyncArrowMap(uBaseMap: Map<string, Base> | undefined, keptMap: Map<string, Sub>): Promise<void> {
+  const fn = (async () => ({ m: flag ? (uBaseMap || keptMap) : null })) satisfies () => Promise<{ m: Map<string, Base> | Map<string, Sub> | null }>;
+  const r = await fn();
+  if (r.m !== null) r.m.set("b", new Base("p"));
+}
+
+export async function testAsyncArrowSet(uBaseSet: Set<Base> | undefined, keptSet: Set<Sub>): Promise<void> {
+  const fn = (async () => ({ s: flag ? (uBaseSet || keptSet) : null })) satisfies () => Promise<{ s: Set<Base> | Set<Sub> | null }>;
+  const r = await fn();
+  if (r.s !== null) r.s.add(new Base("p"));
+}
+
+export async function testAsyncArrowRec(uBaseRec: Record<string, Base> | undefined, keptRec: Record<string, Sub>): Promise<void> {
+  const fn = (async () => ({ r: flag ? (uBaseRec || keptRec) : null })) satisfies () => Promise<{ r: Record<string, Base> | Record<string, Sub> | null }>;
+  const r = await fn();
+  if (r.r !== null) r.r["b"] = new Base("p");
+}
+
+export async function testAsyncArrowTup(uBaseTup: [Base, number] | undefined, keptTup: [Sub, number]): Promise<void> {
+  const fn = (async () => ({ t: flag ? (uBaseTup || keptTup) : null })) satisfies () => Promise<{ t: [Base, number] | [Sub, number] | null }>;
+  const r = await fn();
+  if (r.t !== null) r.t[0] = new Base("p");
+}
+
+export async function testAsyncFnExpr(uBaseArr: Base[] | undefined, kept: Sub[]): Promise<void> {
+  const fn = (async function () { return { a: flag ? (uBaseArr || kept) : null }; }) satisfies () => Promise<{ a: Base[] | Sub[] | null }>;
+  const r = await fn();
+  if (r.a !== null) r.a.push(new Base("p"));
+}
+
+export async function testAsyncMethod(uBaseArr: Base[] | undefined, kept: Sub[]): Promise<void> {
+  const obj = {
+    async m() { return { a: flag ? (uBaseArr || kept) : null }; },
+  } satisfies { m(): Promise<{ a: Base[] | Sub[] | null }> };
+  const r = await obj.m();
+  if (r.a !== null) r.a.push(new Base("p"));
+}
+
+export async function testAsyncPropArrow(uBaseArr: Base[] | undefined, kept: Sub[]): Promise<void> {
+  const obj = {
+    fn: async () => ({ a: flag ? (uBaseArr || kept) : null }),
+  } satisfies { fn: () => Promise<{ a: Base[] | Sub[] | null }> };
+  const r = await obj.fn();
+  if (r.a !== null) r.a.push(new Base("p"));
+}

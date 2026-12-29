@@ -1,0 +1,206 @@
+// H19c Review-21 regressions (Node-compared):
+// (H2) Soundly narrowed union-typed loose locals (`const u = arr[0]`, `rec[k]`) keep
+//      clean `?? []`, `|| []`, `?? [new Sub()]`, and hoisted await/yield coalescing,
+//      plus narrowed widened locals (`wid07`).
+// (H3) Multi-array nullable unions (`number[] | string[] | null`) with non-literal `never[]`
+//      fallbacks (`flag ? [] : []`, `flag && []`, `makeEmpty()`, `empty`, `(++s, empty)`).
+// (H4) Valid nested array/tuple literals returned by arrows/functions inside `satisfies`
+//      keep exact container aliasing with no spurious Fresh+AsIs TypeError.
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+class Tag { t = 1; }
+
+const flag = Math.random() < 2;
+const flagFalse = Math.random() < 0;
+
+// --- H2 module-scope loose locals ---
+const modArr: (number[] | string | null)[] = [null];
+const modU = modArr[0];
+let modH2 = "";
+if (typeof modU !== "string") {
+  const x = modU ?? [];
+  x.push(9);
+  modH2 = x.length + "," + x[0];
+}
+
+// --- H3 helpers ---
+function makeEmpty(): never[] {
+  return [];
+}
+function h3Cond(v: number[] | string[] | null): number {
+  return (v ?? (flag ? [] : [])).length;
+}
+function h3MakeEmpty(v: number[] | string[] | null): number {
+  return (v ?? makeEmpty()).length;
+}
+function h3ConstEmpty(v: number[] | string[] | null): number {
+  const empty: never[] = [];
+  return (v ?? empty).length;
+}
+function h3ParamEmpty(v: number[] | string[] | null, empty: never[]): number {
+  return (v ?? empty).length;
+}
+function h3Logical(v: number[] | string[] | null): number {
+  const x = v ?? (flag && []);
+  return Array.isArray(x) ? x.length : -1;
+}
+function h3ThreeArr(v: number[] | string[] | boolean[] | null): number {
+  return (v ?? (flag ? [] : [])).length;
+}
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+
+  // H2: soundly narrowed loose locals (module, fn, record, hoisted await/yield, ||, Sub[], instanceof, Array.isArray, empty arr, wid07)
+  {
+    out.push("h2-mod:" + modH2);
+
+    const a1: (number[] | string | null)[] = [null];
+    const u1 = a1[0];
+    if (typeof u1 !== "string") {
+      const x = u1 ?? [];
+      x.push(9);
+      out.push("h2-fn:" + x.length + "," + x[0]);
+    }
+
+    const rec: Record<string, number[] | string | null> = { a: null };
+    const uRec = rec["a"];
+    if (typeof uRec !== "string") {
+      const x = uRec ?? [];
+      x.push(9);
+      out.push("h2-rec:" + x.length + "," + x[0]);
+    }
+
+    const tick = async (): Promise<number> => 1;
+    if (typeof u1 !== "string") {
+      const x = u1 ?? (await tick(), []);
+      x.push(9);
+      out.push("h2-await:" + x.length + "," + x[0]);
+    }
+
+    function* g(): Generator<number, string, number> {
+      const ga: (number[] | string | null)[] = [null];
+      const gu = ga[0];
+      if (typeof gu !== "string") {
+        const gx = gu ?? (yield 1, []);
+        gx.push(9);
+        return gx.length + "," + gx[0];
+      }
+      return "none";
+    }
+    const it = g();
+    it.next();
+    out.push("h2-yield:" + it.next(2).value);
+
+    if (typeof u1 !== "string") {
+      const x = u1 || [];
+      x.push(9);
+      out.push("h2-or:" + x.length + "," + x[0]);
+    }
+
+    const ab: (Base[] | string | null)[] = [null];
+    const ub = ab[0];
+    if (typeof ub !== "string") {
+      const x = ub ?? [new Sub("s", "e")];
+      x.push(new Base("b"));
+      out.push("h2-sub:" + x.length + "," + x[0].name);
+    }
+
+    const at: (number[] | Tag | null)[] = [null];
+    const ut = at[0];
+    if (!(ut instanceof Tag)) {
+      const x = ut ?? [];
+      x.push(9);
+      out.push("h2-inst:" + x.length + "," + x[0]);
+    }
+
+    if (u1 === null || Array.isArray(u1)) {
+      const x = u1 ?? [];
+      x.push(9);
+      out.push("h2-isarr:" + x.length + "," + x[0]);
+    }
+
+    const emptySrc: (number[] | string | null)[] = [];
+    const uEmpty = emptySrc[0];
+    if (typeof uEmpty !== "string") {
+      const x = uEmpty ?? [];
+      x.push(9);
+      out.push("h2-undef:" + x.length + "," + x[0]);
+    }
+
+    // wid07: genuinely widened local soundly narrowed before v ?? []
+    const wSrc: number[][] = [[1]];
+    const uW = wSrc[0];
+    const w: number[] | string = flag ? (uW || "x") : [1];
+    if (Array.isArray(w)) {
+      const v: number[] | string | null = flagFalse ? w : null;
+      const x = v ?? [];
+      x.push(9);
+      out.push("h2-wid07:" + x.length + "," + x[0]);
+    }
+  }
+
+  // H3: multi-array unions with non-literal never[] fallbacks
+  {
+    let side = 0;
+    const empty: never[] = [];
+    const nullV: number[] | string[] | null = flagFalse ? [1] : (flagFalse ? ["a"] : null);
+    const commaX = nullV ?? (++side, empty);
+    const rec: Record<string, number[] | string[] | null> = { a: [1, 2], c: null };
+    const rMissing = rec["missing"] ?? (flag ? [] : []);
+    const rNull = rec["c"] ?? (flag ? [] : []);
+    const rPres = rec["a"] ?? (flag ? [] : []);
+    out.push(
+      "h3:" +
+      h3Cond(null) + "," + h3Cond([1, 2]) + "," + h3Cond(["a"]) + "|" +
+      h3MakeEmpty(null) + "," + h3MakeEmpty([1, 2]) + "|" +
+      h3ConstEmpty(null) + "," + h3ConstEmpty([1, 2]) + "," + h3ConstEmpty(["a"]) + "|" +
+      h3ParamEmpty(null, []) + "," + h3ParamEmpty([1, 2], []) + "|" +
+      h3Logical(null) + "," + h3Logical([1, 2]) + "|" +
+      h3ThreeArr(null) + "," + h3ThreeArr([true, false]) + "|" +
+      commaX.length + ",s=" + side + "|" +
+      rMissing.length + "," + rNull.length + "," + rPres.length
+    );
+  }
+
+  // H4: valid nested array/tuple literals returned from arrow/fnexpr inside satisfies
+  {
+    const baseArrs: Base[][] = [];
+    const uBaseArr = baseArrs[0];
+
+    const b1: Base[] = [new Base("b0")];
+    const fn1 = (() => [[flag ? (uBaseArr || b1) : null]]) satisfies () => (Base[] | Sub[] | null)[][];
+    const r1 = fn1()[0][0];
+    if (r1 !== null) r1.push(new Base("p"));
+    out.push("h4-arrow-2d:" + b1.length + ":" + (r1 === b1));
+
+    const b2: Base[] = [new Base("b0")];
+    const fn2 = (function () { return [[flag ? (uBaseArr || b2) : null]]; }) satisfies () => (Base[] | Sub[] | null)[][];
+    const r2 = fn2()[0][0];
+    if (r2 !== null) r2.push(new Base("p"));
+    out.push("h4-fnexpr-2d:" + b2.length + ":" + (r2 === b2));
+
+    const b3: Base[] = [new Base("b0")];
+    const fn3 = (() => [[flag ? (uBaseArr || b3) : null, 1]]) satisfies () => [Base[] | Sub[] | null, number][];
+    const r3 = fn3()[0][0];
+    if (r3 !== null) r3.push(new Base("p"));
+    out.push("h4-arrow-tup:" + b3.length + ":" + (r3 === b3));
+
+    const b4: Base[] = [new Base("b0")];
+    const fn4 = (async () => ({ a: flag ? (uBaseArr || b4) : null })) satisfies () => Promise<{ a: Base[] | Sub[] | null }>;
+    const r4 = (await fn4()).a;
+    if (r4 !== null) r4.push(new Base("p"));
+    out.push("h4-async-obj:" + b4.length + ":" + (r4 === b4));
+  }
+
+  for (const line of out) console.log(line);
+}
+
+run();

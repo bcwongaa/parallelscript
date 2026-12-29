@@ -1,0 +1,17 @@
+c1-iter:TypeError
+c1-async-iter:TypeError
+c1-spread:TypeError
+c2-thenable:TypeError
+c3-settimeout-wr:TypeError
+c3-setimm-wr:TypeError
+c3-then-wr:TypeError
+c3-foreach-wr:TypeError
+c4-dyn-var:TypeError
+c5-dynset-obj:TypeError
+c5-dynset-setter:TypeError
+c5-dynset-arr:TypeError
+c6-dyn-map:TypeError
+c6-dyn-sort:TypeError
+c7-obj-assign:TypeError
+c8-dyn-bind:TypeError
+c9-json-reviver:TypeError
