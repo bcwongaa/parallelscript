@@ -1159,3 +1159,58 @@ func TestMacOSSystemRootAnchorLoader(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchSelfConnectRecovery(t *testing.T) {
+	t.Parallel()
+	tc, err := toolchain.New()
+	assert.NilError(t, err)
+	lab := startTLSLab(t)
+	httpsPort := strings.TrimPrefix(lab.base("127.0.0.1"), "https://127.0.0.1:")
+	httpPort := strings.TrimPrefix(lab.base("plain"), "http://127.0.0.1:")
+	hasIPv6 := "0"
+	if !slices.Contains(lab.absent, "by IPv6 address ") {
+		hasIPv6 = "1"
+	}
+	dir := t.TempDir()
+
+	for _, profile := range []struct {
+		name string
+		p    toolchain.Profile
+	}{
+		{"release", toolchain.Release},
+		{"sanitize", toolchain.Sanitize},
+	} {
+		t.Run(profile.name, func(t *testing.T) {
+			rt, err := tc.Runtime(t.Context(), profile.p)
+			assert.NilError(t, err)
+			rt.IncludeDirs = append(rt.IncludeDirs, filepath.Join(tc.Home, "pts/runtime/src"))
+			exe := filepath.Join(dir, "self_connect-"+profile.name)
+			assert.NilError(t, tc.CompileProgram(t.Context(), rt, []string{"testdata/fetch_self_connect/self_connect.c"}, exe))
+			env := []string{
+				"NODE_EXTRA_CA_CERTS=" + lab.trusted,
+				"ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0",
+			}
+			got := runTLSProgram(t, env, exe, httpsPort, httpPort, hasIPv6)
+			assert.Equal(t, got.exitCode, 0, "stdout:\n%s\nstderr:\n%s", got.stdout, got.stderr)
+			lines := strings.Split(strings.TrimRight(got.stdout, "\n"), "\n")
+			wantCount := 7
+			if hasIPv6 == "1" {
+				wantCount = 10
+			}
+			assert.Equal(t, len(lines), wantCount, "stdout:\n%s\nstderr:\n%s", got.stdout, got.stderr)
+			assert.Equal(t, lines[0], "https-ipv4-fallback: ok=1 status=200 body=n 673 connects=2 self=1")
+			assert.Equal(t, lines[1], "http-ipv4-fallback: ok=1 status=200 body=n 673 connects=2 self=1")
+			assert.Assert(t, strings.HasPrefix(lines[2], "sole-ipv4-https: ok=0 code=ECONNREFUSED msg=connect ECONNREFUSED 127.0.0.1:") && strings.HasSuffix(lines[2], " connects=1 self=1"), "got: %s", lines[2])
+			assert.Assert(t, strings.HasPrefix(lines[3], "sole-ipv4-http: ok=0 code=ECONNREFUSED msg=connect ECONNREFUSED 127.0.0.1:") && strings.HasSuffix(lines[3], " connects=1 self=1"), "got: %s", lines[3])
+			assert.Equal(t, lines[4], "normal-https: ok=1 status=200 body=n 673 connects=1 self=0")
+			assert.Equal(t, lines[5], "normal-http: ok=1 status=200 body=n 673 connects=1 self=0")
+			assert.Equal(t, lines[6], "abort-during-retry: ok=0 code=ABORTED msg= connects=1 self=1")
+			if hasIPv6 == "1" {
+				assert.Equal(t, lines[7], "https-ipv6-fallback: ok=1 status=200 body=n 673 connects=2 self=1")
+				assert.Equal(t, lines[8], "http-ipv6-fallback: ok=1 status=200 body=n 673 connects=2 self=1")
+				assert.Assert(t, strings.HasPrefix(lines[9], "sole-ipv6-https: ok=0 code=ECONNREFUSED msg=connect ECONNREFUSED ::1:") && strings.HasSuffix(lines[9], " connects=1 self=1"), "got: %s", lines[9])
+			}
+			assert.Equal(t, got.stderr, "")
+		})
+	}
+}

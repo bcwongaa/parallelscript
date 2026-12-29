@@ -25,10 +25,12 @@
 #include "tls_internal.h"
 
 #include <arpa/inet.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <uv.h>
 
 enum {
@@ -558,6 +560,50 @@ static int start_secure(client *c) {
   return error;
 }
 
+/* Whether two socket endpoints name the same address and port (used to detect TCP self-connect). */
+static bool same_endpoint(const struct sockaddr_storage *a, int a_len, const struct sockaddr_storage *b, int b_len) {
+  int family_end = (int)(offsetof(struct sockaddr_storage, ss_family) + sizeof a->ss_family);
+  if (a_len < family_end || b_len < family_end || a->ss_family != b->ss_family) {
+    return false;
+  }
+  if (a->ss_family == AF_INET) {
+    if (a_len < (int)sizeof(struct sockaddr_in) || b_len < (int)sizeof(struct sockaddr_in)) {
+      return false;
+    }
+    struct sockaddr_in x, y;
+    memcpy(&x, a, sizeof x);
+    memcpy(&y, b, sizeof y);
+    return x.sin_port == y.sin_port && x.sin_addr.s_addr == y.sin_addr.s_addr;
+  }
+  if (a->ss_family == AF_INET6) {
+    if (a_len < (int)sizeof(struct sockaddr_in6) || b_len < (int)sizeof(struct sockaddr_in6)) {
+      return false;
+    }
+    struct sockaddr_in6 x, y;
+    memcpy(&x, a, sizeof x);
+    memcpy(&y, b, sizeof y);
+    return x.sin6_port == y.sin6_port && memcmp(&x.sin6_addr, &y.sin6_addr, sizeof x.sin6_addr) == 0 &&
+           x.sin6_scope_id == y.sin6_scope_id;
+  }
+  return false;
+}
+
+/*
+ * Whether tcp connected to itself via TCP simultaneous open: when no server listens on a
+ * loopback address whose port is in the OS ephemeral range (e.g. localhost trying an unbound
+ * [::1] before 127.0.0.1), the kernel can assign the destination port as the client's own
+ * local port. Treat it as ECONNREFUSED so fetch closes the socket and tries the next address.
+ */
+static bool is_self_connect(const uv_tcp_t *tcp) {
+  struct sockaddr_storage local, peer;
+  int local_len = (int)sizeof local, peer_len = (int)sizeof peer;
+  if (uv_tcp_getsockname(tcp, (struct sockaddr *)&local, &local_len) != 0 ||
+      uv_tcp_getpeername(tcp, (struct sockaddr *)&peer, &peer_len) != 0) {
+    return false;
+  }
+  return same_endpoint(&local, local_len, &peer, peer_len);
+}
+
 static void on_connected(uv_connect_t *connect, int status) {
   client *c = connect->data;
   if (c->done) {
@@ -565,6 +611,10 @@ static void on_connected(uv_connect_t *connect, int status) {
   }
   if (status < 0) {
     retry(c, status);
+    return;
+  }
+  if (is_self_connect(&c->tcp)) {
+    retry(c, UV_ECONNREFUSED);
     return;
   }
   int error = c->secure ? start_secure(c) : write_request(c);
