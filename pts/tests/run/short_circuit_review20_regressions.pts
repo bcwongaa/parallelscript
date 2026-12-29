@@ -1,0 +1,208 @@
+// H19c Review-20 regressions (Node-compared):
+// (H2) Valid nested `satisfies` array/tuple/object literals keep container aliasing with no spurious TypeError.
+// (H3) Ordinary union-annotated locals initialized/assigned from conditionals are not falsely widened.
+// (H4) Empty array literal `[]` converts cleanly into multi-array unions in `??` (and with comma/hoisting).
+// (H5) `widenFromChild` does not widen a non-widening `||`/`??` to an enclosing union context.
+// (L4) Evaluation order before a throwing checked `FromUnion` preserves prior side effects.
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+class A { a = 1; }
+class B { b = 2; }
+interface Other { foo: number; }
+interface MyPromiseLike<T> {
+  then<TResult1 = T, TResult2 = never>(
+    onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | undefined | null,
+    onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | undefined | null,
+  ): PromiseLike<TResult1 | TResult2>;
+}
+
+const flag = Math.random() < 2;
+const flagFalse = Math.random() < 0;
+
+// --- H3 module-scope ordinary union locals ---
+const modV1: number[] | string | null = flagFalse ? [1] : null;
+const modX1 = modV1 ?? [];
+modX1.push(9);
+
+const modV2: number[] | string | null = flag ? [1] : null;
+const modX2 = modV2!;
+modX2.push(2);
+const modX3 = modV2 ? modV2 : [3];
+
+const modV3: Base[] | string | null = flagFalse ? [new Base("a")] : null;
+const modX4 = modV3 ?? [new Sub("s", "e")];
+
+const modV4: number[] | string | null = flagFalse ? [1] : null;
+const modX5 = modV4 ?? [2, 3];
+
+let modLet: number[] | string | null = null;
+modLet = flagFalse ? [1] : null;
+const modX6 = modLet ?? [];
+modX6.push(7);
+
+const modTup: [number, string] | string | null = flagFalse ? [1, "a"] : null;
+const modX7 = modTup ?? [2, "b"];
+
+// --- H4 multi-array union ?? [] ---
+function fTwoArrNull(v: number[] | string[] | null): number[] | string[] {
+  return v ?? [];
+}
+function fTwoArrUndef(v: number[] | string[] | undefined): number[] | string[] {
+  return v ?? [];
+}
+function fTwoArrRec(rec: Record<string, number[] | string[] | null>, k: string): number[] | string[] {
+  return rec[k] ?? [];
+}
+
+// --- H2 function return satisfies ---
+function makeNestedSatisfies(uBaseArr: Base[] | undefined, baseArr: Base[]): (Base[] | null)[][] {
+  return [[flag ? (uBaseArr || baseArr) : null]] satisfies (Base[] | Sub[] | null)[][];
+}
+
+// --- H5 non-widening ||/?? in union contexts ---
+function takeOther(x: Base[] | Other): string {
+  return "other:" + Array.isArray(x);
+}
+function takeNum(x: Base[] | number): string {
+  return "num:" + Array.isArray(x);
+}
+function takeThenable(x: Base[] | MyPromiseLike<Base[]>): string {
+  return "then:" + Array.isArray(x);
+}
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+
+  // H2: valid nested satisfies arrays, tuples, 3D, spreads, objects, maps
+  {
+    const baseArrs: Base[][] = [];
+    const uBaseArr = baseArrs[0];
+    const b1: Base[] = [new Base("b0")];
+    const arr2d = [[flag ? (uBaseArr || b1) : null]] satisfies (Base[] | Sub[] | null)[][];
+    const r1 = arr2d[0][0];
+    if (r1 !== null) r1.push(new Base("p"));
+    out.push("h2-2d:" + b1.length + ":" + (r1 === b1));
+
+    const b2: Base[] = [new Base("b0")];
+    const arrTup = [[flag ? (uBaseArr || b2) : null, 1]] satisfies [Base[] | Sub[] | null, number][];
+    const r2 = arrTup[0][0];
+    if (r2 !== null) r2.push(new Base("p"));
+    out.push("h2-tup:" + b2.length + ":" + (r2 === b2));
+
+    const b3: Base[] = [new Base("b0")];
+    const arr3d = [[[flag ? (uBaseArr || b3) : null]]] satisfies (Base[] | Sub[] | null)[][][];
+    const r3 = arr3d[0][0][0];
+    if (r3 !== null) r3.push(new Base("p"));
+    out.push("h2-3d:" + b3.length + ":" + (r3 === b3));
+
+    const b4: Base[] = [new Base("b0")];
+    const arrRet = makeNestedSatisfies(uBaseArr, b4);
+    const r4 = arrRet[0][0];
+    if (r4 !== null) r4.push(new Base("p"));
+    out.push("h2-ret:" + b4.length + ":" + (r4 === b4));
+
+    const b5: Base[] = [new Base("b0")];
+    const empty: never[] = [];
+    const arrSpread = [...empty, [flag ? (uBaseArr || b5) : null]] satisfies (Base[] | Sub[] | null)[][];
+    const r5 = arrSpread[0][0];
+    if (r5 !== null) r5.push(new Base("p"));
+    out.push("h2-spread:" + b5.length + ":" + (r5 === b5));
+
+    const b6: Base[] = [new Base("b0")];
+    const arrObj2d = [[{ a: flag ? (uBaseArr || b6) : null }]] satisfies { a: Base[] | Sub[] | null }[][];
+    const r6 = arrObj2d[0][0].a;
+    if (r6 !== null) r6.push(new Base("p"));
+    out.push("h2-obj2d:" + b6.length + ":" + (r6 === b6));
+
+    const b7: Base[] = [new Base("b0")];
+    const arrObj1d = [{ a: flag ? (uBaseArr || b7) : null }] satisfies { a: Base[] | Sub[] | null }[];
+    const r7 = arrObj1d[0].a;
+    if (r7 !== null) r7.push(new Base("p"));
+    out.push("h2-obj1d:" + b7.length + ":" + (r7 === b7));
+
+    const b8: Base[] = [new Base("b0")];
+    const arrRec = [{ k: flag ? (uBaseArr || b8) : null }] satisfies Record<string, Base[] | Sub[] | null>[];
+    const r8 = arrRec[0].k;
+    if (r8 !== null) r8.push(new Base("p"));
+    out.push("h2-rec:" + b8.length + ":" + (r8 === b8));
+
+    const baseMaps: Map<string, Base>[] = [];
+    const uBaseMap = baseMaps[0];
+    const bm: Map<string, Base> = new Map([["a", new Base("b")]]);
+    const arrMap = [[flag ? (uBaseMap || bm) : null]] satisfies (Map<string, Base> | Map<string, Sub> | null)[][];
+    const rm = arrMap[0][0];
+    if (rm !== null) rm.set("c", new Base("p"));
+    out.push("h2-map:" + bm.size + ":" + (rm === bm));
+  }
+
+  // H3: module-scope & function-local ordinary union locals (sync + hoisted await/yield)
+  {
+    out.push("h3-mod:" + modX1.length + "," + modX1[0] + "," + modX2.length + "," + modX3.length + "," + modX4.length + "," + modX4[0].name + "," + modX5.length + "," + modX6.length + "," + modX6[0] + "," + modX7[0] + ":" + modX7[1]);
+
+    const fv: number[] | string | null = flagFalse ? [1] : null;
+    const fx = fv ?? [];
+    fx.push(9);
+    out.push("h3-fn:" + fx.length + "," + fx[0]);
+
+    const tick = async (): Promise<number> => 1;
+    const hv: number[] | string[] | null = flagFalse ? [1] : null;
+    const hxAwait = hv ?? (await tick(), []);
+    out.push("h3-await:" + hxAwait.length);
+
+    function* g(): Generator<number, number, number> {
+      const gv: number[] | string[] | null = flagFalse ? [1] : null;
+      const gx = gv ?? (yield 1, []);
+      return gx.length;
+    }
+    const it = g();
+    it.next();
+    out.push("h3-yield:" + it.next(2).value);
+  }
+
+  // H4: multi-array unions with ?? []
+  {
+    let unnarrowed: number[] | string[] | null = flagFalse ? [1] : (flagFalse ? ["a"] : null);
+    const u1 = unnarrowed ?? [];
+    let side = 0;
+    const u2 = unnarrowed ?? (++side, []);
+    const rec: Record<string, number[] | string[] | null> = { a: [1, 2], b: ["x"], c: null };
+    const as_: A[][] = [];
+    const uA = as_[0];
+    const box: { v: A[] | B[] | null } = { v: flagFalse ? (uA || [new B()]) : null };
+    const u3 = box.v ?? [];
+    out.push(
+      "h4:" +
+      fTwoArrNull(null).length + "," + fTwoArrNull([1, 2]).length + "," + fTwoArrNull(["a"]).length + "|" +
+      fTwoArrUndef(undefined).length + "," + fTwoArrUndef([3]).length + "|" +
+      fTwoArrRec(rec, "missing").length + "," + fTwoArrRec(rec, "c").length + "," + fTwoArrRec(rec, "a").length + "," + fTwoArrRec(rec, "b").length + "|" +
+      u1.length + "," + u2.length + ",s=" + side + "," + u3.length
+    );
+  }
+
+  // H5: non-widening || / ?? in union contexts
+  {
+    const baseArrs: Base[][] = [];
+    const uBaseArr = baseArrs[0];
+    const baseArr: Base[] = [new Base("b0")];
+    const v1: Base[] | number = flag ? (uBaseArr || baseArr) : [new Base("b")];
+    out.push(
+      "h5:" +
+      takeOther(flag ? (uBaseArr || baseArr) : [new Base("b")]) + "|" +
+      takeNum(flag ? (uBaseArr || baseArr) : [new Base("b")]) + "|" +
+      takeNum(flag ? (uBaseArr ?? baseArr) : [new Base("b")]) + "|" +
+      takeThenable(flag ? (uBaseArr || baseArr) : [new Base("b")]) + "|" +
+      Array.isArray(v1)
+    );
+  }
+
+  for (const line of out) console.log(line);
+}
+
+run();

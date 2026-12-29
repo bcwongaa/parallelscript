@@ -151,7 +151,7 @@ func effectsOf(expr ir.Expr) effects {
 	case *ir.ToUnion:
 		return effectsOf(x.X)
 	case *ir.FromUnion:
-		if x.Checked || x.Defined {
+		if x.Checked || x.Defined || x.AsIs || (x.X.Type() == ir.Value && x.To != ir.Value) || isClass(x.To) {
 			return mayThrow | effectsOf(x.X)
 		}
 		return effectsOf(x.X)

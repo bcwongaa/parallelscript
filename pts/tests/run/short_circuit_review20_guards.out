@@ -1,0 +1,17 @@
+wr-xy:TypeError
+async-then-xy:TypeError
+wr-same:TypeError
+wr-sep:TypeError
+wr-then:TypeError
+wr-other-async:TypeError
+wr-reject-try:TypeError
+wr-reject-catch:TypeError
+p-resolve-then:TypeError
+p-new-then:TypeError
+p-race-then:TypeError
+p-any-then:TypeError
+p-reject-catch:TypeError
+dyn-call:TypeError
+dyn-method:TypeError
+iface-getter:TypeError
+l4-order:first,caught=true

@@ -658,6 +658,268 @@ func satisfiesParent(node *ast.Node) *ast.Node {
 	return nil
 }
 
+type literalPathStep struct {
+	kind     int // 0: array/tuple elem, 1: array spread, 2: object property
+	elemIdx  int
+	propName string
+	literal  *ast.Node
+}
+
+// propertyKeyName returns the static property name of a PropertyAssignment, if known.
+func (l *lowerer) propertyKeyName(prop *ast.Node) (string, bool) {
+	name := prop.Name()
+	if name == nil {
+		return "", false
+	}
+	switch name.Kind {
+	case ast.KindComputedPropertyName:
+		return l.constantName(name)
+	default:
+		if sym := l.checker.GetSymbolAtLocation(name); sym != nil {
+			return sym.Name, true
+		}
+		return name.Text(), true
+	}
+}
+
+// arrayElementContextualType extracts the contextual checker type for element `elem`
+// inside array/tuple literal `arrLit` given `arrLit`'s contextual checker type `contextual`.
+func (l *lowerer) arrayElementContextualType(contextual *checker.Type, arrLit, elem *ast.Node) *checker.Type {
+	if contextual == nil {
+		return nil
+	}
+	if elem.Kind == ast.KindSpreadElement {
+		if l.checker.IsArrayType(contextual) {
+			return contextual
+		}
+		return nil
+	}
+	if checker.IsTupleType(contextual) {
+		idx := -1
+		for i, el := range arrLit.AsArrayLiteralExpression().Elements.Nodes {
+			if el.Kind == ast.KindSpreadElement {
+				break
+			}
+			if el == elem {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return nil
+		}
+		flags := contextual.TargetTupleType().ElementFlags()
+		args := l.checker.GetTypeArguments(contextual)
+		if idx < len(flags) && idx < len(args) && flags[idx]&checker.ElementFlagsVariable == 0 {
+			return args[idx]
+		}
+		return nil
+	}
+	if l.checker.IsArrayType(contextual) {
+		return l.checker.GetElementTypeOfArrayType(contextual)
+	}
+	return nil
+}
+
+// literalContextualType returns the checker contextual type for an array or object literal
+// node without letting a `satisfies` target widen literals past the `satisfies`
+// expression's own inferred type (or its outer consumer's type). Outside `satisfies`,
+// it returns l.contextualType(node) unchanged.
+func (l *lowerer) literalContextualType(node *ast.Node) *checker.Type {
+	if node == nil || isDestructuringSource(node) {
+		return l.contextualType(node)
+	}
+	var steps []literalPathStep
+	var outerSat *ast.Node
+	var satStepCount int
+	cur := node
+	for cur != nil && cur.Parent != nil {
+		parent := cur.Parent
+		switch parent.Kind {
+		case ast.KindParenthesizedExpression:
+			cur = parent
+			continue
+		case ast.KindSatisfiesExpression:
+			if parent.Expression() != cur {
+				goto doneWalk
+			}
+			outerSat = parent
+			satStepCount = len(steps)
+			cur = parent
+			continue
+		case ast.KindSpreadElement:
+			if parent.Parent != nil && parent.Parent.Kind == ast.KindArrayLiteralExpression {
+				steps = append(steps, literalPathStep{kind: 1, literal: parent.Parent})
+				cur = parent.Parent
+				continue
+			}
+			goto doneWalk
+		case ast.KindArrayLiteralExpression:
+			idx := -1
+			for i, el := range parent.AsArrayLiteralExpression().Elements.Nodes {
+				if el.Kind == ast.KindSpreadElement {
+					idx = -1
+					break
+				}
+				if el == cur {
+					idx = i
+					break
+				}
+			}
+			steps = append(steps, literalPathStep{kind: 0, elemIdx: idx, literal: parent})
+			cur = parent
+			continue
+		case ast.KindPropertyAssignment:
+			if parent.Initializer() != cur || parent.Parent == nil || parent.Parent.Kind != ast.KindObjectLiteralExpression {
+				goto doneWalk
+			}
+			propName, ok := l.propertyKeyName(parent)
+			if !ok {
+				goto doneWalk
+			}
+			steps = append(steps, literalPathStep{kind: 2, propName: propName, literal: parent.Parent})
+			cur = parent.Parent
+			continue
+		case ast.KindConditionalExpression:
+			cond := parent.AsConditionalExpression()
+			if cond.WhenTrue != cur && cond.WhenFalse != cur {
+				goto doneWalk
+			}
+			cur = parent
+			continue
+		case ast.KindBinaryExpression:
+			b := parent.AsBinaryExpression()
+			switch b.OperatorToken.Kind {
+			case ast.KindCommaToken, ast.KindAmpersandAmpersandToken:
+				if b.Right != cur {
+					goto doneWalk
+				}
+				cur = parent
+				continue
+			case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+				cur = parent
+				continue
+			}
+			goto doneWalk
+		default:
+			goto doneWalk
+		}
+	}
+doneWalk:
+	if outerSat == nil {
+		return l.contextualType(node)
+	}
+	root := l.contextualType(outerSat)
+	if root != nil && root.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+		root = nil
+	}
+	if root == nil {
+		root = l.inferredResult(outerSat)
+	}
+	if root == nil {
+		root = l.typeAt(outerSat)
+	}
+	if root == nil {
+		return nil
+	}
+	t := root
+	for i := satStepCount - 1; i >= 0 && t != nil; i-- {
+		step := steps[i]
+		nonNull := l.checker.GetNonNullableType(t)
+		if nonNull == nil {
+			t = nil
+			break
+		}
+		switch step.kind {
+		case 0, 1: // array/tuple element or spread
+			var seqType *checker.Type
+			if nonNull.Flags()&checker.TypeFlagsUnion != 0 {
+				var found *checker.Type
+				ambiguous := false
+				for _, m := range nonNull.Types() {
+					if checker.IsTupleType(m) || l.checker.IsArrayType(m) {
+						if found != nil {
+							ambiguous = true
+							break
+						}
+						found = m
+					}
+				}
+				if !ambiguous {
+					seqType = found
+				}
+			} else if checker.IsTupleType(nonNull) || l.checker.IsArrayType(nonNull) {
+				seqType = nonNull
+			}
+			if seqType == nil {
+				t = nil
+				break
+			}
+			if step.kind == 1 {
+				t = seqType
+			} else if checker.IsTupleType(seqType) {
+				flags := seqType.TargetTupleType().ElementFlags()
+				args := l.checker.GetTypeArguments(seqType)
+				if step.elemIdx >= 0 && step.elemIdx < len(flags) && step.elemIdx < len(args) && flags[step.elemIdx]&checker.ElementFlagsVariable == 0 {
+					t = args[step.elemIdx]
+				} else {
+					t = nil
+				}
+			} else {
+				t = l.checker.GetElementTypeOfArrayType(seqType)
+			}
+		case 2: // object property
+			var propType *checker.Type
+			resolveObj := func(obj *checker.Type) *checker.Type {
+				if l.isObjectType(obj) {
+					if prop := l.checker.GetPropertyOfType(obj, step.propName); prop != nil {
+						return l.typeOfSymbol(prop)
+					}
+				}
+				if l.hasIndexSignatures(obj) {
+					if infos := l.checker.GetIndexInfosOfType(obj); len(infos) > 0 {
+						return infos[0].ValueType()
+					}
+				}
+				return nil
+			}
+			if nonNull.Flags()&checker.TypeFlagsUnion != 0 {
+				var matching []*checker.Type
+				ownLit := l.typeAt(step.literal)
+				for _, m := range nonNull.Types() {
+					if ownLit != nil && l.fitsLiteral(ownLit, m) && l.checker.IsTypeAssignableTo(ownLit, m) {
+						if pt := resolveObj(m); pt != nil {
+							matching = append(matching, pt)
+						}
+					}
+				}
+				if len(matching) == 0 {
+					for _, m := range nonNull.Types() {
+						if pt := resolveObj(m); pt != nil {
+							matching = append(matching, pt)
+						}
+					}
+				}
+				if len(matching) == 1 {
+					propType = matching[0]
+				} else if len(matching) > 1 {
+					propType = l.checker.GetUnionType(matching)
+				}
+			} else {
+				propType = resolveObj(nonNull)
+			}
+			t = propType
+		}
+	}
+	if t == nil {
+		return nil
+	}
+	if node.Kind == ast.KindArrayLiteralExpression || node.Kind == ast.KindObjectLiteralExpression {
+		return l.instantiateMade(t)
+	}
+	return l.instantiate(t)
+}
+
 // mayHoldPromise reports whether checker type t may hold a Promise or PromiseLike value.
 func (l *lowerer) mayHoldPromise(t *checker.Type) bool {
 	if t == nil {
@@ -708,17 +970,63 @@ func (l *lowerer) contextualIRType(contextual *checker.Type, ctxNode, valueNode 
 
 // mayCopyContainerElement reports whether converting an element of type srcElem to
 // dstElem via pts_value_convert could silently copy a kept array, tuple, map, set, or
-// record (D-094).
+// record — directly or inside nested arrays, shapes, interfaces, or records (D-094).
 func mayCopyContainerElement(srcElem, dstElem ir.Type) bool {
+	return mayCopyContainerElementSeen(srcElem, dstElem, map[ir.Type]bool{})
+}
+
+func typeHoldsContainer(t ir.Type, seen map[ir.Type]bool) bool {
+	if t == nil || t == ir.Value {
+		return t == ir.Value
+	}
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch v := t.(type) {
+	case *ir.Array, *ir.MapType:
+		return true
+	case *ir.Class:
+		if v.Tuple {
+			return true
+		}
+		if v.Shape {
+			for _, f := range v.Fields {
+				if typeHoldsContainer(f.Type, seen) {
+					return true
+				}
+			}
+		}
+	case *ir.Interface:
+		for _, f := range v.Fields {
+			if typeHoldsContainer(f.Type, seen) {
+				return true
+			}
+		}
+	case *ir.Union:
+		for _, m := range v.Members {
+			if typeHoldsContainer(m, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mayCopyContainerElementSeen(srcElem, dstElem ir.Type, seen map[ir.Type]bool) bool {
 	if srcElem == nil || dstElem == nil || srcElem == dstElem || dstElem == ir.Value {
 		return false
 	}
-	if cannotHoldArrayOrTuple(dstElem) && !mayHoldMap(dstElem) {
+	if seen[dstElem] {
+		return false
+	}
+	if !typeHoldsContainer(dstElem, map[ir.Type]bool{}) {
 		return false
 	}
 	if srcElem == ir.Value {
 		return true
 	}
+	seen[dstElem] = true
 	var members []ir.Type
 	if u, ok := srcElem.(*ir.Union); ok {
 		members = u.Members
@@ -729,7 +1037,7 @@ func mayCopyContainerElement(srcElem, dstElem ir.Type) bool {
 		if m == ir.Null || m == ir.Undefined || holdsMember(dstElem, m) {
 			continue
 		}
-		if !cannotHoldArrayOrTuple(m) || mayHoldMap(m) {
+		if typeHoldsContainer(m, map[ir.Type]bool{}) {
 			return true
 		}
 	}
@@ -815,21 +1123,25 @@ func (l *lowerer) directContextualTypeFor(consumer, valueNode *ast.Node) ir.Type
 				}
 				return arr.Elem
 			}
-		}
-		if sat := satisfiesParent(parent); sat != nil {
-			if satT := l.typeAt(sat); satT != nil && l.checker.IsArrayType(satT) && !l.isNeverArrayType(satT) {
-				if consumer.Kind == ast.KindSpreadElement {
-					return l.contextualIRType(satT, consumer, valueNode)
-				}
-				if elem := l.checker.GetElementTypeOfArrayType(satT); elem != nil {
-					return l.contextualIRType(elem, consumer, valueNode)
+			if tup, ok := outer.(*ir.Class); ok && tup.Tuple && consumer.Kind != ast.KindSpreadElement {
+				for i, el := range parent.AsArrayLiteralExpression().Elements.Nodes {
+					if el.Kind == ast.KindSpreadElement {
+						break
+					}
+					if el == consumer && i < len(tup.Fields) {
+						return tup.Fields[i].Type
+					}
 				}
 			}
 		}
-		contextual := l.contextualType(parent)
+		contextual := l.literalContextualType(parent)
 		if contextual == nil || !checker.IsTupleType(contextual) && !l.checker.IsArrayType(contextual) {
 			return nil
 		}
+		if elemCtx := l.arrayElementContextualType(contextual, parent, consumer); elemCtx != nil {
+			return l.contextualIRType(elemCtx, consumer, valueNode)
+		}
+		return nil
 	case ast.KindAsExpression:
 		if parent.Expression() != consumer {
 			return nil
@@ -2243,6 +2555,11 @@ func (l *lowerer) toUnion(value ir.Expr, u *ir.Union, node *ast.Node) ir.Expr {
 			}
 			return nil
 		}
+		if firstArr := firstArrayMember(u); firstArr != nil {
+			if converted, ok := convertEmptyArrayLiteral(value, firstArr); ok {
+				return &ir.ToUnion{X: converted, To: u}
+			}
+		}
 	}
 	l.notSupportedYet(node, fmt.Sprintf("converting %s to %s is", typeForDiagnostic(value.Type()), typeForDiagnostic(u))) // a shape as its fields, not its objectN name (H16)
 	return nil
@@ -2651,14 +2968,54 @@ func (l *lowerer) isNeverArrayType(t *checker.Type) bool {
 	return elem != nil && elem.Flags()&checker.TypeFlagsNever != 0
 }
 
+func firstArrayMember(u *ir.Union) *ir.Array {
+	for _, m := range u.Members {
+		if arr, ok := m.(*ir.Array); ok {
+			return arr
+		}
+	}
+	return nil
+}
+
+// convertEmptyArrayLiteral replaces an empty array literal (including through Sequence/Bind
+// wrappers such as `(side(), [])`) with an empty array of type target.
+func convertEmptyArrayLiteral(value ir.Expr, target *ir.Array) (ir.Expr, bool) {
+	switch x := value.(type) {
+	case *ir.NewArray:
+		if len(x.Elems) == 0 && x.Length == nil {
+			return &ir.NewArray{Array: target}, true
+		}
+	case *ir.Sequence:
+		if y, ok := convertEmptyArrayLiteral(x.Y, target); ok {
+			return &ir.Sequence{X: x.X, Y: y}, true
+		}
+	case *ir.Bind:
+		if in, ok := convertEmptyArrayLiteral(x.In, target); ok {
+			return &ir.Bind{Local: x.Local, Value: x.Value, In: in}, true
+		}
+	}
+	return nil, false
+}
+
+func isEmptyArrayLiteralNode(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	inner := rightValue(node)
+	return inner.Kind == ast.KindArrayLiteralExpression && len(inner.AsArrayLiteralExpression().Elements.Nodes) == 0
+}
+
 // emptyArrayFits reports whether an empty array (`never[]`) converts directly to target
 // without introducing a `value[]` union member.
-func (l *lowerer) emptyArrayFits(target ir.Type) bool {
+func (l *lowerer) emptyArrayFits(target ir.Type, isLiteral bool) bool {
 	if isArray(target) {
 		return true
 	}
 	if u, ok := target.(*ir.Union); ok {
-		return l.memberFor(ir.ValueArray, u) != nil
+		if l.memberFor(ir.ValueArray, u) != nil {
+			return true
+		}
+		return isLiteral && firstArrayMember(u) != nil
 	}
 	return false
 }
@@ -2678,7 +3035,7 @@ func (l *lowerer) nullishFallbackType(node, left, right *ast.Node, required *che
 	}
 	rightType := l.typeAt(right)
 	if l.isNeverArrayType(rightType) {
-		if reqIR := l.irTypeOrNone(required, node); reqIR != nil && l.emptyArrayFits(reqIR) {
+		if reqIR := l.irTypeOrNone(required, node); reqIR != nil && l.emptyArrayFits(reqIR, isEmptyArrayLiteralNode(right)) {
 			return required
 		}
 	}
@@ -3503,8 +3860,8 @@ func (l *lowerer) isWidenedAssignment(node *ast.Node) bool {
 	return false
 }
 
-// isWidenedExpr reports whether IR expression x reads or stores a widened union local,
-// field, or accessor property (direct or virtual).
+// isWidenedExpr reports whether IR expression x reads, stores, or wraps a widened union
+// expression, local, field, or accessor property (direct or virtual).
 func (l *lowerer) isWidenedExpr(x ir.Expr) bool {
 	if x != nil && l.widenedIR[x] {
 		return true
@@ -3515,9 +3872,9 @@ func (l *lowerer) isWidenedExpr(x ir.Expr) bool {
 	case *ir.FieldRef:
 		return l.widenedFields[e.Field]
 	case *ir.Assign:
-		return l.widenedLocals[e.Local]
+		return l.widenedLocals[e.Local] || l.isWidenedExpr(e.Value)
 	case *ir.SetField:
-		return l.widenedFields[e.Field]
+		return l.widenedFields[e.Field] || l.isWidenedExpr(e.Value)
 	case *ir.Call:
 		return l.widenedGetters[e.Func]
 	case *ir.VirtualCall:
@@ -3526,6 +3883,20 @@ func (l *lowerer) isWidenedExpr(x ir.Expr) bool {
 		return l.isWidenedExpr(e.In)
 	case *ir.Sequence:
 		return l.isWidenedExpr(e.Y)
+	case *ir.ToUnion:
+		return l.isWidenedExpr(e.X)
+	case *ir.Box:
+		return l.isWidenedExpr(e.X)
+	case *ir.Published:
+		return l.isWidenedExpr(e.X)
+	case *ir.ClassCast:
+		return l.isWidenedExpr(e.X)
+	case *ir.FromUnion:
+		return l.isWidenedExpr(e.X)
+	case *ir.Conditional:
+		return l.isWidenedExpr(e.Then) || l.isWidenedExpr(e.Else)
+	case *ir.Logical:
+		return l.isWidenedExpr(e.X) || l.isWidenedExpr(e.Y)
 	}
 	return false
 }
@@ -3543,26 +3914,33 @@ func (l *lowerer) isWidenedPlace(target place, left *ast.Node) bool {
 	return l.isWidenedRef(left)
 }
 
-// markIfWidened marks a union-typed local when its initializer or assigned RHS widened
-// past tsc's simplified type for that RHS (e.g. `const r: A | B | null = (u || new B()) ?? null`),
+// markIfWidened marks a union-typed local when its initializer or assigned RHS actually
+// widened past tsc's simplified type (e.g. `const r: A | B | null = (u || new B()) ?? null`),
 // so later reads into union-accepting or test contexts do not enforce tsc's stale narrowing.
-func (l *lowerer) markIfWidened(local *ir.Local, rhs *ast.Node, valType ir.Type) {
-	if local == nil || !isUnion(local.Type) || !isDynamic(valType) {
+// Ordinary conditionals adopting the destination's contextual union are not marked.
+func (l *lowerer) markIfWidened(local *ir.Local, rhs *ast.Node, val ir.Expr) {
+	if local == nil || val == nil || !isUnion(local.Type) || !isDynamic(val.Type()) {
 		return
 	}
-	if tsType := l.irTypeOrNone(l.typeAt(rhs), rhs); tsType != nil && !targetHoldsType(tsType, valType) {
+	if !l.isWidenedExpr(val) && !l.isWidenedRef(rightValue(rhs)) {
+		return
+	}
+	if tsType := l.irTypeOrNone(l.typeAt(rhs), rhs); tsType != nil && !targetHoldsType(tsType, val.Type()) {
 		l.widenedLocals[local] = true
 	}
 }
 
 // markPlaceWidened marks a union-typed assignment place (local, field, property, or tuple slot)
-// when its assigned RHS widened past tsc's simplified type for that RHS.
-func (l *lowerer) markPlaceWidened(target place, left, rhs *ast.Node, valType ir.Type) {
-	if !isUnion(target.valueType()) || !isDynamic(valType) {
+// when its assigned RHS actually widened past tsc's simplified type for that RHS.
+func (l *lowerer) markPlaceWidened(target place, left, rhs *ast.Node, val ir.Expr) {
+	if val == nil || !isUnion(target.valueType()) || !isDynamic(val.Type()) {
+		return
+	}
+	if !l.isWidenedExpr(val) && !l.isWidenedRef(rightValue(rhs)) {
 		return
 	}
 	tsType := l.irTypeOrNone(l.typeAt(rhs), rhs)
-	if tsType == nil || targetHoldsType(tsType, valType) {
+	if tsType == nil || targetHoldsType(tsType, val.Type()) {
 		return
 	}
 	if target.local != nil {
@@ -3905,10 +4283,10 @@ func (l *lowerer) widenFromChild(node, child *ast.Node, childType, base ir.Type,
 	if ctx == nil {
 		return base, false
 	}
+	if fitsTarget(base, childType, stripNullish) {
+		return base, false
+	}
 	if ctx == ir.Value {
-		if fitsTarget(base, childType, stripNullish) {
-			return base, false
-		}
 		return ir.Value, true
 	}
 	target := ctx
@@ -4251,7 +4629,7 @@ func (l *lowerer) nullishAssignment(target place, leftNode, valueNode *ast.Node)
 	if value == nil {
 		return nil
 	}
-	l.markPlaceWidened(target, leftNode, valueNode, value.Type())
+	l.markPlaceWidened(target, leftNode, valueNode, value)
 	if value = l.convert(value, t, valueNode); value == nil {
 		return nil
 	}

@@ -1261,6 +1261,25 @@ func (e *emitter) fromUnion(x *ir.FromUnion) string {
 		}
 	}
 	if x.X.Type() == ir.Value && x.To != ir.Value && x.AsIs && !hasValueTest(x.To) { // as it is, never copied (D-219)
+		if shape, ok := x.To.(*ir.Class); ok && shape.Shape && !shape.Tuple && !shape.Result {
+			// A shape's reads access struct fields directly by offset, so verify the unfrozen
+			// descriptor is one of the shape's own orders rather than accepting any object via adapt.
+			tmp := e.temporary()
+			out := e.temporary()
+			typeVar := e.temporary()
+			tests := make([]string, max(1, len(shape.Orders)))
+			if len(shape.Orders) < 2 {
+				tests[0] = fmt.Sprintf("%s == %s", typeVar, e.descriptor(shape))
+			} else {
+				for i := range shape.Orders {
+					tests[i] = fmt.Sprintf("%s == &pts_type_%s", typeVar, shapeDescriptorName(e.classNames[shape], i))
+				}
+			}
+			return fmt.Sprintf(
+				"({ pts_value %s = %s; const pts_type *%s = pts_value_is_object(%s) ? pts_unfrozen(pts_value_as_object(%s)->type) : NULL; if (!(%s)) { pts_value %s; if (pts_value_try_convert(%s, &%s, &%s)) pts_throw_new(&pts_type_builtin_TypeError, \"Expected %%s, got %%s, which converts to it only as a copy that wouldn't show later changes\", %s, pts_value_description(%s)); pts_throw_type_mismatch(%s, %s); } ((%s)pts_value_as_object(%s)); })",
+				tmp, value, typeVar, tmp, tmp, strings.Join(tests, " || "), out, tmp, e.checks[x.To], out, cString(typeName(x.To)), tmp, tmp, cString(typeName(x.To)), e.cDeclaredType(x.To), tmp,
+			)
+		}
 		converted := "pts_value_convert_as_is(" + value + ", &" + e.checks[x.To] + ")"
 		if x.Fresh {
 			converted = "pts_value_convert_fresh(" + value + ", &" + e.checks[x.To] + ")"

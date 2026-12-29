@@ -869,7 +869,7 @@ func (l *lowerer) fitsLiteral(own *checker.Type, t *checker.Type) bool {
 // literalContext is the contextual type of an object literal without null and undefined:
 // a literal written for `Point | null` makes a Point.
 func (l *lowerer) literalContext(node *ast.Node) *checker.Type {
-	contextual := l.contextualType(node)
+	contextual := l.literalContextualType(node)
 	if contextual == nil {
 		contextual = l.inferredResult(node)
 	}
@@ -965,7 +965,7 @@ func (l *lowerer) literalTarget(node *ast.Node) *checker.Type {
 	if node.Kind == ast.KindObjectLiteralExpression {
 		return l.literalType(node)
 	}
-	if contextual := l.contextualType(node); contextual != nil {
+	if contextual := l.literalContextualType(node); contextual != nil {
 		return contextual
 	}
 	if implied := l.impliedType(node); implied != nil && l.checker.IsArrayType(implied) {

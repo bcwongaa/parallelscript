@@ -614,9 +614,14 @@ func (l *lowerer) placeType(node *ast.Node) ir.Type {
 	}
 	switch node.Parent.Kind {
 	case ast.KindArrayLiteralExpression:
-		if contextual := l.contextualType(node.Parent); contextual == nil || !checker.IsTupleType(contextual) && !l.checker.IsArrayType(contextual) {
+		contextual := l.literalContextualType(node.Parent)
+		if contextual == nil || !checker.IsTupleType(contextual) && !l.checker.IsArrayType(contextual) {
 			return nil // a literal made as its own type (`console.log([k, v])`'s string[]), not its context's
 		}
+		if elemCtx := l.arrayElementContextualType(contextual, node.Parent, node); elemCtx != nil {
+			return l.irTypeOrNone(elemCtx, node)
+		}
+		return nil
 	case ast.KindReturnStatement, ast.KindArrowFunction:
 		if l.function != nil && (l.function.Generator || l.function.Async || l.function.AsyncGenerator) {
 			if node.Parent.Kind == ast.KindArrowFunction && node.Parent.Body() != node {

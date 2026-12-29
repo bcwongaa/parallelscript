@@ -1,0 +1,15 @@
+h2-2d:2:true
+h2-tup:2:true
+h2-3d:2:true
+h2-ret:2:true
+h2-spread:2:true
+h2-obj2d:2:true
+h2-obj1d:2:true
+h2-rec:2:true
+h2-map:2:true
+h3-mod:1,9,2,2,1,s,2,1,7,2:b
+h3-fn:1,9
+h3-await:0
+h3-yield:0
+h4:0,2,1|0,1|0,0,2,1|0,0,s=1,0
+h5:other:true|num:true|num:true|then:true|true

@@ -76,7 +76,7 @@ func (l *lowerer) arrayLiteral(node *ast.Node) ir.Expr {
 	// `const c: any[][] = [b.items]` for a C<any, …> place's b: a literal of its context's type,
 	// whose elements are taken as they are (asIsConversion), also nested (R3-F3)
 	t := l.typeAt(node)
-	if contextual := l.contextualType(node); contextual != nil && checker.IsTupleType(contextual) {
+	if contextual := l.literalContextualType(node); contextual != nil && checker.IsTupleType(contextual) {
 		t = contextual // [1, "a"] where a [number, string] goes
 	}
 	if checker.IsTupleType(t) {
@@ -88,7 +88,7 @@ func (l *lowerer) arrayLiteral(node *ast.Node) ir.Expr {
 		}
 		return nil // reported
 	}
-	if contextual := l.contextualType(node); contextual != nil && l.checker.IsArrayType(contextual) {
+	if contextual := l.literalContextualType(node); contextual != nil && l.checker.IsArrayType(contextual) {
 		t = contextual
 	} else if contextual == nil {
 		t = l.literalTarget(node) // `[{ xs: [1] }, { xs: [] }]`'s second `xs`, and the widened `[{ a: 1 }, { b: 2 }]` (D-089)

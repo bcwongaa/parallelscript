@@ -1,0 +1,238 @@
+// no-diff: H19c Review-20 Finding H1 & L4 memory-safety and evaluation-order guards.
+// Widened values crossing Promise.withResolvers, Promise.then, Promise.catch, Promise.resolve,
+// new Promise, Promise.race, Promise.any, wr.reject, DynamicCall, DynamicCallMethod,
+// setTimeout/setImmediate args, and interface getters must never reach unchecked FromUnion casts
+// (must throw checked TypeError, never SIGSEGV). Also verifies side effects before throwing FromUnion.
+
+class X { x: string; constructor(x: string) { this.x = x; } }
+class Y { y: number; constructor(y: number) { this.y = y; } }
+
+function lieToArr(x: string[] | number): x is string[] { return true; }
+function lieToXArr(v: X[] | Y[]): v is X[] { return true; }
+
+async function expectTypeError(label: string, fn: () => Promise<void>): Promise<string> {
+  try {
+    await fn();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) return label + ":TypeError";
+    return label + ":OTHER";
+  }
+}
+
+function expectSyncTypeError(label: string, fn: () => void): string {
+  try {
+    fn();
+    return label + ":OK";
+  } catch (e) {
+    if (e instanceof TypeError) return label + ":TypeError";
+    return label + ":OTHER";
+  }
+}
+
+const flag = Math.random() < 2;
+
+// Separate-function withResolvers producer/consumer
+const globalWR = Promise.withResolvers<string[] | number>();
+function produceGlobalWR(): void {
+  const ss: string[][] = [];
+  const uS = ss[0];
+  globalWR.resolve(flag ? (uS || 42) : ["a"]);
+}
+
+async function makeAsyncXY(): Promise<X[] | Y[]> {
+  const xs: X[][] = [];
+  const uX = xs[0];
+  return flag ? (uX || [new Y(12345)]) : [new X("ok")];
+}
+
+async function consumePromise(p: Promise<string[] | number>): Promise<number> {
+  const v = await p;
+  if (lieToArr(v)) return v.length;
+  return -1;
+}
+
+interface GetterHolder {
+  readonly val: string[] | number;
+}
+class WidenedGetter implements GetterHolder {
+  get val(): string[] | number {
+    const ss: string[][] = [];
+    const uS = ss[0];
+    return flag ? (uS || 42) : ["a"];
+  }
+}
+
+async function run(): Promise<void> {
+  const out: string[] = [];
+  const ss: string[][] = [];
+  const uS = ss[0];
+  const xs: X[][] = [];
+  const uX = xs[0];
+
+  // 1. withResolvers X[] vs Y[] type confusion
+  out.push(await expectTypeError("wr-xy", async () => {
+    const ys: Y[] = [new Y(12345)];
+    const wr = Promise.withResolvers<X[] | Y[]>();
+    wr.resolve(flag ? (uX || ys) : [new X("ok")]);
+    const v = await wr.promise;
+    if (lieToXArr(v)) {
+      console.log(v[0].x.length);
+    }
+  }));
+
+  // 2. async function + .then(cb) X[] vs Y[] type confusion
+  out.push(await expectTypeError("async-then-xy", async () => {
+    await makeAsyncXY().then((v) => {
+      if (lieToXArr(v)) {
+        console.log(v[0].x.length);
+      }
+    });
+  }));
+
+  // 3. withResolvers same-fn string[] | number
+  out.push(await expectTypeError("wr-same", async () => {
+    const wr = Promise.withResolvers<string[] | number>();
+    wr.resolve(flag ? (uS || 42) : ["a"]);
+    const v = await wr.promise;
+    if (lieToArr(v)) {
+      console.log(v.length);
+    }
+  }));
+
+  // 4. withResolvers separate-fn producer/consumer
+  produceGlobalWR();
+  out.push(await expectTypeError("wr-sep", async () => {
+    const v = await globalWR.promise;
+    if (lieToArr(v)) {
+      console.log(v.length);
+    }
+  }));
+
+  // 5. withResolvers + .then callback
+  out.push(await expectTypeError("wr-then", async () => {
+    const wr = Promise.withResolvers<string[] | number>();
+    wr.resolve(flag ? (uS || 42) : ["a"]);
+    await wr.promise.then((v) => {
+      if (lieToArr(v)) console.log(v.length);
+    });
+  }));
+
+  // 6. withResolvers + await in another async fn
+  out.push(await expectTypeError("wr-other-async", async () => {
+    const wr = Promise.withResolvers<string[] | number>();
+    wr.resolve(flag ? (uS || 42) : ["a"]);
+    await consumePromise(wr.promise);
+  }));
+
+  // 7. withResolvers reject + try/catch
+  out.push(await expectTypeError("wr-reject-try", async () => {
+    const wr = Promise.withResolvers<number>();
+    wr.reject(flag ? (uS || 42) : ["a"]);
+    try {
+      await wr.promise;
+    } catch (e) {
+      const v = e as string[] | number;
+      if (lieToArr(v)) console.log(v.length);
+    }
+  }));
+
+  // 8. withResolvers reject + .catch callback
+  out.push(await expectTypeError("wr-reject-catch", async () => {
+    const wr = Promise.withResolvers<number>();
+    wr.reject(flag ? (uS || 42) : ["a"]);
+    await wr.promise.catch((e) => {
+      const v = e as string[] | number;
+      if (lieToArr(v)) console.log(v.length);
+    });
+  }));
+
+  // 9. Promise.resolve().then
+  out.push(await expectTypeError("p-resolve-then", async () => {
+    const p: Promise<string[] | number> = Promise.resolve<string[] | number>(uS || 42);
+    await p.then((v) => {
+      if (lieToArr(v)) console.log(v.length);
+    });
+  }));
+
+  // 10. new Promise(resolve => resolve(...)).then
+  out.push(await expectTypeError("p-new-then", async () => {
+    const p = new Promise<string[] | number>((resolve) => {
+      resolve(uS || 42);
+    });
+    await p.then((v) => {
+      if (lieToArr(v)) console.log(v.length);
+    });
+  }));
+
+  // 11. Promise.race().then
+  out.push(await expectTypeError("p-race-then", async () => {
+    const p: Promise<string[] | number> = Promise.resolve<string[] | number>(uS || 42);
+    await Promise.race([p]).then((v) => {
+      if (lieToArr(v)) console.log(v.length);
+    });
+  }));
+
+  // 12. Promise.any().then
+  out.push(await expectTypeError("p-any-then", async () => {
+    const p: Promise<string[] | number> = Promise.resolve<string[] | number>(uS || 42);
+    await Promise.any([p]).then((v) => {
+      if (lieToArr(v)) console.log(v.length);
+    });
+  }));
+
+  // 13. Promise.reject().catch
+  out.push(await expectTypeError("p-reject-catch", async () => {
+    await Promise.reject(uS || 42).catch((e) => {
+      const v = e as string[] | number;
+      if (lieToArr(v)) console.log(v.length);
+    });
+  }));
+
+  // 14. DynamicCall through any
+  out.push(expectSyncTypeError("dyn-call", () => {
+    const fn: any = (v: string[] | number): void => {
+      if (lieToArr(v)) console.log(v.length);
+    };
+    fn(flag ? (uS || 42) : ["a"]);
+  }));
+
+  // 15. DynamicCallMethod through any
+  out.push(expectSyncTypeError("dyn-method", () => {
+    const obj: any = {
+      take(v: string[] | number): void {
+        if (lieToArr(v)) console.log(v.length);
+      },
+    };
+    obj.take(flag ? (uS || 42) : ["a"]);
+  }));
+
+  // 16. Interface getter returning widened union
+  out.push(expectSyncTypeError("iface-getter", () => {
+    const h: GetterHolder = new WidenedGetter();
+    const v = h.val;
+    if (lieToArr(v)) console.log(v.length);
+  }));
+
+  // 17. L4: side effect before a throwing checked FromUnion must run first
+  {
+    let log = "";
+    function takeTwo(a: string, b: number): string {
+      return a + b;
+    }
+    const v: string[] | number = flag ? (uS || 42) : ["a"];
+    let caught = false;
+    try {
+      if (lieToArr(v)) {
+        takeTwo((log += "first,", "ok"), v.length);
+      }
+    } catch (e) {
+      caught = e instanceof TypeError;
+    }
+    out.push("l4-order:" + log + "caught=" + caught);
+  }
+
+  for (const line of out) console.log(line);
+}
+
+run();

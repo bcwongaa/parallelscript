@@ -1,0 +1,89 @@
+// H19c Review-20 Finding M1 D-094 guard: nested object/interface/record/union/spread/hoisted
+// elements in `satisfies` array literals must not widen kept containers (Sub[], Map, Set,
+// Record, Tuple) past the inferred `satisfies` type and silently copy them.
+// error: short_circuit_kept_satisfies_nested_copy.pts:31:
+// error: short_circuit_kept_satisfies_nested_copy.pts:36:
+// error: short_circuit_kept_satisfies_nested_copy.pts:41:
+// error: short_circuit_kept_satisfies_nested_copy.pts:46:
+// error: short_circuit_kept_satisfies_nested_copy.pts:51:
+// error: short_circuit_kept_satisfies_nested_copy.pts:56:
+// error: short_circuit_kept_satisfies_nested_copy.pts:61:
+// error: short_circuit_kept_satisfies_nested_copy.pts:66:
+// error: short_circuit_kept_satisfies_nested_copy.pts:71:
+// error: short_circuit_kept_satisfies_nested_copy.pts:76:
+// error: short_circuit_kept_satisfies_nested_copy.pts:82:
+// error: short_circuit_kept_satisfies_nested_copy.pts:87:
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+interface WideBox { a: Base[] | Sub[] | null; }
+
+const flag = Math.random() < 2;
+const empty: never[] = [];
+
+export function testObjArr(uBaseArr: Base[] | undefined, kept: Sub[]): void {
+  const arr = [{ a: flag ? (uBaseArr || kept) : null }] satisfies { a: Base[] | Sub[] | null }[];
+  if (arr[0].a !== null) arr[0].a.push(new Base("p"));
+}
+
+export function testObjMap(uBaseMap: Map<string, Base> | undefined, keptMap: Map<string, Sub>): void {
+  const arr = [{ m: flag ? (uBaseMap || keptMap) : null }] satisfies { m: Map<string, Base> | Map<string, Sub> | null }[];
+  if (arr[0].m !== null) arr[0].m.set("b", new Base("p"));
+}
+
+export function testObjSet(uBaseSet: Set<Base> | undefined, keptSet: Set<Sub>): void {
+  const arr = [{ s: flag ? (uBaseSet || keptSet) : null }] satisfies { s: Set<Base> | Set<Sub> | null }[];
+  if (arr[0].s !== null) arr[0].s.add(new Base("p"));
+}
+
+export function testObjRecord(uBaseRec: Record<string, Base> | undefined, keptRec: Record<string, Sub>): void {
+  const arr = [{ r: flag ? (uBaseRec || keptRec) : null }] satisfies { r: Record<string, Base> | Record<string, Sub> | null }[];
+  if (arr[0].r !== null) arr[0].r["b"] = new Base("p");
+}
+
+export function testObjTuple(uBaseTup: [Base, number] | undefined, keptTup: [Sub, number]): void {
+  const arr = [{ t: flag ? (uBaseTup || keptTup) : null }] satisfies { t: [Base, number] | [Sub, number] | null }[];
+  if (arr[0].t !== null) arr[0].t[0] = new Base("p");
+}
+
+export function testUnionObj(uBaseArr: Base[] | undefined, kept: Sub[]): void {
+  const arr = [flag ? { a: flag ? (uBaseArr || kept) : null } : null] satisfies ({ a: Base[] | Sub[] | null } | null)[];
+  if (arr[0] !== null && arr[0].a !== null) arr[0].a.push(new Base("p"));
+}
+
+export function testIfaceObj(uBaseArr: Base[] | undefined, kept: Sub[]): void {
+  const arr = [{ a: flag ? (uBaseArr || kept) : null }] satisfies WideBox[];
+  if (arr[0].a !== null) arr[0].a.push(new Base("p"));
+}
+
+export function testSpreadObj(uBaseArr: Base[] | undefined, kept: Sub[]): void {
+  const arr = [...empty, { a: flag ? (uBaseArr || kept) : null }] satisfies { a: Base[] | Sub[] | null }[];
+  if (arr[0].a !== null) arr[0].a.push(new Base("p"));
+}
+
+export function testNestedObjInObj(uBaseArr: Base[] | undefined, kept: Sub[]): void {
+  const arr = [{ inner: { a: flag ? (uBaseArr || kept) : null } }] satisfies { inner: { a: Base[] | Sub[] | null } }[];
+  if (arr[0].inner.a !== null) arr[0].inner.a.push(new Base("p"));
+}
+
+export function testArrayOfRecords(uBaseArr: Base[] | undefined, kept: Sub[]): void {
+  const arr = [{ k: flag ? (uBaseArr || kept) : null }] satisfies Record<string, Base[] | Sub[] | null>[];
+  if (arr[0].k !== null) arr[0].k.push(new Base("p"));
+}
+
+export async function testHoistedAwait(uBaseArr: Base[] | undefined, kept: Sub[]): Promise<void> {
+  const tick = async (): Promise<number> => 1;
+  const arr = [{ n: await tick(), a: flag ? (uBaseArr || kept) : null }] satisfies { n: number; a: Base[] | Sub[] | null }[];
+  if (arr[0].a !== null) arr[0].a.push(new Base("p"));
+}
+
+export function* testHoistedYield(uBaseArr: Base[] | undefined, kept: Sub[]): Generator<number, void, number> {
+  const arr = [{ n: yield 1, a: flag ? (uBaseArr || kept) : null }] satisfies { n: number; a: Base[] | Sub[] | null }[];
+  if (arr[0].a !== null) arr[0].a.push(new Base("p"));
+}

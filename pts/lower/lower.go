@@ -893,7 +893,10 @@ func (l *lowerer) variableDeclaration(node *ast.Node) ir.Stmt {
 			l.locals[symbol] = nil
 			return nil
 		}
-		l.markIfWidened(local, initializer, init.Type())
+		if l.isLoose(symbol) {
+			l.widenedLocals[local] = true
+		}
+		l.markIfWidened(local, initializer, init)
 		if init = l.convert(init, local.Type, initializer); init == nil {
 			l.locals[symbol] = nil
 			return nil
@@ -1143,6 +1146,9 @@ func (l *lowerer) convert(value ir.Expr, target ir.Type, node *ast.Node) ir.Expr
 		return &ir.FromUnion{X: value, To: target} // `Dog | Bird` as an Animal
 	case isEmptyArrayLiteral(value) && isArray(target):
 		return &ir.NewArray{Array: target.(*ir.Array)} // `[]` nested in a literal, typed never[], fits any array type
+	case isArray(target) && func() bool { _, ok := convertEmptyArrayLiteral(value, target.(*ir.Array)); return ok }():
+		converted, _ := convertEmptyArrayLiteral(value, target.(*ir.Array))
+		return converted
 	case isDynamicArray(value.Type()) && isArray(target):
 		return l.dynamicConversion(box(value), target, node) // an any[] (`new Array(n).fill(0)`, `Array.from(…, () => [])`) copied and checked, as dynamic data is (D-071)
 	case (isArray(value.Type()) || isTuple(value.Type())) && isArray(target) && (l.isNewArray(node) || l.isReadOnlyArgument(node)) && !l.copiesInstanceElements(target, node):
@@ -3264,7 +3270,7 @@ func (l *lowerer) assignment(node *ast.Node) ir.Expr {
 			return nil
 		}
 		value = l.storedFunctionValue(expr.Left, expr.Right, value) // `m.cfg.onRows = addAll` for a C<any, …> place's m (H10b)
-		l.markPlaceWidened(target, expr.Left, expr.Right, value.Type())
+		l.markPlaceWidened(target, expr.Left, expr.Right, value)
 		if value = l.convert(value, target.valueType(), expr.Right); value == nil {
 			return nil
 		}
@@ -3311,7 +3317,7 @@ func (l *lowerer) staticSetterCall(setter, getter *ir.Func, left, valueNode *ast
 	if value == nil {
 		return nil
 	}
-	if getter != nil && isUnion(setter.Params[0].Type) && isDynamic(value.Type()) {
+	if getter != nil && isUnion(setter.Params[0].Type) && isDynamic(value.Type()) && (l.isWidenedExpr(value) || l.isWidenedRef(rightValue(valueNode))) {
 		if tsType := l.irTypeOrNone(l.typeAt(valueNode), valueNode); tsType != nil && !targetHoldsType(tsType, value.Type()) {
 			l.widenedGetters[getter] = true
 			l.markPropAndAncestors(left)
@@ -3321,7 +3327,7 @@ func (l *lowerer) staticSetterCall(setter, getter *ir.Func, left, valueNode *ast
 		return nil
 	}
 	stored := l.newLocal("value", value.Type())
-	l.markIfWidened(stored, valueNode, value.Type())
+	l.markIfWidened(stored, valueNode, value)
 	ref := &ir.LocalRef{Local: stored}
 	return &ir.Bind{Local: stored, Value: value, In: &ir.Sequence{X: &ir.Call{Func: setter, Args: []ir.Expr{ref}}, Y: ref}}
 }
@@ -3356,7 +3362,7 @@ func (l *lowerer) compoundAssignment(node *ast.Node) ir.Expr {
 			if value == nil {
 				return nil
 			}
-			l.markPlaceWidened(target, expr.Left, expr.Right, value.Type())
+			l.markPlaceWidened(target, expr.Left, expr.Right, value)
 			if value = l.convert(value, t, expr.Right); value == nil {
 				return nil
 			}
@@ -3780,8 +3786,10 @@ func (l *lowerer) conditional(node *ast.Node) ir.Expr {
 		return nil
 	}
 	res := &ir.Conditional{Cond: cond, Then: then, Else: otherwise}
-	if base := l.irTypeOrNone(l.typeAt(node), node); base != nil {
-		l.recordWidened(res, base)
+	if l.isWidenedExpr(then) || l.isWidenedExpr(otherwise) {
+		if base := l.irTypeOrNone(l.typeAt(node), node); base != nil {
+			l.recordWidened(res, base)
+		}
 	}
 	return res
 }
@@ -4023,7 +4031,8 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 		}
 	}
 	if !deadX && !deadY && x.Type() != y.Type() && node.Kind == ast.KindConditionalExpression {
-		t := l.typeAt(node)
+		origT := l.typeAt(node)
+		t := origT
 		if contextual := l.contextualType(node); contextual != nil && contextual.Flags()&checker.TypeFlagsUnion != 0 && l.checker.IsTypeAssignableTo(t, contextual) && l.takesContextualUnion(x, y, contextual, node) {
 			t = contextual
 		}
@@ -4032,7 +4041,7 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 			wide = l.shortCircuitAndResult(node, y.Type(), wide)
 			wide, _ = l.widenFromChild(node, a, x.Type(), wide, false)
 			wide, _ = l.widenFromChild(node, b, y.Type(), wide, false)
-			if wide != base {
+			if wide != base || (t != origT && (l.isWidenedExpr(x) || l.isWidenedExpr(y))) {
 				if x, y = l.convert(x, wide, a), l.convert(y, wide, b); x == nil || y == nil {
 					return nil, nil
 				}
