@@ -809,13 +809,21 @@ func (l *lowerer) literalContextualTypeEx(node *ast.Node) (contextual *checker.T
 			if len(call.Arguments.Nodes) == 1 && call.Arguments.Nodes[0] == cur {
 				callee := ast.SkipParentheses(call.Expression)
 				if callee.Kind == ast.KindPropertyAccessExpression {
-					prop := callee.AsPropertyAccessExpression().Name().Text()
-					if (prop == "resolve" || prop == "all") && l.isPromiseType(l.typeAt(parent)) {
-						steps = append(steps, literalPathStep{kind: 4})
-						cur = parent
-						continue
+					switch l.libMemberName(callee) {
+					case "PromiseConstructor.resolve":
+						if l.isPromiseType(l.typeAt(parent)) {
+							steps = append(steps, literalPathStep{kind: 4})
+							cur = parent
+							continue
+						}
+					case "PromiseConstructor.all":
+						if l.isPromiseType(l.typeAt(parent)) {
+							steps = append(steps, literalPathStep{kind: 6})
+							cur = parent
+							continue
+						}
 					}
-					if prop == "freeze" {
+					if l.isObjectStatic(callee, "freeze") {
 						cur = parent
 						continue
 					}
@@ -1098,7 +1106,11 @@ doneWalk:
 			} else {
 				t = extractRet(nonNull)
 			}
-		case 4: // Promise.resolve(...) / Promise.all(...) unwrap
+		case 4, 6: // Promise.resolve(...) (4) / Promise.all(...) (6) unwrap
+			// Promise.all's direct argument holds PromiseLike<T> | T elements, never plain T.
+			if step.kind == 6 && (i == 0 || (i == 1 && steps[0].kind == 0 && l.mayHoldThenable(l.typeAt(node)))) {
+				return nil, nil
+			}
 			unwrapPromise := func(p *checker.Type) *checker.Type {
 				if l.isPromiseType(p) {
 					if args := l.checker.GetTypeArguments(p); len(args) > 0 {
@@ -1321,7 +1333,7 @@ func (l *lowerer) directContextualTypeFor(consumer, valueNode *ast.Node) ir.Type
 		if parent.AsYieldExpression().AsteriskToken != nil {
 			return nil
 		}
-		if l.function != nil && l.function.AsyncGenerator && l.mayHoldThenable(l.typeAt(consumer)) {
+		if l.function != nil && l.function.AsyncGenerator && l.mayHoldThenable(l.typeAt(valueNode)) {
 			return nil
 		}
 		yielded, _, _ := l.iterationTypes(l.generatorType())
@@ -1422,7 +1434,7 @@ func (l *lowerer) directContextualTypeFor(consumer, valueNode *ast.Node) ir.Type
 		}
 		return l.unionWith(outer, extra)
 	case ast.KindCallExpression, ast.KindNewExpression:
-		contextual := l.contextualType(consumer)
+		contextual := l.literalContextualType(consumer)
 		if contextual == nil {
 			return nil
 		}
@@ -3150,7 +3162,9 @@ func (l *lowerer) nullishCoalescing(node *ast.Node) ir.Expr {
 	skipNarrow := (widened || l.hasWidenedValue(expr.Left) || l.hasWidenedValue(expr.Right)) && l.orContextAccepts(node, result)
 	if t != required && !l.takesUndefined(node) && !skipNarrow {
 		if requiredType := l.irTypeOrNone(required, node); l.freshRightArrayConvertsTo(y, expr.Right, required, requiredType) {
-			if y = l.convert(y, requiredType, expr.Right); y == nil {
+			if converted, ok := convertEmptyArrayLiteral(y, requiredType.(*ir.Array)); ok {
+				y = converted
+			} else if y = l.dynamicConversion(box(y), requiredType, expr.Right); y == nil {
 				return nil
 			}
 		}
@@ -3299,6 +3313,30 @@ func (l *lowerer) nullishFallbackType(node, left, right *ast.Node, required *che
 	return l.checker.GetUnionType([]*checker.Type{required, rightType})
 }
 
+// isFreshFallbackArray reports whether node produces a fresh outer array on every path
+// (including through conditional branches and comma expressions). Used only by
+// freshRightArrayConvertsTo where reqArr.Elem is already verified to hold no containers,
+// so kept inner containers can never be silently deep-copied (D-094).
+func (l *lowerer) isFreshFallbackArray(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	node = ast.SkipParentheses(node)
+	switch node.Kind {
+	case ast.KindConditionalExpression:
+		cond := node.AsConditionalExpression()
+		return l.isFreshFallbackArray(cond.WhenTrue) && l.isFreshFallbackArray(cond.WhenFalse)
+	case ast.KindBinaryExpression:
+		if b := node.AsBinaryExpression(); b.OperatorToken.Kind == ast.KindCommaToken {
+			return l.isFreshFallbackArray(b.Right)
+		}
+		return false
+	case ast.KindAsExpression, ast.KindSatisfiesExpression, ast.KindNonNullExpression:
+		return l.isFreshFallbackArray(node.Expression())
+	}
+	return l.isNewArray(node)
+}
+
 // freshRightArrayConvertsTo reports whether a fresh fallback array y in a widened
 // non-nullish `left ?? right` that is immediately narrowed back to requiredType can convert
 // directly to requiredType without silently copying nested kept containers (D-094).
@@ -3310,13 +3348,13 @@ func (l *lowerer) freshRightArrayConvertsTo(y ir.Expr, rightNode *ast.Node, requ
 	if !ok || !isArray(y.Type()) {
 		return false
 	}
-	if !l.isNewArray(rightNode) || l.copiesInstanceElements(requiredType, rightNode) {
+	if !l.isFreshFallbackArray(rightNode) || l.copiesInstanceElements(requiredType, rightNode) {
 		return false
 	}
 	if !l.checker.IsTypeAssignableTo(l.typeAt(rightNode), required) {
 		return false
 	}
-	return cannotHoldArrayOrTuple(reqArr.Elem) && !mayHoldMap(reqArr.Elem)
+	return !typeHoldsContainer(reqArr.Elem, map[ir.Type]bool{})
 }
 
 // unionLogical lowers `x || y` and `x && y` where x is a union, or where the result is

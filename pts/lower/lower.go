@@ -4035,7 +4035,7 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 	if !deadX && !deadY && x.Type() != y.Type() && node.Kind == ast.KindConditionalExpression {
 		origT := l.typeAt(node)
 		t := origT
-		if contextual := l.contextualType(node); contextual != nil && contextual.Flags()&checker.TypeFlagsUnion != 0 && l.checker.IsTypeAssignableTo(t, contextual) && l.takesContextualUnion(x, y, contextual, node) {
+		if contextual := l.literalContextualType(node); contextual != nil && contextual.Flags()&checker.TypeFlagsUnion != 0 && l.checker.IsTypeAssignableTo(t, contextual) && l.takesContextualUnion(x, y, contextual, node) {
 			t = contextual
 		}
 		if base := l.irTypeOrNone(t, node); base != nil {
@@ -4071,7 +4071,7 @@ func (l *lowerer) sameType(node *ast.Node, a *ast.Node, b *ast.Node) (ir.Expr, i
 	if deadX || deadY {
 		return x, y // the live operand's type, which tsc's type for the whole may not express (`Box<never> | Box<string>`)
 	}
-	if contextual := l.contextualType(node); contextual == nil || contextual.Flags()&checker.TypeFlagsUnion != 0 {
+	if contextual := l.literalContextualType(node); contextual == nil || contextual.Flags()&checker.TypeFlagsUnion != 0 {
 		t := l.typeAt(node)
 		if objects := l.objectUnion(contextual); objects != nil && l.checker.IsTypeAssignableTo(t, objects) {
 			t = objects // `c ? { ok: true, … } : { ok: false, … }` where a Result goes (D-095)

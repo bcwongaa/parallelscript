@@ -1,0 +1,136 @@
+// H19c Review-23 Findings M1 & M2 D-094 guards:
+// 1. Conditional and comma fresh-outer arrays (and single-use consts of them) must not
+//    deep-copy kept inner containers (Sub[], Map, Set, Record, Tuple, { a: Sub[] }).
+// 2. Async generators yielding a union of a Promise with `u || kept` (or `Promise.resolve(u || kept)`)
+//    under `satisfies` must not widen `u || kept` and silently copy kept containers across `for await`.
+// error: short_circuit_kept_r23_copy.pts:40:
+// error: short_circuit_kept_r23_copy.pts:44:
+// error: short_circuit_kept_r23_copy.pts:48:
+// error: short_circuit_kept_r23_copy.pts:52:
+// error: short_circuit_kept_r23_copy.pts:56:
+// error: short_circuit_kept_r23_copy.pts:60:
+// error: short_circuit_kept_r23_copy.pts:64:
+// error: short_circuit_kept_r23_copy.pts:69:
+// error: short_circuit_kept_r23_copy.pts:74:
+// error: short_circuit_kept_r23_copy.pts:81:
+// error: short_circuit_kept_r23_copy.pts:87:
+// error: short_circuit_kept_r23_copy.pts:93:
+// error: short_circuit_kept_r23_copy.pts:99:
+// error: short_circuit_kept_r23_copy.pts:105:
+// error: short_circuit_kept_r23_copy.pts:112:
+// error: short_circuit_kept_r23_copy.pts:121:
+// error: short_circuit_kept_r23_copy.pts:129:
+// error: short_circuit_kept_r23_copy.pts:135:
+
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+
+const flag = Math.random() < 2;
+const flagFalse = Math.random() < 0;
+let side = 0;
+
+// --- R23-M1: conditional / comma / single-use-const nested kept containers ---
+export function condNestedArr(kept: Sub[]): Base[][] {
+  return flag ? ([kept] as Sub[][]) : ([kept] as Sub[][]);
+}
+
+export function commaNestedArr(kept: Sub[]): Base[][] {
+  return (side++, [kept] as Sub[][]);
+}
+
+export function condNestedMap(kept: Map<string, Sub>): Map<string, Base>[] {
+  return flag ? ([kept] as Map<string, Sub>[]) : ([kept] as Map<string, Sub>[]);
+}
+
+export function condNestedSet(kept: Set<Sub>): Set<Base>[] {
+  return flag ? ([kept] as Set<Sub>[]) : ([kept] as Set<Sub>[]);
+}
+
+export function condNestedRec(kept: Record<string, Sub>): Record<string, Base>[] {
+  return flag ? ([kept] as Record<string, Sub>[]) : ([kept] as Record<string, Sub>[]);
+}
+
+export function condNestedTup(kept: [Sub, number]): [Base, number][] {
+  return flag ? ([kept] as [Sub, number][]) : ([kept] as [Sub, number][]);
+}
+
+export function condNestedShape(kept: Sub[]): { a: Base[] }[] {
+  return flag ? ([{ a: kept }] as { a: Sub[] }[]) : ([{ a: kept }] as { a: Sub[] }[]);
+}
+
+export function constCondNestedArr(kept: Sub[]): Base[][] {
+  const tmp = flag ? ([kept] as Sub[][]) : ([kept] as Sub[][]);
+  return tmp;
+}
+
+export function constCommaNestedArr(kept: Sub[]): Base[][] {
+  const tmp = (side++, [kept] as Sub[][]);
+  return tmp;
+}
+
+// --- R23-M2: async generator yielding Promise | (u || kept) under satisfies ---
+export const satAsyncGenPromiseCondArr = (async function* (kept: Sub[]) {
+  const baseArrs: Base[][] = [];
+  const u = baseArrs[0];
+  yield flagFalse ? Promise.resolve(null as Base[] | null) : (u || kept);
+}) satisfies (k: Sub[]) => AsyncGenerator<Base[] | Sub[] | null>;
+
+export const satAsyncGenPromiseCondMap = (async function* (kept: Map<string, Sub>) {
+  const baseMaps: Map<string, Base>[] = [];
+  const u = baseMaps[0];
+  yield flagFalse ? Promise.resolve(null as Map<string, Base> | null) : (u || kept);
+}) satisfies (k: Map<string, Sub>) => AsyncGenerator<Map<string, Base> | Map<string, Sub> | null>;
+
+export const satAsyncGenPromiseCondSet = (async function* (kept: Set<Sub>) {
+  const baseSets: Set<Base>[] = [];
+  const u = baseSets[0];
+  yield flagFalse ? Promise.resolve(null as Set<Base> | null) : (u || kept);
+}) satisfies (k: Set<Sub>) => AsyncGenerator<Set<Base> | Set<Sub> | null>;
+
+export const satAsyncGenPromiseCondRec = (async function* (kept: Record<string, Sub>) {
+  const baseRecs: Record<string, Base>[] = [];
+  const u = baseRecs[0];
+  yield flagFalse ? Promise.resolve(null as Record<string, Base> | null) : (u || kept);
+}) satisfies (k: Record<string, Sub>) => AsyncGenerator<Record<string, Base> | Record<string, Sub> | null>;
+
+export const satAsyncGenPromiseCondTup = (async function* (kept: [Sub, number]) {
+  const baseTups: [Base, number][] = [];
+  const u = baseTups[0];
+  yield flagFalse ? Promise.resolve(null as [Base, number] | null) : (u || kept);
+}) satisfies (k: [Sub, number]) => AsyncGenerator<[Base, number] | [Sub, number] | null>;
+
+export const satAsyncGenObjMethodPromiseCond = ({
+  async *m(kept: Sub[]) {
+    const baseArrs: Base[][] = [];
+    const u = baseArrs[0];
+    yield flagFalse ? Promise.resolve(null as Base[] | null) : (u || kept);
+  },
+}) satisfies { m(k: Sub[]): AsyncGenerator<Base[] | Sub[] | null> };
+
+export function satAsyncGenSymIterPromiseCond(kept: Sub[]) {
+  return ({
+    async *[Symbol.asyncIterator]() {
+      const baseArrs: Base[][] = [];
+      const u = baseArrs[0];
+      yield flagFalse ? Promise.resolve(null as Base[] | null) : (u || kept);
+    },
+  }) satisfies AsyncIterable<Base[] | Sub[] | null>;
+}
+
+export const satAsyncGenPromiseResolve = (async function* (kept: Sub[]) {
+  const baseArrs: Base[][] = [];
+  const u = baseArrs[0];
+  yield Promise.resolve(u || kept);
+}) satisfies (k: Sub[]) => AsyncGenerator<Base[] | Sub[] | null>;
+
+export const satAsyncGenCondPromiseResolve = (async function* (kept: Sub[]) {
+  const baseArrs: Base[][] = [];
+  const u = baseArrs[0];
+  yield flag ? Promise.resolve(u || kept) : null;
+}) satisfies (k: Sub[]) => AsyncGenerator<Base[] | Sub[] | null>;

@@ -67,6 +67,39 @@ func isRestTuple(t *checker.Type) bool {
 	})
 }
 
+// contextualTupleType extracts a tuple target from contextual when contextual itself is a
+// tuple, is a nullable tuple (e.g. `[Base, number] | null` on `w ?? [new Sub(), 1]`), or
+// is a union with one unambiguous matching tuple member and no matching array member.
+func (l *lowerer) contextualTupleType(own, contextual *checker.Type) *checker.Type {
+	if contextual == nil {
+		return nil
+	}
+	if checker.IsTupleType(contextual) {
+		return contextual
+	}
+	nonNull := l.checker.GetNonNullableType(contextual)
+	if checker.IsTupleType(nonNull) {
+		return nonNull
+	}
+	if nonNull.Flags()&checker.TypeFlagsUnion != 0 && checker.IsTupleType(own) {
+		var match *checker.Type
+		for _, m := range nonNull.Types() {
+			if checker.IsTupleType(m) {
+				if l.checker.IsTypeAssignableTo(own, m) {
+					if match != nil {
+						return nil
+					}
+					match = m
+				}
+			} else if l.checker.IsArrayType(m) && l.checker.IsTypeAssignableTo(own, m) {
+				return nil
+			}
+		}
+		return match
+	}
+	return nil
+}
+
 // arrayLiteral lowers `[a, b, c]`: an array of the literal's contextual type if that is
 // an array type, so that `const s: Shape[] = [circle]` holds Shapes, and otherwise of its own.
 func (l *lowerer) arrayLiteral(node *ast.Node) ir.Expr {
@@ -76,8 +109,9 @@ func (l *lowerer) arrayLiteral(node *ast.Node) ir.Expr {
 	// `const c: any[][] = [b.items]` for a C<any, …> place's b: a literal of its context's type,
 	// whose elements are taken as they are (asIsConversion), also nested (R3-F3)
 	t := l.typeAt(node)
-	if contextual := l.literalContextualType(node); contextual != nil && checker.IsTupleType(contextual) {
-		t = contextual // [1, "a"] where a [number, string] goes
+	contextual, elemOnly := l.literalContextualTypeEx(node)
+	if tupleCtx := l.contextualTupleType(t, contextual); tupleCtx != nil {
+		t = tupleCtx // [1, "a"] where a [number, string] or [number, string] | null goes
 	}
 	if checker.IsTupleType(t) {
 		switch made := l.irType(t, node).(type) {
@@ -88,7 +122,6 @@ func (l *lowerer) arrayLiteral(node *ast.Node) ir.Expr {
 		}
 		return nil // reported
 	}
-	contextual, elemOnly := l.literalContextualTypeEx(node)
 	if elemOnly != nil {
 		elemIR := l.irType(elemOnly, node)
 		if elemIR == nil {
@@ -96,9 +129,11 @@ func (l *lowerer) arrayLiteral(node *ast.Node) ir.Expr {
 		}
 		return l.arrayLiteralOf(node, l.arrayOf(elemIR))
 	}
-	if contextual != nil && l.checker.IsArrayType(contextual) {
-		t = contextual
-	} else if contextual == nil {
+	if contextual != nil {
+		if nonNull := l.checker.GetNonNullableType(contextual); l.checker.IsArrayType(nonNull) {
+			t = nonNull
+		}
+	} else {
 		t = l.literalTarget(node) // `[{ xs: [1] }, { xs: [] }]`'s second `xs`, and the widened `[{ a: 1 }, { b: 2 }]` (D-089)
 	}
 	if !l.checker.IsArrayType(t) {
@@ -1648,14 +1683,6 @@ func (l *lowerer) isNewArrayIn(node *ast.Node, fn *ast.Node) bool {
 		return true
 	case ast.KindAsExpression, ast.KindSatisfiesExpression, ast.KindNonNullExpression:
 		return l.isNewArrayIn(node.Expression(), fn)
-	case ast.KindConditionalExpression:
-		cond := node.AsConditionalExpression()
-		return l.isNewArrayIn(cond.WhenTrue, fn) && l.isNewArrayIn(cond.WhenFalse, fn)
-	case ast.KindBinaryExpression:
-		if b := node.AsBinaryExpression(); b.OperatorToken.Kind == ast.KindCommaToken {
-			return l.isNewArrayIn(b.Right, fn)
-		}
-		return false
 	case ast.KindNewExpression:
 		return l.typeAt(node).Symbol() != nil && l.typeAt(node).Symbol().Name == "Array"
 	case ast.KindCallExpression:

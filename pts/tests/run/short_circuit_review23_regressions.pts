@@ -1,0 +1,230 @@
+// H19c Review-23 Regressions (R23-H1, R23-H2, R23-H3a, R23-H3b, R23-H4)
+class Base {
+  name: string;
+  constructor(name: string) { this.name = name; }
+}
+class Sub extends Base {
+  extra: string;
+  constructor(name: string, extra: string) { super(name); this.extra = extra; }
+}
+
+const flag = Math.random() < 2;
+const flagFalse = Math.random() < 0;
+
+// --- R23-H1: Promise.all([...]) under satisfies ---
+async function testR23H1(): Promise<void> {
+  const p1 = Promise.all([Promise.resolve(1), Promise.resolve(2)]) satisfies Promise<number[]>;
+  console.log("h1-basic:", (await p1).join(","));
+
+  const p2 = Promise.all([Promise.resolve(1), Promise.resolve("a")]) satisfies Promise<[number, string]>;
+  const r2 = await p2;
+  console.log("h1-tuple:", r2[0], r2[1]);
+
+  const p3 = Promise.all([1, Promise.resolve(2)]) satisfies Promise<number[]>;
+  console.log("h1-mixed:", (await p3).join(","));
+
+  async function seven(): Promise<number> { return 7; }
+  const p4 = Promise.all([seven()]) satisfies Promise<number[]>;
+  console.log("h1-async-call:", (await p4).join(","));
+
+  const p5 = Promise.all([Promise.all([Promise.resolve(3)])]) satisfies Promise<number[][]>;
+  console.log("h1-nested:", (await p5)[0].join(","));
+
+  const p6 = Promise.all([Promise.resolve({ a: 4 })]) satisfies Promise<{ a: number }[]>;
+  console.log("h1-obj:", (await p6)[0].a);
+
+  const p7 = Promise.all([{ then(r: (v: number) => void) { r(9); } }]) satisfies Promise<number[]>;
+  console.log("h1-thenable:", (await p7).join(","));
+
+  const wSrc: Base[][] = [[new Base("b0")]];
+  const uW = wSrc[0];
+  const w: Base[] | string = uW ?? "x";
+  if (Array.isArray(w)) {
+    const p8 = Promise.all([Promise.resolve([[flag ? w : null]])]) satisfies Promise<[(Base[] | Sub[] | null)[][]]>;
+    const r8 = await p8;
+    const inner = r8[0][0][0];
+    if (inner !== null) inner.push(new Base("b1"));
+    console.log("h1-widened:", w.length, inner === w);
+  }
+}
+
+// --- R23-H2: User methods named freeze / resolve / all under satisfies ---
+async function testR23H2(): Promise<void> {
+  const freezer = {
+    freeze(xs: (number | string)[]): string[] { return xs.map((x) => String(x)); },
+  };
+  const s1 = freezer.freeze([1, 2]) satisfies string[];
+  console.log("h2-freeze-arr:", s1.join(","));
+
+  const objFreezer = {
+    freeze(o: { a: number }): { a: string } { return { a: String(o.a) }; },
+  };
+  const s2 = objFreezer.freeze({ a: 42 }) satisfies { a: string };
+  console.log("h2-freeze-obj:", s2.a);
+
+  const resolver = {
+    resolve(xs: (number | string)[]): Promise<string[]> { return Promise.resolve(xs.map((x) => String(x))); },
+  };
+  const s3 = await (resolver.resolve([3, 4]) satisfies Promise<string[]>);
+  console.log("h2-resolve:", s3.join(","));
+
+  const allObj = {
+    all(xs: (number | string)[]): Promise<string[]> { return Promise.resolve(xs.map((x) => String(x))); },
+  };
+  const s4 = await (allObj.all([5, 6]) satisfies Promise<string[]>);
+  console.log("h2-all:", s4.join(","));
+}
+
+// --- R23-H3a: Class thenables in async function* ---
+class MethodThenable {
+  val: number;
+  constructor(val: number) { this.val = val; }
+  then(resolve: (v: number) => void): void { resolve(this.val); }
+}
+class SubThenable extends MethodThenable {}
+class FieldThenable {
+  then: (resolve: (v: number) => void) => void;
+  constructor(v: number) { this.then = (resolve) => resolve(v); }
+}
+class GetterThenable {
+  v: number;
+  constructor(v: number) { this.v = v; }
+  get then(): (resolve: (v: number) => void) => void {
+    const val = this.v;
+    return (resolve) => resolve(val);
+  }
+}
+class GenericThenable<T> {
+  v: T;
+  constructor(v: T) { this.v = v; }
+  then(resolve: (v: T) => void): void { resolve(this.v); }
+}
+
+async function* genClassThenables(): AsyncGenerator<number> {
+  yield new MethodThenable(11);
+  yield new SubThenable(22);
+  yield new FieldThenable(33);
+  yield new GetterThenable(44);
+  yield new GenericThenable<number>(55);
+  yield flag ? new MethodThenable(66) : 0;
+}
+
+async function* genGenericThenable<T>(x: T) {
+  yield x;
+}
+
+async function testR23H3a(): Promise<void> {
+  const out: number[] = [];
+  for await (const v of genClassThenables()) out.push(v);
+  for await (const v of genGenericThenable(new MethodThenable(77))) out.push(v);
+  console.log("h3a-class-thenables:", out.join(","));
+}
+
+// --- R23-H3b: Unannotated multi-shape / discriminated-union async function* ---
+async function* genDiscriminated() {
+  yield { kind: "a", x: 1 };
+  yield { kind: "b", y: "hi" };
+}
+
+async function* genNullAndShapes() {
+  yield null;
+  yield { a: 1 };
+  yield { a: 2, b: "x" };
+}
+
+class AsyncHolder {
+  async *gen() {
+    yield { kind: "a", v: 1 };
+    yield { kind: "b", s: "ok" };
+  }
+}
+
+async function testR23H3b(): Promise<void> {
+  const out1: string[] = [];
+  for await (const item of genDiscriminated()) {
+    if (item.kind === "a") out1.push("a:" + item.x);
+    else out1.push("b:" + item.y);
+  }
+  console.log("h3b-disc:", out1.join(","));
+
+  const out2: string[] = [];
+  for await (const item of genNullAndShapes()) {
+    if (item === null) out2.push("null");
+    else out2.push(String(item.a) + ":" + (item.b ?? ""));
+  }
+  console.log("h3b-null-shapes:", out2.join(","));
+
+  const holder = new AsyncHolder();
+  const out3: string[] = [];
+  for await (const item of holder.gen()) {
+    if (item.kind === "a") out3.push(String(item.v));
+    else out3.push(String(item.s));
+  }
+  console.log("h3b-method:", out3.join(","));
+
+  const objGen = {
+    async *gen() {
+      yield { kind: "a", v: 9 };
+      yield { kind: "b", s: "z" };
+    },
+  };
+  const out4: string[] = [];
+  for await (const item of objGen.gen()) {
+    if (item.kind === "a") out4.push(String(item.v));
+    else out4.push(String(item.s));
+  }
+  console.log("h3b-obj-method:", out4.join(","));
+}
+
+// --- R23-H4: Fresh tuple literal fallbacks on narrowed nullable unions ---
+function testR23H4(): void {
+  const src1: ([Base, number] | null)[] = [null];
+  const u1 = src1[0];
+  const w1: [Base, number] | string | null = u1 ?? null;
+  if (typeof w1 !== "string") {
+    const r = w1 ?? [new Sub("s", "e"), 1];
+    r[0] = new Base("b2");
+    console.log("h4-widened-sub:", r[0].name, r[1]);
+  }
+
+  const src2: ([number | string, number] | null)[] = [null];
+  const u2 = src2[0];
+  const w2: [number | string, number] | boolean | null = u2 ?? null;
+  if (typeof w2 !== "boolean") {
+    const r = w2 ?? [1, 2];
+    r[0] = "hi";
+    console.log("h4-widened-numstr:", r[0], r[1]);
+  }
+
+  const w3: [Base, number] | string | null = flagFalse ? [new Base("b0"), 0] : null;
+  if (typeof w3 !== "string") {
+    const r = w3 ?? [new Sub("s", "e"), 1];
+    r[0] = new Base("b3");
+    console.log("h4-plain-sub:", r[0].name, r[1]);
+  }
+}
+
+// --- Bonus: conditional / comma inside satisfies with valid widened w ---
+function testSatCondComma(): void {
+  const wSrc: Base[][] = [[new Base("b0")]];
+  const uW = wSrc[0];
+  const w: Base[] | string = uW ?? "x";
+  if (Array.isArray(w)) {
+    const r1 = (flag ? [[flag ? w : null]] : null) satisfies (Base[] | Sub[] | null)[][] | null;
+    if (r1 !== null && r1[0][0] !== null) r1[0][0].push(new Base("b1"));
+    console.log("sat-cond:", w.length, r1 !== null && r1[0][0] === w);
+
+    let side = 0;
+    const f2 = (() => (side++, [[flag ? w : null]])) satisfies () => (Base[] | Sub[] | null)[][];
+    const r2 = f2();
+    if (r2[0][0] !== null) r2[0][0].push(new Base("b2"));
+    console.log("sat-comma:", side, w.length, r2[0][0] === w);
+  }
+}
+
+await testR23H1();
+await testR23H2();
+await testR23H3a();
+await testR23H3b();
+testR23H4();
+testSatCondComma();

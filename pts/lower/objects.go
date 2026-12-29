@@ -915,16 +915,25 @@ func (l *lowerer) inferredResult(node *ast.Node) *checker.Type {
 		node = node.Parent
 	}
 	var fn *ast.Node
+	isYield := false
 	switch parent := node.Parent; {
 	case parent.Kind == ast.KindReturnStatement:
 		fn = ast.GetContainingFunction(parent)
 	case parent.Kind == ast.KindArrowFunction && parent.Body() == node:
 		fn = parent
+	case parent.Kind == ast.KindYieldExpression && parent.AsYieldExpression().AsteriskToken == nil && parent.AsYieldExpression().Expression == node:
+		fn = ast.GetContainingFunction(parent)
+		isYield = true
 	}
 	if fn == nil || fn.Type() != nil {
 		return nil
 	}
-	return l.returnTypeOf(l.checker.GetSignatureFromDeclaration(fn))
+	ret := l.returnTypeOf(l.checker.GetSignatureFromDeclaration(fn))
+	if isYield {
+		yielded, _, _ := l.iterationTypes(ret)
+		return yielded
+	}
+	return ret
 }
 
 // impliedType is the type that a literal without a contextual type takes from the

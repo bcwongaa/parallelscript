@@ -1,0 +1,22 @@
+h1-basic: 1,2
+h1-tuple: 1 a
+h1-mixed: 1,2
+h1-async-call: 7
+h1-nested: 3
+h1-obj: 4
+h1-thenable: 9
+h1-widened: 2 true
+h2-freeze-arr: 1,2
+h2-freeze-obj: 42
+h2-resolve: 3,4
+h2-all: 5,6
+h3a-class-thenables: 11,22,33,44,55,66,77
+h3b-disc: a:1,b:hi
+h3b-null-shapes: null,1:,2:x
+h3b-method: 1,ok
+h3b-obj-method: 9,z
+h4-widened-sub: b2 1
+h4-widened-numstr: hi 2
+h4-plain-sub: b3 1
+sat-cond: 2 true
+sat-comma: 1 3 true

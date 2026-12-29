@@ -33,15 +33,27 @@ func stateMachine(fn *ir.Func, flags ast.FunctionFlags) {
 }
 
 // mayHoldThenable reports whether checker type t may hold a Promise, PromiseLike,
-// custom thenable (object with a `then` property), or any/unknown value.
+// custom thenable (any object, class, interface, intersection, or callable with a `then`
+// property), unconstrained type parameter, `object`/`{}`, or any/unknown value.
 func (l *lowerer) mayHoldThenable(t *checker.Type) bool {
 	if t == nil {
 		return false
 	}
+	t = l.instantiate(t)
 	if l.mayHoldPromise(t) {
 		return true
 	}
-	if t.Flags()&checker.TypeFlagsUnion != 0 {
+	if t.Flags()&checker.TypeFlagsTypeParameter != 0 {
+		constraint := l.checker.GetBaseConstraintOfType(t)
+		if constraint == nil {
+			return true
+		}
+		return l.mayHoldThenable(constraint)
+	}
+	if t.Flags()&(checker.TypeFlagsUnion|checker.TypeFlagsIntersection) != 0 {
+		if t.Flags()&checker.TypeFlagsIntersection != 0 && l.checker.GetPropertyOfType(t, "then") != nil {
+			return true
+		}
 		for _, member := range t.Types() {
 			if l.mayHoldThenable(member) {
 				return true
@@ -49,7 +61,21 @@ func (l *lowerer) mayHoldThenable(t *checker.Type) bool {
 		}
 		return false
 	}
-	return l.isObjectType(t) && l.checker.GetPropertyOfType(t, "then") != nil
+	if t.Flags()&checker.TypeFlagsNonPrimitive != 0 {
+		return true
+	}
+	if t.Flags()&checker.TypeFlagsObject != 0 {
+		if l.checker.GetPropertyOfType(t, "then") != nil {
+			return true
+		}
+		if t.ObjectFlags()&checker.ObjectFlagsClass == 0 && len(l.checker.GetPropertiesOfType(t)) == 0 &&
+			len(l.checker.GetSignaturesOfType(t, checker.SignatureKindCall)) == 0 &&
+			len(l.checker.GetSignaturesOfType(t, checker.SignatureKindConstruct)) == 0 &&
+			len(l.checker.GetIndexInfosOfType(t)) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // asyncYieldPoint lowers `yield v` in an async generator: v awaited, then the awaited
